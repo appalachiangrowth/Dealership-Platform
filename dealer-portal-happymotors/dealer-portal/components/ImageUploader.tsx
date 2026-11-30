@@ -5,7 +5,7 @@ import { ImagePlus, Link2, Sparkles, Upload } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
 import { PhotoGrid, type PendingPhoto } from './PhotoGrid';
 import { UploadProgress } from './UploadProgress';
-import { UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
+import { STUDIO_CONCURRENCY, UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { STUDIO_SWITCH_VISIBLE, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
 import { useToast } from './toast';
 import { Button, Input, Spinner, Toggle, cx } from './ui';
@@ -63,7 +63,7 @@ export async function uploadPhoto(file: File, opts: { optimize?: boolean } = {})
 
 export async function uploadFiles(files: FileList | File[], folder?: string): Promise<string[]> {
   if (!folder) {
-    // vehicle photos: one photo per request, 4 at a time (the server handles the photos of one request one by one)
+    // vehicle photos: one photo per request, 6 at a time (the server handles the photos of one request one by one)
     const list = Array.from(files);
     const urls: string[] = new Array(list.length);
     const errors: string[] = [];
@@ -183,8 +183,9 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
       }
     };
     try {
-      // 4 at a time; with a studio background the server does much more work per photo, so 2 at a time
-      await runPool(items, enhance ? 2 : UPLOAD_CONCURRENCY, async (it, i) => {
+      // pipelined: each photo is resized and uploaded in its own slot, 6 at a time (3 with a studio background, heavy
+      // work on the server); photos already on the vehicle are never sent again — only these new files
+      await runPool(items, enhance ? STUDIO_CONCURRENCY : UPLOAD_CONCURRENCY, async (it, i) => {
         try {
           if (enhance) {
             const r = await uploadStudioPhoto(it.file);

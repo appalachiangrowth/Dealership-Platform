@@ -334,10 +334,10 @@ export default function AiAddVehiclePage() {
   const [savedDraft, setSavedDraft] = useState<string | null>(null);
   /** photo id → its address on the server (uploaded once), and the photo list sent with the last save */
   const uploadedRef = useRef<Map<number, string>>(new Map());
-  /** photos just picked: local previews (shown at once) while they are prepared, 4 at a time */
+  /** photos just picked: local previews (shown at once) while they are prepared, 6 at a time */
   const [pendingPhotos, setPendingPhotos] = useState<PendingPhoto[]>([]);
   const [prep, setPrep] = useState<{ done: number; total: number } | null>(null);
-  /** photo upload while saving / publishing (4 at a time) */
+  /** photo upload while saving / publishing (6 at a time) */
   const [upload, setUpload] = useState<{ done: number; total: number } | null>(null);
   /** "✓ 18 photos added / uploaded" for a moment after a batch */
   const [photoDone, setPhotoDone] = useState<{ n: number; label: string } | null>(null);
@@ -491,7 +491,7 @@ export default function AiAddVehiclePage() {
    */
   const readPhoto = async (f: File): Promise<Photo | null> => {
     try {
-      // big phone photos → ≤ 1920 px JPEG (fast upload when saving); the small AI copy is made from that
+      // big phone photos → ≤ 1440 px JPEG (fast upload when saving); the small AI copy is made from that
       return await shrink(await optimizePhoto(f, f.name), f.name);
     } catch {
       /* not readable here: let the server convert it */
@@ -1105,7 +1105,7 @@ export default function AiAddVehiclePage() {
       setSaving(`Uploading photos (0 of ${todo.length})…`);
       setUpload({ done: 0, total: todo.length });
       try {
-        // one photo per request, 4 at a time; the photos were already made smaller when they were picked
+        // one photo per request, 6 at a time; the photos were already made smaller when they were picked
         await runPool(todo, UPLOAD_CONCURRENCY, async (p, k) => {
           const file = p.file instanceof File ? p.file : new File([p.file], `photo-${k + 1}.jpg`, { type: 'image/jpeg' });
           try {

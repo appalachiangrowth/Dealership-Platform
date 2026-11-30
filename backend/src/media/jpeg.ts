@@ -113,6 +113,66 @@ export async function toJpeg(input: Buffer): Promise<{ buffer: Buffer; width: nu
   }
 }
 
+/** the profile's name says sRGB (plain text in v2 profiles; UTF-16 in v4 "mluc" names — what Chrome's canvas writes) */
+const SRGB_UTF16 = Buffer.from('0073005200470042', 'hex');
+function isSrgbIcc(seg: Buffer): boolean {
+  return seg.includes('sRGB', 0, 'latin1') || seg.includes(SRGB_UTF16);
+}
+
+/** fast path limits: a JPEG this small is stored as it was sent (see readyJpeg) */
+export const READY_MAX_BYTES = 500 * 1024;
+export const READY_MAX_SIDE = 1600;
+
+/**
+ * FAST PATH — a photo that is already a clean, small JPEG (what the portals send after resizing in the browser:
+ * ≤ 1440 px, ≈ 150–400 KB) is stored byte for byte, without decoding and re-encoding it (saves ~100–300 ms of CPU
+ * per photo and a second round of JPEG loss). Returns its size, or null when the full toJpeg() conversion is needed.
+ *
+ * Only when ALL of these hold (anything unusual takes the normal, safe path):
+ *   · smaller than 500 KB, at most 1600 px on both sides, 1 (grey) or 3 (YCbCr) colour channels
+ *   · baseline / extended / progressive Huffman JPEG (SOF0 / SOF1 / SOF2) — every browser and feed reads these
+ *   · NO Exif / XMP block (APP1) and no Photoshop / IPTC block (APP13): those may hold GPS location, camera serials,
+ *     or an orientation flag that would show the photo sideways on some sites — such photos are converted, which
+ *     strips them (privacy) and applies the rotation
+ *   · colour profile (APP2): none, or an sRGB one (other profiles are converted to sRGB as before)
+ *   · no Adobe CMYK / YCCK colour transform, a complete marker structure up to the image data, and an end marker
+ */
+export function readyJpeg(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 128 || buf.length >= READY_MAX_BYTES) return null;
+  if (buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  // the file must end with the JPEG end marker (a few padding bytes after it are allowed)
+  if (buf.subarray(Math.max(0, buf.length - 64)).lastIndexOf(Buffer.from([0xff, 0xd9])) < 0) return null;
+  let size: { width: number; height: number } | null = null;
+  let i = 2;
+  while (i + 4 <= buf.length) {
+    if (buf[i] !== 0xff) return null;
+    const marker = buf[i + 1];
+    if (marker === 0xff) {
+      i++; // fill byte
+      continue;
+    }
+    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) return null; // not expected here
+    const len = buf.readUInt16BE(i + 2);
+    if (len < 2 || i + 2 + len > buf.length) return null;
+    const seg = buf.subarray(i + 4, i + 2 + len);
+    if (marker === 0xda) return size; // start of the image data: everything needed has been checked
+    if (marker === 0xe1 || marker === 0xed) return null; // Exif / XMP / IPTC: convert (strips metadata, applies rotation)
+    if (marker === 0xe2 && seg.subarray(0, 12).toString('latin1') === 'ICC_PROFILE\0' && !isSrgbIcc(seg)) return null;
+    if (marker === 0xee && seg.subarray(0, 5).toString('latin1') === 'Adobe' && seg.length >= 12 && seg[11] === 2) return null; // YCCK
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (marker > 0xc2 || size || seg.length < 6) return null; // lossless / arithmetic / hierarchical / two frames
+      const height = seg.readUInt16BE(1);
+      const width = seg.readUInt16BE(3);
+      const channels = seg[5];
+      if (seg[0] !== 8 || !width || !height || width > READY_MAX_SIDE || height > READY_MAX_SIDE) return null;
+      if (channels !== 1 && channels !== 3) return null; // CMYK → converted
+      size = { width, height };
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
 /**
  * Windows BMP → raw pixels (sharp's standard build cannot read BMP). Uncompressed 24 / 32-bit (BI_RGB, BI_BITFIELDS
  * with the usual masks) and 1 / 4 / 8-bit palette images, bottom-up or top-down. Anything else → null.

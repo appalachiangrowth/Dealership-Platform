@@ -63,9 +63,30 @@ export class VehiclesService {
     private readonly photoJobs: PhotoJobsService,
   ) {}
 
-  /** Every inventory change: update the CarGurus queue / live feed (never blocks the save). */
-  private changed(tenantId: string, user: AuthUser) {
-    return this.cargurus.afterInventoryChange(tenantId, user.login);
+  /**
+   * Every inventory change: update the CarGurus queue / live feed — in the background, so the save answers at once.
+   * Debounced per dealer (1.5 s after the last change): saving a vehicle, a bulk action or a photo import that
+   * touches many vehicles rebuilds the feed once, and never two rebuilds of the same dealer at the same time.
+   */
+  private feedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private feedRuns = new Map<string, Promise<void>>();
+  private changed(tenantId: string, user: AuthUser): Promise<void> {
+    clearTimeout(this.feedTimers.get(tenantId));
+    this.feedTimers.set(
+      tenantId,
+      setTimeout(() => {
+        this.feedTimers.delete(tenantId);
+        const prev = this.feedRuns.get(tenantId) ?? Promise.resolve();
+        const run = prev
+          .then(() => this.cargurus.afterInventoryChange(tenantId, user.login))
+          .catch(() => {})
+          .finally(() => {
+            if (this.feedRuns.get(tenantId) === run) this.feedRuns.delete(tenantId);
+          });
+        this.feedRuns.set(tenantId, run);
+      }, 1500),
+    );
+    return Promise.resolve();
   }
 
   private serialize(v: Vehicle) {

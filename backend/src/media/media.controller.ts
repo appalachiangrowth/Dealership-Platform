@@ -43,14 +43,27 @@ export class MediaController {
     const on = /^(1|true|yes|on)$/i.test(enhance || '') && folder !== 'site' && folder !== 'favicon';
     const custom = on && background === 'custom' && customBackground ? await this.media.readSource(t, customBackground).catch(() => null) : null;
     const opts = { enhance: on, background: background && !(background === 'custom' && !custom) ? background : undefined, custom };
+    // several photos in one request: 3 at a time (1 with Photo Studio, which is heavy), answered in upload order
+    const list = files || [];
+    const done: ({ ok: Awaited<ReturnType<MediaService['save']>> } | { error: string })[] = new Array(list.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const i = next++;
+        try {
+          done[i] = { ok: await this.media.save(t, list[i], u, folder, opts) };
+        } catch (e) {
+          done[i] = { error: (e as Error).message };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(on ? 1 : 3, list.length) }, worker));
     const out = [];
     const errors = [];
-    for (const f of files || []) {
-      try {
-        out.push(await this.media.save(t, f, u, folder, opts));
-      } catch (e) {
-        errors.push({ file: f.originalname, error: (e as Error).message });
-      }
+    for (let i = 0; i < list.length; i++) {
+      const d = done[i];
+      if ('ok' in d) out.push(d.ok);
+      else errors.push({ file: list[i].originalname, error: d.error });
     }
     return { files: out, errors };
   }

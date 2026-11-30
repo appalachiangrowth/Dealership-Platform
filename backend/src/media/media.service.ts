@@ -7,7 +7,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { randomHex } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { VehiclePhotoEnhancerService } from './photo-enhancer.service.js';
-import { JpegError, isoBrand, toJpeg } from './jpeg.js';
+import { JpegError, isoBrand, readyJpeg, toJpeg } from './jpeg.js';
 import { downloadPublicImage } from './safe-download.js';
 
 export const UPLOAD_ROOT = join(process.cwd(), 'uploads');
@@ -35,6 +35,9 @@ const KEEP_IN_SITE = ['jpg', 'png', 'gif', 'webp'];
 /** favicons (folder "favicon") may also be .ico or .svg files */
 const KEEP_AS_FAVICON = [...KEEP_IN_SITE, 'ico', 'svg'];
 const FAVICON_MAX = 1024 * 1024;
+
+/** upload size limit per dealer (Business settings), kept for a minute: a batch of 20 photos asks the database once */
+const LIMIT_TTL = 60_000;
 
 /**
  * .ico and .svg, accepted only as favicons. An SVG must be a plain drawing: no scripts, event handlers, external
@@ -75,6 +78,17 @@ export class MediaService {
     private readonly enhancer: VehiclePhotoEnhancerService,
   ) {}
 
+  private limits = new Map<string, { mb: number; at: number }>();
+  private async maxUploadMb(tenantId: string) {
+    const hit = this.limits.get(tenantId);
+    if (hit && Date.now() - hit.at < LIMIT_TTL) return hit.mb;
+    const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { maxUploadMb: true } });
+    const mb = s?.maxUploadMb || 12;
+    if (this.limits.size > 2000) this.limits.clear();
+    this.limits.set(tenantId, { mb, at: Date.now() });
+    return mb;
+  }
+
   /**
    * Saves one photo. opts.enhance (vehicle photos with "Auto White Studio Background" on): the vehicle is put on a
    * white studio background first; when that is not possible the original photo is saved exactly as before.
@@ -82,6 +96,10 @@ export class MediaService {
    *
    * JPEG: every vehicle photo (any folder except 'site') is converted to a .jpeg file — EXIF rotation applied,
    * transparency flattened on white, quality 90 (see jpeg.ts) — whether the white background is on or off.
+   * Fast path: a JPEG that is already small and clean (< 500 KB, ≤ 1600 px, no Exif / GPS block — what the portals
+   * send after resizing in the browser) is stored as it is, without decoding and re-encoding it (readyJpeg in jpeg.ts).
+   * WebP, PNG, HEIC, … and bigger JPEGs are converted as before (CarGurus / Facebook feeds expect .jpeg files).
+   * Saving a photo has no other side effects (no feed or website rebuild): those run when the vehicle is saved.
    * Logo / website images ('site') keep JPG / PNG / GIF / WebP as they are; other formats there become JPEG too.
    */
   async save(
@@ -93,8 +111,7 @@ export class MediaService {
   ) {
     if (!file?.buffer?.length) throw new BadRequestException('No file received');
     if (!opts.skipSizeCheck) {
-      const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { maxUploadMb: true } });
-      const maxMb = s?.maxUploadMb || 12;
+      const maxMb = await this.maxUploadMb(tenantId);
       if (file.size > maxMb * 1024 * 1024) throw new BadRequestException(`The photo is larger than ${maxMb} MB`);
     }
     const favicon = folder === 'favicon';
@@ -111,8 +128,9 @@ export class MediaService {
     if (favicon) folder = 'site';
     if (!site || !(favicon ? KEEP_AS_FAVICON : KEEP_IN_SITE).includes(kind.ext)) {
       let jpg: Awaited<ReturnType<typeof toJpeg>>;
+      const ready = !site && kind.ext === 'jpg' ? readyJpeg(buffer) : null;
       try {
-        jpg = await toJpeg(buffer);
+        jpg = ready ? { buffer, ...ready } : await toJpeg(buffer);
       } catch (e) {
         throw new BadRequestException(e instanceof JpegError ? `The photo could not be converted: ${e.message}` : 'The photo could not be converted to JPEG');
       }
