@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, Rss, ShieldAlert, X, Send, Check, Bell, FileSignature, ChevronDown,
+  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, Rss, ShieldAlert, X, Send, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings,
 } from 'lucide-react';
 import { api, auth, mediaUrl, siteUrl, PLATFORM_ADMIN_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -25,6 +25,10 @@ export interface DealerTenant {
 
 const TenantCtx = createContext<{ tenant: DealerTenant | null; support: boolean; refreshTenant: () => void }>({ tenant: null, support: false, refreshTenant: () => {} });
 export const useTenant = () => useContext(TenantCtx);
+
+/** one row of the account menu */
+const MENU_ITEM =
+  'flex w-full items-center gap-3 px-3.5 py-2 text-left text-sm font-medium text-[#0F172A] outline-none transition hover:bg-[#F1F5F9] focus-visible:bg-[#F1F5F9]';
 
 type SubItem = { href: string; label: string; feature?: string };
 /**
@@ -105,6 +109,31 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
   }, [tenant, pathname, can]);
 
   useEffect(() => setOpen(false), [pathname]);
+
+  // the account menu (avatar at the bottom of the sidebar): closes on a new page, an outside click or Escape
+  const [userMenu, setUserMenu] = useState(false);
+  /** the sidebar is drawn twice (desktop + phone drawer): the copy of an element that is on screen */
+  const onScreen = (sel: string) => Array.from(document.querySelectorAll<HTMLElement>(sel)).find((el) => el.offsetParent !== null) || null;
+  useEffect(() => setUserMenu(false), [pathname]);
+  useEffect(() => {
+    if (!userMenu) return;
+    const outside = (e: MouseEvent | TouchEvent) => {
+      if (!(e.target as Element | null)?.closest?.('[data-user-menu]')) setUserMenu(false);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setUserMenu(false);
+      onScreen('[data-user-menu] > button[aria-haspopup]')?.focus();
+    };
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('touchstart', outside);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('touchstart', outside);
+      document.removeEventListener('keydown', key);
+    };
+  }, [userMenu]);
 
   // dropdowns opened / closed by hand; on every new page they go back to the default (the one holding the page is open)
   const [openMenus, setOpenMenus] = useState<Record<string, boolean>>({});
@@ -228,6 +257,19 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
         <div className="flex min-w-0 flex-col">
           <span className="truncate text-base font-bold text-white">{tenant.name}</span>
           <span className="text-xs text-[#94A3B8]">Dealer Portal</span>
+          <a
+            href={siteUrl(tenant)}
+            target="_blank"
+            rel="noreferrer"
+            className="mt-1 inline-flex w-fit items-center gap-1.5 rounded-full text-xs font-semibold text-[#93C5FD] transition hover:text-white"
+          >
+            <span className="relative flex h-2 w-2" aria-hidden>
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#22C55E] opacity-60 motion-reduce:animate-none" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-[#22C55E]" />
+            </span>
+            View Live Website
+            <ExternalLink className="h-3 w-3" aria-hidden />
+          </a>
         </div>
       </div>
 
@@ -240,10 +282,10 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
         </Link>
       )}
 
-      <nav aria-label="Main" className="-mx-1 flex flex-1 flex-col gap-[18px] overflow-y-auto px-1">
+      <nav aria-label="Main" className="-mx-1 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-1">
         {visible.map((g, gi) => (
-          <div key={gi} className="flex flex-col gap-0.5">
-            {g.title && <span className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#94A3B8]">{g.title}</span>}
+          // one list: no section headings, only a thin line between the groups
+          <div key={gi} className={cx('flex flex-col gap-0.5', gi > 0 && 'border-t border-[#1E293B] pt-3')}>
             {g.items.map((i) => {
               const subs = (i.sub || []).filter((s) => !s.feature || tenant.features[s.feature] !== false);
               const cur = subs.length ? activeSub({ ...i, sub: subs }) : null;
@@ -330,32 +372,77 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
         ))}
       </nav>
 
-      <div className="flex flex-col gap-3.5">
-        <div className="flex flex-col gap-2 rounded-xl border border-[#1E293B] bg-[#131D33] p-3.5">
-          <div className="flex items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
-            <span className="text-[13px] font-semibold text-white">Website is live</span>
+      {/* account: the whole footer opens a small menu (website, profile, settings, password, sign out) */}
+      <div className="relative border-t border-[#1E293B] pt-3" data-user-menu>
+        {userMenu && (
+          <div
+            role="menu"
+            aria-label="Account"
+            className="absolute bottom-full left-0 right-0 z-50 mb-2 flex flex-col overflow-hidden rounded-xl border border-[#E5E9F0] bg-white py-1.5 text-sm text-[#0F172A] shadow-[0_18px_40px_rgba(2,6,23,0.35)]"
+            onKeyDown={(e) => {
+              // ↑ / ↓ move between the items
+              if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+              e.preventDefault();
+              const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+              const i = items.indexOf(document.activeElement as HTMLElement);
+              items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+            }}
+          >
+            <div className="px-3.5 pb-2 pt-1.5">
+              <div className="truncate font-semibold">{me.user.name || me.user.login}</div>
+              <div className="truncate text-xs text-[#64748B]">{tenant.name}</div>
+            </div>
+            <div className="my-1 h-px bg-[#E5E9F0]" />
+            <a role="menuitem" href={siteUrl(tenant)} target="_blank" rel="noreferrer" className={MENU_ITEM}>
+              <span className="flex h-[18px] w-[18px] items-center justify-center" aria-hidden>
+                <span className="h-2 w-2 rounded-full bg-[#22C55E] shadow-[0_0_0_3px_rgba(34,197,94,0.2)]" />
+              </span>
+              <span className="flex-1">View Live Website</span>
+              <ExternalLink className="h-3.5 w-3.5 text-[#94A3B8]" aria-hidden />
+            </a>
+            <div className="my-1 h-px bg-[#E5E9F0]" />
+            {can('business') && (
+              <Link role="menuitem" href="/dealer/business" className={MENU_ITEM}>
+                <Store className="h-[18px] w-[18px] text-[#64748B]" strokeWidth={1.8} aria-hidden /> Business Profile
+              </Link>
+            )}
+            {can('users') && (
+              <Link role="menuitem" href="/dealer/team" className={MENU_ITEM}>
+                <Settings className="h-[18px] w-[18px] text-[#64748B]" strokeWidth={1.8} aria-hidden /> Account Settings
+              </Link>
+            )}
+            {!support && (
+              <Link role="menuitem" href="/dealer/account" className={MENU_ITEM}>
+                <KeyRound className="h-[18px] w-[18px] text-[#64748B]" strokeWidth={1.8} aria-hidden /> Change Password
+              </Link>
+            )}
+            <div className="my-1 h-px bg-[#E5E9F0]" />
+            <button role="menuitem" type="button" onClick={logout} className={cx(MENU_ITEM, 'text-[#B91C1C] hover:bg-[#FEF2F2] hover:text-[#B91C1C] focus-visible:bg-[#FEF2F2]')}>
+              <LogOut className="h-[18px] w-[18px]" strokeWidth={1.8} aria-hidden /> Sign Out
+            </button>
           </div>
-          <span className="text-xs text-[#94A3B8]">Visitors can see your published vehicles right now.</span>
-          <a href={siteUrl(tenant)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#93C5FD] hover:underline">
-            View website <ExternalLink className="h-3.5 w-3.5" />
-          </a>
-        </div>
-        <div className="flex items-center gap-2.5 border-t border-[#1E293B] px-1.5 pt-3">
+        )}
+        <button
+          type="button"
+          aria-haspopup="menu"
+          aria-expanded={userMenu}
+          onClick={() => {
+            setUserMenu((o) => !o);
+            // put the keyboard on the first item once the menu is open
+            setTimeout(() => onScreen('[data-user-menu] [role="menuitem"]')?.focus({ preventScroll: true }), 0);
+          }}
+          className={cx(
+            'flex w-full items-center gap-2.5 rounded-lg px-1.5 py-1.5 text-left transition hover:bg-[#1E293B]',
+            userMenu && 'bg-[#1E293B]',
+          )}
+        >
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#2563EB] text-sm font-bold text-white">{initials}</span>
-          <div className="flex min-w-0 flex-1 flex-col">
+          <span className="flex min-w-0 flex-1 flex-col">
             <span className="truncate text-sm font-semibold text-white">{me.user.name || me.user.login}</span>
             <span className="truncate text-xs text-[#94A3B8]">{support ? 'Platform owner' : me.catalog.roles[me.user.role]?.label || me.user.role}</span>
-          </div>
-          {!support && (
-            <Link href="/dealer/account" title="Password" aria-label="Account settings" className="flex h-9 w-9 items-center justify-center rounded-lg text-[#94A3B8] hover:bg-[#1E293B] hover:text-white">
-              <KeyRound className="h-[18px] w-[18px]" />
-            </Link>
-          )}
-          <button onClick={logout} title="Log out" aria-label="Log out" className="flex h-9 w-9 items-center justify-center rounded-lg text-[#94A3B8] hover:bg-[#1E293B] hover:text-white">
-            <LogOut className="h-[18px] w-[18px]" />
-          </button>
-        </div>
+          </span>
+          <ChevronsUpDown className="h-4 w-4 shrink-0 text-[#94A3B8]" aria-hidden />
+        </button>
       </div>
     </aside>
   );
