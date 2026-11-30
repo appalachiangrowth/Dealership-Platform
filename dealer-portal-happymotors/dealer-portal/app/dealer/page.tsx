@@ -228,25 +228,28 @@ export default function DealerOverview() {
 
       {/* Key numbers */}
       <section aria-label="Key numbers" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-        <StatCard label="Vehicles for sale" icon={Car} value={published} sub={`${data.vehicles.draft} draft${data.vehicles.draft === 1 ? '' : 's'} · ${data.vehicles.sold} sold`} />
+        <StatCard
+          label="Vehicles for sale"
+          icon={Car}
+          href={canInv ? '/dealer/inventory' : undefined}
+          value={published}
+          sub={`${data.vehicles.draft} draft${data.vehicles.draft === 1 ? '' : 's'} · ${data.vehicles.sold} sold`}
+        />
         <StatCard
           label="Inquiries · last 7 days"
           icon={Mail}
+          href={can('leads') ? '/dealer/leads' : undefined}
           value={data.leads.last7}
           sub={`${data.leads.unread ? `${data.leads.unread} unread` : 'No unread messages'} · ${data.leads.last30} in the last 30 days`}
         />
         <StatCard
           label="Blog posts"
           icon={Newspaper}
+          href={can('blog') && features.blog !== false ? '/dealer/blog' : undefined}
           value={data.posts}
           sub={
-            !data.posts && can('blog') && features.blog !== false ? (
-              <Link href="/dealer/blog" className={lnk}>
-                Write your first post →
-              </Link>
-            ) : (
-              'published'
-            )
+            // the whole card is the link to the blog (no link inside a link)
+            !data.posts && can('blog') && features.blog !== false ? <span className={lnk}>Write your first post →</span> : 'published'
           }
         />
       </section>
@@ -269,7 +272,10 @@ export default function DealerOverview() {
                 </span>
               </div>
               {nextSteps.map((n, i) => (
-                <div key={n.key} className={cx('flex flex-wrap items-center gap-4 px-5 py-4', i < nextSteps.length - 1 && 'border-b border-[#E5E9F0]')}>
+                <div
+                  key={n.key}
+                  className={cx('relative flex cursor-pointer flex-wrap items-center gap-4 px-5 py-4 transition hover:bg-[#F8FAFC]', i < nextSteps.length - 1 && 'border-b border-[#E5E9F0]')}
+                >
                   <span className={cx(iconTile, 'h-10 w-10')}>
                     <n.icon className="h-5 w-5" />
                   </span>
@@ -285,7 +291,8 @@ export default function DealerOverview() {
                     </div>
                     <span className="text-[13px] text-[#526077]">{n.desc}</span>
                   </div>
-                  <Link href={n.href} className={n.primary ? btnP : btnS}>
+                  {/* the whole row opens it: this link's ::after covers the row (no nested links) */}
+                  <Link href={n.href} className={cx(n.primary ? btnP : btnS, "after:absolute after:inset-0 after:rounded-[inherit] after:content-['']")}>
                     {n.action}
                   </Link>
                 </div>
@@ -414,9 +421,10 @@ export default function DealerOverview() {
   );
 }
 
-function StatCard({ label, value, sub, icon: Icon }: { label: string; value: React.ReactNode; sub?: React.ReactNode; icon: React.ElementType }) {
-  return (
-    <div className={cx(card, 'flex flex-col gap-2.5 p-[18px]')}>
+/** One key number. With `href` the whole card (icon included) opens that page. */
+function StatCard({ label, value, sub, icon: Icon, href }: { label: string; value: React.ReactNode; sub?: React.ReactNode; icon: React.ElementType; href?: string }) {
+  const body = (
+    <>
       <div className="flex items-center justify-between">
         <span className="text-[13px] font-semibold text-[#526077]">{label}</span>
         <span className={cx(iconTile, 'h-[34px] w-[34px] rounded-[9px]')}>
@@ -425,6 +433,19 @@ function StatCard({ label, value, sub, icon: Icon }: { label: string; value: Rea
       </div>
       <span className="text-[30px] font-bold leading-none tracking-[-0.02em] tabular-nums text-[#0F172A]">{value}</span>
       {sub && <span className="text-[13px] text-[#526077]">{sub}</span>}
-    </div>
+    </>
+  );
+  if (!href) return <div className={cx(card, 'flex flex-col gap-2.5 p-[18px]')}>{body}</div>;
+  return (
+    <Link
+      href={href}
+      aria-label={`${label}: open`}
+      className={cx(
+        card,
+        'flex cursor-pointer flex-col gap-2.5 p-[18px] transition duration-150 hover:-translate-y-0.5 hover:border-[#BFD3FE] hover:shadow-[0_6px_16px_rgba(15,23,42,0.08)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]',
+      )}
+    >
+      {body}
+    </Link>
   );
 }

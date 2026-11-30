@@ -55,7 +55,7 @@ export function FbHeader() {
         ? { tone: 'ok', text: 'Connected', line: 'Facebook is resting to save resources. It wakes up by itself when you post, so the first post may take a few extra seconds.' }
         : state.browserOpen
           ? { tone: 'warn', text: 'Waiting for you to log in', line: 'Log in to Facebook in the browser below. You only need to do this once.' }
-          : { tone: 'mute', text: 'Not connected', line: 'This is a one-time process — connect once and your login stays saved.' };
+          : { tone: 'mute', text: 'Not connected', line: 'Connect your account for easy future access.' };
 
   /** nothing connected and no browser open: the plain "connect once" card */
   const notConnected = !!state && !loggedIn && !known && !state.browserOpen;

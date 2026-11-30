@@ -139,9 +139,8 @@ export default function MarketplacePage() {
 
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="New listings today" value={`${data?.publishedToday ?? 0} / ${data?.dailyLimit ?? 5}`} sub="daily limit for your Facebook login" />
-        <Stat label="Publishing" value={data?.autoPublish === 'off' ? 'You click Publish' : 'Automatic'} sub={data?.autoPublish === 'off' ? 'the form is filled, you press Publish' : 'Next + Publish are clicked for you'} />
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Stat label="New listings today" value={`${data?.publishedToday ?? 0} / ${data?.dailyLimit ?? 5}`} sub="daily limit allowed for Facebook posting" />
         <Stat label="Queue" value={data?.queue.length ?? 0} sub={state?.mp.running ? 'working…' : 'one vehicle at a time'} />
         <Stat
           label="Now"

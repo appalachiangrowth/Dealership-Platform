@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, Rss, ShieldAlert, X, Send, Check, Bell, FileSignature,
+  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, Rss, ShieldAlert, X, Send, Check, Bell, FileSignature, ChevronDown,
 } from 'lucide-react';
 import { api, auth, mediaUrl, siteUrl, PLATFORM_ADMIN_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -26,7 +26,13 @@ export interface DealerTenant {
 const TenantCtx = createContext<{ tenant: DealerTenant | null; support: boolean; refreshTenant: () => void }>({ tenant: null, support: false, refreshTenant: () => {} });
 export const useTenant = () => useContext(TenantCtx);
 
-type Item = { href: string; label: string; icon: React.ElementType; perm: string[]; feature?: string; badge?: number; done?: boolean; sub?: { href: string; label: string }[] };
+type SubItem = { href: string; label: string; feature?: string };
+/**
+ * A sidebar item. With `sub` it is a dropdown (chevron; open by default on any of its pages, toggled on click).
+ * `group: true` = the row itself only opens / closes the dropdown (Themes & Design, FB Poster); otherwise the row
+ * is still a link (Inventory, Website content) and the chevron next to it opens / closes its sub-items.
+ */
+type Item = { href: string; label: string; icon: React.ElementType; perm: string[]; feature?: string; badge?: number; done?: boolean; sub?: SubItem[]; group?: boolean };
 
 export function DealerShell({ children }: { children: React.ReactNode }) {
   const { me, loading, logout, can } = useSession();
@@ -100,6 +106,10 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => setOpen(false), [pathname]);
 
+  // dropdowns opened / closed by hand; on every new page they go back to the default (the one holding the page is open)
+  const [openMenus, setOpenMenus] = useState<Record<string, boolean>>({});
+  useEffect(() => setOpenMenus({}), [pathname]);
+
   const onOverview = pathname === '/dealer';
   useEffect(() => {
     if (!tenant || !can('dashboard')) return;
@@ -112,36 +122,67 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
 
   const done = (...ids: string[]) => !!setup && ids.every((id) => setup.done.has(id));
   const groups: { title?: string; items: Item[] }[] = [
-    { items: [{ href: '/dealer', label: 'Overview', icon: House, perm: ['dashboard'] }] },
+    { items: [{ href: '/dealer', label: 'Home', icon: House, perm: ['dashboard'] }] },
     {
       title: 'Your website',
       items: [
         { href: '/dealer/business', label: 'Business details', icon: Store, perm: ['business'], done: done('business', 'logo', 'hours') },
         {
           href: '/dealer/design',
-          label: 'Design & colors',
+          label: 'Themes & Design',
           icon: Palette,
           perm: ['design'],
           done: done('design'),
+          group: true,
           sub: [
+            { href: '/dealer/design', label: 'Design & Colors' },
             { href: '/dealer/design/pages', label: 'Add Pages' },
             { href: '/dealer/design/custom', label: 'Add Custom Design / Theme' },
           ],
         },
-        { href: '/dealer/content', label: 'Website content', icon: FileText, perm: ['content'], done: done('content') },
+        {
+          href: '/dealer/content',
+          label: 'Website content',
+          icon: FileText,
+          perm: ['content'],
+          done: done('content'),
+          sub: [{ href: '/dealer/content/branding', label: 'Photo branding' }],
+        },
       ],
     },
     {
       title: 'Inventory & marketing',
       items: [
-        { href: '/dealer/inventory', label: 'Inventory', icon: Car, perm: ['inventory'], badge: setup?.forSale },
+        {
+          href: '/dealer/inventory',
+          label: 'Inventory',
+          icon: Car,
+          perm: ['inventory'],
+          badge: setup?.forSale,
+          sub: [
+            { href: tenant.features.ai !== false ? '/dealer/inventory/ai' : '/dealer/inventory/ai?mode=manual', label: 'AI listing & VIN decoder' },
+            { href: '/dealer/inventory/import', label: 'Import vehicles' },
+          ],
+        },
+        { href: '/dealer/leads', label: 'Leads & inquiries', icon: Mail, perm: ['leads'], badge: unread },
         { href: '/dealer/deals', label: 'Deals / Bill of Sale', icon: FileSignature, perm: ['inventory'] },
         { href: '/dealer/cargurus', label: 'CarGurus feed', icon: Rss, perm: ['inventory'], feature: 'cargurus' },
-        { href: '/dealer/facebook', label: 'FB Poster', icon: Send, perm: ['inventory'], feature: 'facebook' },
+        {
+          href: '/dealer/facebook',
+          label: 'FB Poster',
+          icon: Send,
+          perm: ['inventory'],
+          feature: 'facebook',
+          group: true,
+          sub: [
+            { href: '/dealer/facebook', label: 'Create a post' },
+            { href: '/dealer/facebook/history', label: 'Posting history' },
+            { href: '/dealer/facebook/marketplace', label: 'Marketplace' },
+          ],
+        },
         { href: '/dealer/blog', label: 'Blog & news', icon: Newspaper, perm: ['blog'], feature: 'blog' },
       ],
     },
-    { title: 'Customers', items: [{ href: '/dealer/leads', label: 'Leads & inquiries', icon: Mail, perm: ['leads'], badge: unread }] },
     {
       title: 'Settings',
       items: [{ href: '/dealer/team', label: 'Team & permissions', icon: Users, perm: ['users'] }],
@@ -153,6 +194,18 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
   // editors with a live website preview use the full width
   const wide = pathname.startsWith('/dealer/content') || (pathname.startsWith('/dealer/design') && !/^\/dealer\/design\/(pages|custom)/.test(pathname));
   const isActive = (href: string) => (href === '/dealer' ? pathname === '/dealer' : pathname.startsWith(href));
+  /** a path is on a page (that page or one under it; ?query is ignored) */
+  const onPage = (href: string) => {
+    const p = href.split('?')[0];
+    return pathname === p || pathname.startsWith(`${p}/`);
+  };
+  /** the sub-item of a dropdown that is the current page: the most specific match (Design & Colors vs Add Pages) */
+  const activeSub = (i: Item) => {
+    const hits = (i.sub || []).filter((s) => onPage(s.href)).sort((a, b) => b.href.length - a.href.length);
+    return hits[0]?.href ?? null;
+  };
+  const menuOpen = (i: Item) => openMenus[i.label] ?? !!(activeSub(i) || (i.group && onPage(i.href)));
+  const toggleMenu = (i: Item) => setOpenMenus((m) => ({ ...m, [i.label]: !menuOpen(i) }));
   const initials = (me.user.name || me.user.login).split(/\s+/).map((s) => s[0]).join('').slice(0, 2).toUpperCase();
 
   const exitSupport = () => {
@@ -192,41 +245,84 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
           <div key={gi} className="flex flex-col gap-0.5">
             {g.title && <span className="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[#94A3B8]">{g.title}</span>}
             {g.items.map((i) => {
-              // on a sub-page only the sub-item is highlighted
-              const active = i.sub?.some((x) => pathname.startsWith(x.href)) ? false : isActive(i.href);
-              return (
-                <div key={i.href} className="flex flex-col gap-0.5">
-                <Link
-                  key={i.href}
-                  href={i.href}
-                  aria-current={active ? 'page' : undefined}
-                  className={cx(
-                    'flex items-center gap-3 rounded-lg px-3 py-[9px] text-sm transition',
-                    active ? 'bg-[#1E3A8A] font-semibold text-white' : 'font-medium text-[#CBD5E1] hover:bg-[#1E293B]',
-                  )}
-                >
+              const subs = (i.sub || []).filter((s) => !s.feature || tenant.features[s.feature] !== false);
+              const cur = subs.length ? activeSub({ ...i, sub: subs }) : null;
+              const isOpen = subs.length ? menuOpen(i) : false;
+              // a closed dropdown holding the current page is highlighted itself; an open one highlights the sub-item
+              const active = cur ? !isOpen : i.group ? false : isActive(i.href);
+              const rowCls = cx(
+                'flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-[9px] text-left text-sm transition',
+                active ? 'bg-[#1E3A8A] font-semibold text-white' : 'font-medium text-[#CBD5E1] hover:bg-[#1E293B]',
+              );
+              const inner = (
+                <>
                   <i.icon className="h-[18px] w-[18px] shrink-0" strokeWidth={1.8} />
-                  <span className="flex-1 truncate">{i.label}</span>
+                  <span className="flex-1 truncate" title={i.label}>
+                    {i.label}
+                  </span>
                   {i.done && <Check className="h-4 w-4 text-[#22C55E]" strokeWidth={2.4} aria-label="Complete" />}
                   {!!i.badge && <span className="rounded-full bg-[#1E293B] px-2 py-px text-xs font-semibold text-[#CBD5E1]">{i.badge}</span>}
-                </Link>
-                {/* sub-menu (Design & colors › Add Pages / Add Custom Design / Theme) */}
-                {i.sub?.map((s) => {
-                  const on = pathname.startsWith(s.href);
-                  return (
-                    <Link
-                      key={s.href}
-                      href={s.href}
-                      aria-current={on ? 'page' : undefined}
-                      className={cx(
-                        'ml-[30px] flex items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] transition',
-                        on ? 'border-l-[#93C5FD] bg-[#1E293B] font-semibold text-white' : 'text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#E2E8F0]',
+                </>
+              );
+              const chevron = <ChevronDown className={cx('h-4 w-4 shrink-0 text-[#94A3B8] transition-transform duration-200', isOpen && 'rotate-180')} aria-hidden />;
+              const menuId = `nav-sub-${i.label.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
+              return (
+                <div key={i.href + i.label} className="flex flex-col gap-0.5">
+                  {i.group && subs.length ? (
+                    // the row only opens / closes the dropdown
+                    <button type="button" onClick={() => toggleMenu(i)} aria-expanded={isOpen} aria-controls={menuId} className={rowCls}>
+                      {inner}
+                      {chevron}
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-0.5">
+                      <Link href={i.href} aria-current={active ? 'page' : undefined} className={rowCls}>
+                        {inner}
+                      </Link>
+                      {subs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleMenu(i)}
+                          aria-expanded={isOpen}
+                          aria-controls={menuId}
+                          aria-label={`${isOpen ? 'Hide' : 'Show'} more ${i.label} options`}
+                          title={`${isOpen ? 'Hide' : 'Show'} more ${i.label} options`}
+                          className="flex h-9 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[#1E293B]"
+                        >
+                          {chevron}
+                        </button>
                       )}
+                    </div>
+                  )}
+                  {/* sub-items (smoothly opening / closing; links stay out of the tab order while closed) */}
+                  {subs.length > 0 && (
+                    <div
+                      id={menuId}
+                      className={cx('grid transition-[grid-template-rows,opacity] duration-200 ease-out', isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0')}
                     >
-                      <span className="truncate">{s.label}</span>
-                    </Link>
-                  );
-                })}
+                      <div className="flex min-h-0 flex-col gap-0.5 overflow-hidden">
+                        {subs.map((s) => {
+                          const on = cur === s.href;
+                          return (
+                            <Link
+                              key={s.href}
+                              href={s.href}
+                              tabIndex={isOpen ? undefined : -1}
+                              aria-hidden={isOpen ? undefined : true}
+                              aria-current={on ? 'page' : undefined}
+                              title={s.label}
+                              className={cx(
+                                'ml-[30px] flex items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] transition',
+                                on ? 'border-l-[#93C5FD] bg-[#1E293B] font-semibold text-white' : 'text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#E2E8F0]',
+                              )}
+                            >
+                              <span className="truncate">{s.label}</span>
+                            </Link>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}

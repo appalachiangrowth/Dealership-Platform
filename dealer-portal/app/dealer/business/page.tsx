@@ -529,7 +529,7 @@ export default function BusinessPage() {
         <div className="flex min-w-0 flex-[1.3_1_480px] flex-col gap-5">
           {/* Dealership details */}
           <section aria-labelledby="dd-h" className={CARD}>
-            <CardHead icon={<Store className="h-[18px] w-[18px]" />} title="Dealership details" sub="How customers know and reach you." />
+            <CardHead icon={<Store className="h-[18px] w-[18px]" />} title="Dealership details" sub="How customers find and contact you." />
             <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-x-4 gap-y-[18px] p-5">
               <div className="flex flex-col gap-1.5">
                 <FieldLabel htmlFor="b-name" label="Dealership name" req tip="Your business name as customers know it. Shown in your website header, page titles and emails to customers." />
@@ -842,8 +842,8 @@ export default function BusinessPage() {
           <section aria-labelledby="ds-h" className={CARD}>
             <CardHead
               icon={<Send className="h-[18px] w-[18px]" />}
-              title="Where your vehicles are sent"
-              sub="We make sure every vehicle has what these need."
+              title="Where We List Your Vehicles"
+              sub="We make sure every vehicle has what these platforms require."
               tip="Choose the outside platforms you list vehicles on. The Add vehicle form then asks for the details those platforms need."
             />
             <div className="flex flex-col gap-2.5 px-5 pb-5 pt-4">

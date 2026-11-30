@@ -18,10 +18,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useTenant } from '@/components/DealerShell';
 import { useToast } from '@/components/toast';
-import { PHOTO_ACCEPT, uploadFiles } from '@/components/ImageUploader';
+import { PHOTO_ACCEPT, uploadFiles, uploadPhoto } from '@/components/ImageUploader';
+import { UploadProgress } from '@/components/UploadProgress';
+import { UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { FbPostModal } from '@/components/fb/FbPostModal';
 import { AQ_CSS } from '@/components/ai/aqStyles';
-import { PhotoGrid } from '@/components/PhotoGrid';
+import { PhotoGrid, type PendingPhoto } from '@/components/PhotoGrid';
 import { api, mediaUrl } from '@/lib/api';
 import { BODY_STYLES, DRIVETRAINS, checkStock, checkVin, normBodyStyle, normDrive, normVin, StockDup, STOCK_TAKEN_RE, VinDup } from '@/lib/vin-check';
 import { trimOptions } from '@/lib/trims';
@@ -153,6 +155,8 @@ const ENTRY_CSS = `
 .aq .drop.over{background-color:#EFF6FF;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Cstyle%3Erect{animation:m 0.9s linear infinite}@keyframes m{to{stroke-dashoffset:-36}}@media (prefers-reduced-motion:reduce){rect{animation:none}}%3C/style%3E%3Crect width='100%25' height='100%25' fill='none' rx='12' ry='12' stroke='%232563EB' stroke-width='3' stroke-dasharray='10 8' stroke-linecap='round'/%3E%3C/svg%3E")}
 @keyframes aq-sheen{0%{background-position:0 0,120% 0}60%,100%{background-position:0 0,-20% 0}}
 @media (prefers-reduced-motion:reduce){.aq .drop{animation:none}}
+/* "Choose photos" while photos are being added / uploaded */
+.aq .btn.off{opacity:.55;pointer-events:none}
 /* "Online Search & Web Address" inside More Options */
 .aq .subsec{display:flex;flex-direction:column;gap:8px;margin-top:18px;padding-top:16px;border-top:1px solid #E5E9F0}
 .aq .subsec h3{margin:0;font-size:14.5px;font-weight:700;color:#0F172A}
@@ -245,10 +249,12 @@ function Tip({ label, children }: { label: string; children: React.ReactNode }) 
  * The first photo is the Cover Photo (website, CarGurus, Facebook); drop a photo on the first spot to make it the cover.
  */
 /** the photos (shared PhotoGrid: same look and drag-and-drop as Edit Vehicle) — photo 1 is the cover */
-function Thumbs({ photos, onChange }: { photos: Photo[]; onChange: (p: Photo[]) => void }) {
+function Thumbs({ photos, onChange, pending, busy }: { photos: Photo[]; onChange: (p: Photo[]) => void; pending?: PendingPhoto[]; busy?: (p: Photo) => boolean }) {
   return (
     <PhotoGrid
       items={photos}
+      pending={pending}
+      busy={busy}
       onChange={onChange}
       keyOf={(p) => String(p.id)}
       srcOf={(p) => p.url}
@@ -328,6 +334,27 @@ export default function AiAddVehiclePage() {
   const [savedDraft, setSavedDraft] = useState<string | null>(null);
   /** photo id → its address on the server (uploaded once), and the photo list sent with the last save */
   const uploadedRef = useRef<Map<number, string>>(new Map());
+  /** photos just picked: local previews (shown at once) while they are prepared, 4 at a time */
+  const [pendingPhotos, setPendingPhotos] = useState<PendingPhoto[]>([]);
+  const [prep, setPrep] = useState<{ done: number; total: number } | null>(null);
+  /** photo upload while saving / publishing (4 at a time) */
+  const [upload, setUpload] = useState<{ done: number; total: number } | null>(null);
+  /** "✓ 18 photos added / uploaded" for a moment after a batch */
+  const [photoDone, setPhotoDone] = useState<{ n: number; label: string } | null>(null);
+  useEffect(() => {
+    if (!photoDone) return;
+    const t = setTimeout(() => setPhotoDone(null), 3500);
+    return () => clearTimeout(t);
+  }, [photoDone]);
+  // local previews (object URLs) of photos being prepared: released when ready, and all of them when leaving the page
+  const prepPreviews = useRef(new Set<string>());
+  useEffect(() => {
+    const set = prepPreviews.current;
+    return () => {
+      set.forEach((u) => URL.revokeObjectURL(u));
+      set.clear();
+    };
+  }, []);
   const sentImages = useRef<string[]>([]);
   // same VIN already in the inventory or sold: shown at once and saving is blocked (the API refuses it too)
   const [dup, setDup] = useState<VinDup | null>(null);
@@ -464,7 +491,8 @@ export default function AiAddVehiclePage() {
    */
   const readPhoto = async (f: File): Promise<Photo | null> => {
     try {
-      return await shrink(f, f.name);
+      // big phone photos → ≤ 1920 px JPEG (fast upload when saving); the small AI copy is made from that
+      return await shrink(await optimizePhoto(f, f.name), f.name);
     } catch {
       /* not readable here: let the server convert it */
     }
@@ -472,7 +500,7 @@ export default function AiAddVehiclePage() {
       const [u] = await uploadFiles([f]);
       const res = await fetch(mediaUrl(u));
       if (!res.ok) return null;
-      return await shrink(await res.blob(), f.name);
+      return await shrink(await optimizePhoto(await res.blob(), f.name), f.name);
     } catch {
       return null;
     }
@@ -481,11 +509,42 @@ export default function AiAddVehiclePage() {
     // HEIC / HEIF files often come without a type on Windows: their name decides
     const files = Array.from(list).filter((f) => f.type.startsWith('image/') || /\.(heic|heif|avif|webp|bmp)$/i.test(f.name));
     if (!files.length) return;
-    const done = await Promise.all(files.map((f) => readPhoto(f)));
+    if (prep || upload) {
+      toast.error('Please wait until the photos being added are done.');
+      return;
+    }
+    // every photo shows up at once as a local preview with a spinner; it turns into a ✓ when it is ready
+    const stamp = Date.now();
+    const items = files.map((f, i) => {
+      const src = URL.createObjectURL(f);
+      prepPreviews.current.add(src);
+      return { key: `prep-${stamp}-${i}`, src, file: f };
+    });
+    setPhotoDone(null);
+    setPendingPhotos(items.map(({ key, src }) => ({ key, src })));
+    setPrep({ done: 0, total: items.length });
+    const done: (Photo | null)[] = new Array(items.length).fill(null);
+    let n = 0;
+    try {
+      await runPool(items, UPLOAD_CONCURRENCY, async (it, i) => {
+        done[i] = await readPhoto(it.file);
+        n++;
+        setPrep({ done: n, total: items.length });
+        setPendingPhotos((p) => p.map((x) => (x.key === it.key ? { ...x, ready: true } : x)));
+      });
+    } finally {
+      for (const it of items) {
+        if (prepPreviews.current.delete(it.src)) URL.revokeObjectURL(it.src);
+      }
+      setPendingPhotos([]);
+      setPrep(null);
+    }
     const ok = done.filter(Boolean) as Photo[];
     if (ok.length < files.length) toast.error(`${files.length - ok.length} file(s) couldn’t be read as pictures.`);
     manualOrder.current = false;
+    // all of them join the list in one go (in the order picked), so the AI reads the photos once
     setPhotos([...photosRef.current, ...ok]);
+    if (ok.length) setPhotoDone({ n: ok.length, label: 'added' });
   };
   const changePhotos = (p: Photo[]) => {
     manualOrder.current = true;
@@ -1040,12 +1099,30 @@ export default function AiAddVehiclePage() {
   const uploadAll = async () => {
     const list = photosRef.current;
     const todo = list.filter((p) => !uploadedRef.current.has(p.id));
-    for (let i = 0; i < todo.length; i += 8) {
-      setSaving(`Uploading photos (${Math.min(i + 8, todo.length)} of ${todo.length})…`);
-      const chunk = todo.slice(i, i + 8);
-      const files = chunk.map((p, k) => (p.file instanceof File ? p.file : new File([p.file], `photo-${i + k + 1}.jpg`, { type: 'image/jpeg' })));
-      const urls = await uploadFiles(files);
-      chunk.forEach((p, k) => urls[k] && uploadedRef.current.set(p.id, urls[k]));
+    if (todo.length) {
+      let n = 0;
+      const errors: string[] = [];
+      setSaving(`Uploading photos (0 of ${todo.length})…`);
+      setUpload({ done: 0, total: todo.length });
+      try {
+        // one photo per request, 4 at a time; the photos were already made smaller when they were picked
+        await runPool(todo, UPLOAD_CONCURRENCY, async (p, k) => {
+          const file = p.file instanceof File ? p.file : new File([p.file], `photo-${k + 1}.jpg`, { type: 'image/jpeg' });
+          try {
+            uploadedRef.current.set(p.id, await uploadPhoto(file, { optimize: false }));
+          } catch (e) {
+            errors.push((e as Error).message);
+          }
+          n++;
+          setUpload({ done: n, total: todo.length });
+          setSaving(`Uploading photos (${n} of ${todo.length})…`);
+        });
+      } finally {
+        setUpload(null);
+      }
+      // photos that made it are kept (not uploaded again when trying once more)
+      if (errors.length) throw new Error(errors.join('\n'));
+      setPhotoDone({ n: todo.length, label: 'uploaded' });
     }
     return list.map((p) => uploadedRef.current.get(p.id)).filter((u): u is string => !!u);
   };
@@ -1298,7 +1375,7 @@ export default function AiAddVehiclePage() {
                   )}
                   <div className="bd">
                     <div
-                      className={`drop${dropOver === at ? ' over' : ''}`}
+                      className={`drop${dropOver === at || prep || upload ? ' over' : ''}`}
                       onDragEnter={(e) => {
                         if (!e.dataTransfer.types.includes('Files')) return;
                         e.preventDefault();
@@ -1315,15 +1392,28 @@ export default function AiAddVehiclePage() {
                         setDropOver('');
                         if (e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
                       }}
+                      aria-busy={!!(prep || upload)}
                     >
+                      {(prep || upload || photoDone) && (
+                        <div style={{ alignSelf: 'stretch', width: '100%' }}>
+                          <UploadProgress
+                            done={(prep || upload)?.done ?? 0}
+                            total={(prep || upload)?.total ?? 0}
+                            label={upload ? 'Uploading photos' : 'Adding photos'}
+                            finished={photoDone?.n ?? null}
+                            finishedLabel={photoDone?.label}
+                          />
+                        </div>
+                      )}
                       <b>Drag photos here</b>
                       <span style={{ color: '#526077' }}>or</span>
-                      <label className="btn">
+                      <label className={`btn${prep || upload ? ' off' : ''}`} aria-disabled={!!(prep || upload)}>
                         <input
                           type="file"
                           accept={PHOTO_ACCEPT}
                           multiple
                           className="sr"
+                          disabled={!!(prep || upload)}
                           onChange={(e) => {
                             if (e.target.files) void addFiles(e.target.files);
                             e.target.value = '';
@@ -1333,7 +1423,12 @@ export default function AiAddVehiclePage() {
                       </label>
                       <span className="hint">{manual ? 'Upload multiple photos at once.' : 'Upload multiple photos at once. AI puts them in the best order.'}</span>
                     </div>
-                    <Thumbs photos={photos} onChange={changePhotos} />
+                    <Thumbs
+                      photos={photos}
+                      onChange={changePhotos}
+                      pending={pendingPhotos}
+                      busy={upload ? (p) => !uploadedRef.current.has(p.id) : undefined}
+                    />
                     {aiBar}
                   </div>
                 </div>

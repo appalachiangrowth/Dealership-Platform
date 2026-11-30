@@ -81,7 +81,7 @@ export default function FbHistoryPage() {
             <h2 id="act-h" className="m-0 text-base font-bold text-[#0F172A]">
               Recent posting
             </h2>
-            <span className="text-[13px] text-[#526077]">Select a run to see what happened on each Page.</span>
+            <span className="text-[13px] text-[#526077]">Select a run to see how each Page performed.</span>
           </div>
         </div>
 

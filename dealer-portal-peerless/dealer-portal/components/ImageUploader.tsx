@@ -1,9 +1,11 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ImagePlus, Link2, Sparkles, Upload } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
-import { PhotoGrid } from './PhotoGrid';
+import { PhotoGrid, type PendingPhoto } from './PhotoGrid';
+import { UploadProgress } from './UploadProgress';
+import { UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { STUDIO_SWITCH_VISIBLE, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
 import { useToast } from './toast';
 import { Button, Input, Spinner, Toggle, cx } from './ui';
@@ -47,7 +49,34 @@ export async function photoFromLink(link: string, enhance: boolean): Promise<{ u
   return { url: r.url, enhanced: !!r.enhanced, note: r.enhanceNote || '' };
 }
 
+/**
+ * One vehicle photo → its address on the server. Big phone photos are made smaller first (optimizePhoto);
+ * `optimize: false` for a photo that was already optimized (Add Vehicle prepares them when they are picked).
+ */
+export async function uploadPhoto(file: File, opts: { optimize?: boolean } = {}): Promise<string> {
+  const form = new FormData();
+  form.append('files', opts.optimize === false ? file : await optimizePhoto(file, file.name));
+  const r = await api<{ files: { url: string }[]; errors: { file: string; error: string }[] }>('/dealer/media', { form });
+  if (r.errors.length) throw new Error(r.errors.map((e) => `${e.file}: ${e.error}`).join('\n'));
+  return r.files[0].url;
+}
+
 export async function uploadFiles(files: FileList | File[], folder?: string): Promise<string[]> {
+  if (!folder) {
+    // vehicle photos: one photo per request, 4 at a time (the server handles the photos of one request one by one)
+    const list = Array.from(files);
+    const urls: string[] = new Array(list.length);
+    const errors: string[] = [];
+    await runPool(list, UPLOAD_CONCURRENCY, async (f, i) => {
+      try {
+        urls[i] = await uploadPhoto(f);
+      } catch (e) {
+        errors.push((e as Error).message);
+      }
+    });
+    if (errors.length) throw new Error(errors.join('\n'));
+    return urls;
+  }
   const form = new FormData();
   for (const f of Array.from(files)) form.append('files', await webReady(f));
   const r = await api<{ files: { url: string }[]; errors: { file: string; error: string }[] }>(`/dealer/media${folder ? `?folder=${folder}` : ''}`, { form });
@@ -61,7 +90,7 @@ export async function uploadFiles(files: FileList | File[], folder?: string): Pr
  */
 export async function uploadStudioPhoto(file: File): Promise<{ url: string; enhanced: boolean; note: string }> {
   const form = new FormData();
-  form.append('files', await webReady(file));
+  form.append('files', await optimizePhoto(file, file.name));
   const r = await api<{ files: { url: string; enhanced?: boolean; enhanceNote?: string }[]; errors: { file: string; error: string }[] }>('/dealer/media?enhance=1', { form });
   if (r.errors.length) throw new Error(r.errors.map((e) => `${e.file}: ${e.error}`).join('\n'));
   const f = r.files[0];
@@ -80,51 +109,115 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
   const [drag, setDrag] = useState(false);
   const [studioOn, setStudioOn] = useStudioSwitch();
   const studioStatus = useStudioStatus();
-  /** "Enhancing vehicle background…" progress while photos are processed one by one */
+  /** live progress of the photos being uploaded (or put on a studio background) */
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  /** the photos on their way: local previews shown the moment they are picked */
+  const [pending, setPending] = useState<PendingPhoto[]>([]);
+  /** "✓ 18 photos uploaded" for a moment after a batch */
+  const [finished, setFinished] = useState<number | null>(null);
+  useEffect(() => {
+    if (finished === null) return;
+    const t = setTimeout(() => setFinished(null), 3500);
+    return () => clearTimeout(t);
+  }, [finished]);
+  // the latest photo list (photos finishing while the list was reordered or changed are added to the current list)
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  // local previews (object URLs): each one is released when its photo arrives, and all of them when leaving the page
+  const previews = useRef(new Set<string>());
+  useEffect(() => {
+    const set = previews.current;
+    return () => {
+      set.forEach((u) => URL.revokeObjectURL(u));
+      set.clear();
+    };
+  }, []);
   const toast = useToast();
   // a server without the feature saves photos as they are, so only ask for it when it is (or may be) installed
   const enhance = studio && studioOn && studioStatus?.available !== false;
 
   async function add(files: FileList | File[]) {
     if (!files.length) return;
-    const list = Array.from(files).slice(0, Math.max(0, max - value.length));
+    if (busy) return toast.error('Please wait until the photos being uploaded are done.');
+    const list = Array.from(files).slice(0, Math.max(0, max - valueRef.current.length));
     if (!list.length) return toast.error(`At most ${max} photos`);
+    // every photo shows up at once as a local preview; it is replaced by the uploaded photo when that is done
+    const stamp = Date.now();
+    const items = list.map((file, i) => {
+      const src = URL.createObjectURL(file);
+      previews.current.add(src);
+      return { key: `up-${stamp}-${i}`, file, src };
+    });
     setBusy(true);
+    setFinished(null);
+    setPending(items.map(({ key, src }) => ({ key, src })));
+    setProgress({ done: 0, total: items.length });
+    const results: (string | null | undefined)[] = new Array(items.length); // undefined = on its way, null = failed
+    let flushed = 0;
+    let done = 0;
+    let ok = 0;
+    let enhanced = 0;
+    const kept: string[] = [];
+    const failed: string[] = [];
+    // photos are added in the order they were picked: each finished one joins the list once the ones before it are in
+    const flush = () => {
+      const urls: string[] = [];
+      const gone: typeof items = [];
+      while (flushed < items.length && results[flushed] !== undefined) {
+        const r = results[flushed];
+        if (r) urls.push(r);
+        gone.push(items[flushed]);
+        flushed++;
+      }
+      if (!gone.length) return;
+      if (urls.length) {
+        const next = [...valueRef.current, ...urls].slice(0, max);
+        valueRef.current = next;
+        onChange(next);
+      }
+      const keys = new Set(gone.map((x) => x.key));
+      setPending((p) => p.filter((x) => !keys.has(x.key)));
+      for (const x of gone) {
+        URL.revokeObjectURL(x.src);
+        previews.current.delete(x.src);
+      }
+    };
     try {
-      if (!enhance) {
-        const urls = await uploadFiles(list);
-        onChange([...value, ...urls].slice(0, max));
-        return;
-      }
-      // one by one: each photo appears as soon as it is ready; a photo that fails does not stop the others
-      let next = [...value];
-      let enhanced = 0;
-      const kept: string[] = [];
-      const failed: string[] = [];
-      setProgress({ done: 0, total: list.length });
-      for (let i = 0; i < list.length; i++) {
+      // 4 at a time; with a studio background the server does much more work per photo, so 2 at a time
+      await runPool(items, enhance ? 2 : UPLOAD_CONCURRENCY, async (it, i) => {
         try {
-          const r = await uploadStudioPhoto(list[i]);
-          next = [...next, r.url].slice(0, max);
-          onChange(next);
-          if (r.enhanced) enhanced++;
-          else kept.push(`${list[i].name}: ${r.note || 'kept as it is'}`);
-        } catch (e) {
-          failed.push((e as Error).message);
+          if (enhance) {
+            const r = await uploadStudioPhoto(it.file);
+            results[i] = r.url;
+            if (r.enhanced) enhanced++;
+            else kept.push(`${it.file.name}: ${r.note || 'kept as it is'}`);
+          } else {
+            results[i] = await uploadPhoto(it.file);
+          }
+          ok++;
+        } catch (err) {
+          results[i] = null;
+          failed.push(`${it.file.name}: ${(err as Error).message}`);
         }
-        setProgress({ done: i + 1, total: list.length });
-      }
+        done++;
+        setProgress({ done, total: items.length });
+        flush();
+      });
       if (enhanced) toast.ok(`${enhanced} photo${enhanced === 1 ? '' : 's'} put on a white studio background`);
       if (kept.length) toast.ok(`${kept.length} photo${kept.length === 1 ? '' : 's'} kept as uploaded (${kept.slice(0, 3).join(' · ')}${kept.length > 3 ? ' …' : ''})`);
       if (failed.length) toast.error(failed.join('\n'));
-    } catch (e) {
-      toast.error((e as Error).message);
     } finally {
+      // anything left (should not happen) is cleared with its preview
+      setPending([]);
+      for (const x of items) {
+        if (previews.current.delete(x.src)) URL.revokeObjectURL(x.src);
+      }
       setBusy(false);
       setProgress(null);
+      if (ok) setFinished(ok);
     }
   }
+
 
 
   return (
@@ -140,13 +233,21 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
           setDrag(false);
           void add(e.dataTransfer.files);
         }}
-        className={cx('vf-drop rounded-xl border-2 border-dashed p-4 transition', drag ? 'vf-over border-blue-500 bg-blue-50' : 'border-slate-300 bg-slate-50')}
+        aria-busy={busy}
+        className={cx('vf-drop rounded-xl border-2 border-dashed p-4 transition', drag || busy ? 'vf-over border-blue-500 bg-blue-50' : 'border-slate-300 bg-slate-50')}
       >
-        {value.length > 0 && (
+        {/* live upload progress (uploading / done) */}
+        <UploadProgress
+          done={progress?.done ?? 0}
+          total={progress?.total ?? 0}
+          label={enhance && busy ? 'Uploading photos and adding the studio background' : linkBusy ? 'Adding the photo' : 'Uploading photos'}
+          finished={finished}
+        />
+        {(value.length > 0 || pending.length > 0) && (
           <>
           {/* shared PhotoGrid: same look and drag-and-drop as Add Vehicle (drag a photo anywhere; slot 1 = Cover Photo) */}
           <div className="mb-4">
-            <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} />
+            <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending} />
           </div>
           </>
         )}
@@ -165,19 +266,9 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
             <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
           </div>
         )}
-        {progress && (
-          <div className="mb-3 rounded-lg bg-blue-50 px-3 py-2 text-sm text-blue-900" role="status" aria-live="polite">
-            <div className="flex items-center gap-2 font-medium">
-              <Spinner className="h-4 w-4" /> Enhancing vehicle background... {progress.done} of {progress.total}
-            </div>
-            <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-blue-100">
-              <div className="h-full rounded-full bg-blue-600 transition-all" style={{ width: `${Math.round((progress.done / progress.total) * 100)}%` }} />
-            </div>
-          </div>
-        )}
         <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" variant="secondary" onClick={() => ref.current?.click()} loading={busy}>
-            <Upload className="h-4 w-4" /> Upload photos
+          <Button type="button" variant="secondary" onClick={() => ref.current?.click()} disabled={busy} aria-disabled={busy}>
+            <Upload className="h-4 w-4" /> {busy ? 'Uploading…' : 'Upload photos'}
           </Button>
           <span className="text-xs text-slate-500">or drag photos here · JPG, PNG, WebP, AVIF, HEIC, GIF · saved as JPEG · first photo is the cover</span>
           <input
@@ -186,6 +277,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
             accept={PHOTO_ACCEPT}
             multiple
             hidden
+            disabled={busy}
             onChange={(e) => {
               if (e.target.files) void add(e.target.files);
               e.target.value = '';

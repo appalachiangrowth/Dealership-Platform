@@ -224,7 +224,7 @@ export default function FbPostPage() {
               <h2 id="cp-h" className="m-0 text-base font-bold text-[#0F172A]">
                 Create a post
               </h2>
-              <span className="text-[13px] text-[#526077]">Pick a vehicle to fill everything in for you, or write your own.</span>
+              <span className="text-[13px] text-[#526077]">Choose a vehicle to automatically fill in the details, or enter them yourself</span>
             </div>
           </div>
           <div className="flex flex-col gap-5 p-5">
@@ -324,7 +324,7 @@ export default function FbPostPage() {
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-0.5">
                 <label htmlFor="fb-txt" className={LBL}>
-                  Post text
+                  Description
                 </label>
                 <span className="ml-auto text-xs text-[#526077]">{caption.length} characters</span>
               </div>
@@ -335,7 +335,7 @@ export default function FbPostPage() {
                   value={caption}
                   onChange={(e) => setCaption(e.target.value)}
                   rows={7}
-                  placeholder="e.g. 2021 Toyota Corolla LE, one owner, 42,000 miles. $17,900. Message us to book a test drive."
+                  placeholder="Write your listing description..."
                   className={cx(CTRL, 'min-h-[150px] resize-y py-2.5 leading-normal')}
                 />
               </div>
@@ -375,7 +375,7 @@ export default function FbPostPage() {
                 <h2 id="wh-h" className="m-0 text-base font-bold text-[#0F172A]">
                   Where to post
                 </h2>
-                <span className="text-[13px] text-[#526077]">Choose your Pages and Marketplace.</span>
+                <span className="text-[13px] text-[#526077]">Choose your Facebook Groups and Marketplace.</span>
               </div>
             </div>
             <div className="flex flex-col gap-4 px-5 py-[18px]">
@@ -406,7 +406,7 @@ export default function FbPostPage() {
                   ))
                 ) : (
                   <p className="m-0 rounded-lg bg-[#F8FAFC] px-3 py-2.5 text-[13px] text-[#526077]">
-                    {loading === 'pages' ? 'Reading your Pages from Facebook…' : 'No Pages loaded yet. Press “Refresh list” (takes a few seconds), or add a Page link.'}
+                    {loading === 'pages' ? 'Reading your Pages from Facebook…' : 'Pages not found. Refresh or add a link.'}
                   </p>
                 )}
                 {addOpen ? (
@@ -433,7 +433,7 @@ export default function FbPostPage() {
                   </div>
                 ) : (
                   <button type="button" onClick={() => setAddOpen(true)} className="self-start py-1.5 text-[13px] font-semibold text-[#1D4ED8] hover:underline">
-                    + Add a Page by its link
+                    + Add a Page Link
                   </button>
                 )}
               </div>
@@ -460,7 +460,7 @@ export default function FbPostPage() {
                       ))}
                   </span>
                   <span className="text-[13px] text-[#526077]">
-                    {!vehicle || mpReady ? 'It is listed automatically with vehicle photos & details.' : `Still needed: ${vehicle.missing.join(', ')}.`}
+                    {!vehicle || mpReady ? "It's automatically listed with vehicle photos and details." : `Still needed: ${vehicle.missing.join(', ')}.`}
                   </span>
                   {vehicle && !mpReady && (
                     <Link href={`/dealer/inventory/${vehicle.id}`} className="text-[13px] font-semibold text-[#1D4ED8] hover:underline" onClick={(e) => e.stopPropagation()}>

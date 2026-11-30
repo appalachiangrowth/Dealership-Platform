@@ -38,7 +38,16 @@ export type PhotoGridProps<T> = {
   actions?: (item: T, index: number) => ReactNode;
   /** short line above the grid (default shown when there are 2+ photos; pass null to hide) */
   hint?: ReactNode | null;
+  /**
+   * Photos still on their way (local previews shown the moment they are picked): placed after the photos, not
+   * draggable yet, with a blue spinner + shimmer until `ready`.
+   */
+  pending?: PendingPhoto[];
+  /** photos of the list that are still uploading (e.g. while Add Vehicle saves): shown with the same overlay */
+  busy?: (item: T) => boolean;
 };
+
+export type PendingPhoto = { key: string; src: string; ready?: boolean };
 
 type Drag = { key: string; from: number; to: number; x: number; y: number; offX: number; offY: number; w: number; h: number; src: string };
 
@@ -81,8 +90,20 @@ const PG_CSS = `
   box-shadow:0 22px 44px rgba(15,23,42,.35),0 0 0 2px #2563EB;transform:rotate(-2deg) scale(1.06);transition:transform .15s ease}
 .pg-ghost img{display:block;width:100%;height:100%;object-fit:cover}
 .pg-ghost .pg-cv{top:6px;left:6px}
+.pg-up{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;background:rgba(239,246,255,.55);pointer-events:none;overflow:hidden}
+.pg-up::before{content:"";position:absolute;inset:0;background:linear-gradient(110deg,transparent 30%,rgba(255,255,255,.6) 50%,transparent 70%);background-size:220% 100%;animation:pg-sheen 1.3s linear infinite}
+.pg-up i{position:relative;width:26px;height:26px;border-radius:999px;border:3px solid rgba(255,255,255,.85);border-top-color:#2563EB;box-shadow:0 0 0 1px rgba(37,99,235,.25);animation:pg-rot .7s linear infinite}
+.pg-pend{cursor:default;box-shadow:0 0 0 2px #93C5FD}
+.pg-pend:hover{box-shadow:0 0 0 2px #93C5FD}
+.pg-pend img{opacity:.9}
+.pg-pend.pg-ready .pg-up{background:transparent}
+.pg-pend.pg-ready .pg-up::before{display:none}
+.pg-pend.pg-ready .pg-up i{border:0;box-shadow:none;width:24px;height:24px;background:#059669;animation:none}
+.pg-pend.pg-ready .pg-up i::after{content:"✓";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:13px;font-weight:800;font-style:normal}
+@keyframes pg-rot{to{transform:rotate(360deg)}}
+@keyframes pg-sheen{from{background-position:220% 0}to{background-position:-220% 0}}
 .pg-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-@media (prefers-reduced-motion:reduce){.pg-tile,.pg-ghost,.pg-del{transition:none}}
+@media (prefers-reduced-motion:reduce){.pg-tile,.pg-ghost,.pg-del{transition:none}.pg-up::before{animation:none}.pg-up i{animation-duration:2s}}
 `;
 
 function TrashIcon() {
@@ -103,7 +124,7 @@ function layoutBox(el: HTMLElement) {
   return { left: el.offsetLeft, top: el.offsetTop, tx: m ? m.m41 : 0, ty: m ? m.m42 : 0 };
 }
 
-export function PhotoGrid<T>({ items, onChange, keyOf, srcOf, onRemove, badge, actions, hint }: PhotoGridProps<T>) {
+export function PhotoGrid<T>({ items, onChange, keyOf, srcOf, onRemove, badge, actions, hint, pending, busy }: PhotoGridProps<T>) {
   // stable keys, also when the same photo appears twice
   const keys = useMemo(() => {
     const seen: Record<string, number> = {};
@@ -363,6 +384,11 @@ export function PhotoGrid<T>({ items, onChange, keyOf, srcOf, onRemove, badge, a
               ) : (
                 <span className="pg-n">{slot + 1}</span>
               )}
+              {busy?.(it) ? (
+                <span className="pg-up" aria-label="Uploading">
+                  <i />
+                </span>
+              ) : null}
               {!drag && badge?.(it, i) ? <span className="pg-badge">{badge(it, i)}</span> : null}
               {!drag && actions && (
                 <span className="pg-act" data-no-drag onPointerDown={(e) => e.stopPropagation()}>
@@ -386,6 +412,24 @@ export function PhotoGrid<T>({ items, onChange, keyOf, srcOf, onRemove, badge, a
             </li>
           );
         })}
+        {(pending || []).map((p, j) => (
+          <li key={p.key} data-pg-key={p.key} className={`pg-tile pg-pend${p.ready ? ' pg-ready' : ''}`} aria-label={p.ready ? 'Photo ready' : 'Photo uploading'}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={p.src}
+              alt=""
+              draggable={false}
+              onError={(e) => {
+                // a format this browser cannot show (HEIC): the shimmer stays until the converted photo arrives
+                (e.currentTarget as HTMLImageElement).style.visibility = 'hidden';
+              }}
+            />
+            <span className="pg-n">{items.length + j + 1}</span>
+            <span className="pg-up" aria-hidden>
+              <i />
+            </span>
+          </li>
+        ))}
       </ul>
       {drag && ghostStyle && (
         <div className="pg-ghost" style={ghostStyle} aria-hidden>
