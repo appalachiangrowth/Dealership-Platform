@@ -64,6 +64,8 @@ const SORT_OPTIONS: [string, string][] = [
 /** "Sort by" menu: a button that opens the 9 orders as radio choices (keyboard: ↑ ↓ Home End, Enter, Esc) */
 function SortMenu({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const [open, setOpen] = useState(false);
+  // which edge of the button the menu opens from, so it always stays on screen (phones: left; desktop: right)
+  const [alignLeft, setAlignLeft] = useState(true);
   const box = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
   const current = SORT_OPTIONS.find(([k]) => k === value) || SORT_OPTIONS[0];
@@ -91,7 +93,14 @@ function SortMenu({ value, onChange }: { value: string; onChange: (v: string) =>
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          const r = btn.current?.getBoundingClientRect();
+          if (r) {
+            const menuW = window.innerWidth >= 768 ? 288 : Math.min(384, window.innerWidth - 32);
+            setAlignLeft(r.left + menuW <= window.innerWidth - 16);
+          }
+          setOpen((o) => !o);
+        }}
         className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-800 shadow-sm hover:bg-slate-50"
       >
         <ArrowUpDown className="h-4 w-4 text-slate-500" aria-hidden />
@@ -103,7 +112,12 @@ function SortMenu({ value, onChange }: { value: string; onChange: (v: string) =>
         <div
           role="menu"
           aria-label="Sort by"
-          className="absolute right-0 z-30 mt-1.5 w-[min(290px,calc(100vw-2rem))] overflow-hidden rounded-xl border border-slate-200 bg-white py-1.5 shadow-[0_16px_40px_rgba(15,23,42,0.18)]"
+          // phones: as wide as the screen allows (max 384 px); desktop: 288 px. It opens from the button's left edge when
+          // there is room on the right (the button on its own line on a phone), otherwise from its right edge.
+          className={cx(
+            'absolute z-30 mt-1.5 w-[calc(100vw-2rem)] max-w-sm overflow-hidden rounded-xl border border-slate-200 bg-white py-1.5 shadow-[0_16px_40px_rgba(15,23,42,0.18)] md:w-72',
+            alignLeft ? 'left-0 right-auto' : 'left-auto right-0',
+          )}
           onKeyDown={(e) => {
             const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitemradio"]'));
             const i = items.indexOf(document.activeElement as HTMLElement);
@@ -121,7 +135,9 @@ function SortMenu({ value, onChange }: { value: string; onChange: (v: string) =>
             }
           }}
         >
-          <div className="px-3.5 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">Sort by</div>
+          <div className="flex items-center gap-1.5 border-b border-slate-100 px-4 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            <ArrowUpDown className="h-3.5 w-3.5" aria-hidden /> Sort by
+          </div>
           {SORT_OPTIONS.map(([k, label]) => {
             const on = k === value;
             return (
@@ -131,13 +147,16 @@ function SortMenu({ value, onChange }: { value: string; onChange: (v: string) =>
                 role="menuitemradio"
                 aria-checked={on}
                 onClick={() => pick(k)}
-                className={cx('flex w-full items-center gap-3 px-3.5 py-2 text-left text-sm outline-none transition hover:bg-slate-50 focus-visible:bg-slate-100', on ? 'font-semibold text-blue-700' : 'text-slate-700')}
+                className={cx(
+                  'flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm outline-none transition hover:bg-slate-50 focus-visible:bg-slate-100',
+                  on ? 'bg-blue-50/60 font-semibold text-blue-700' : 'text-slate-700',
+                )}
               >
-                {/* radio indicator */}
-                <span className={cx('flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2', on ? 'border-blue-600' : 'border-slate-300')} aria-hidden>
+                <span className="whitespace-nowrap">{label}</span>
+                {/* radio indicator on the right: ● chosen / ○ not */}
+                <span className={cx('flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border-2', on ? 'border-blue-600' : 'border-slate-300')} aria-hidden>
                   {on && <span className="h-2 w-2 rounded-full bg-blue-600" />}
                 </span>
-                {label}
               </button>
             );
           })}
