@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock } from 'lucide-react';
+import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine } from 'lucide-react';
 import { api, auth, siteUrl, DEALER_PORTAL_URL } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
@@ -236,6 +236,7 @@ export default function DealerInspector() {
               ))}
             </div>
           </Card>
+          <FbCopyStyle tenantId={id} />
           <Card title="Danger zone">
             <p className="mb-3 text-sm text-slate-600">Deleting removes the dealership and all its data (vehicles, inquiries, logins) from the database. This cannot be undone.</p>
             <Button variant="danger" onClick={() => setDelOpen(true)}>
@@ -319,5 +320,115 @@ export default function DealerInspector() {
         <Input value={del} onChange={(e) => setDel(e.target.value)} />
       </Modal>
     </>
+  );
+}
+
+
+type FbTemplate = { id: string; name: string; style: string; sample: string };
+
+/**
+ * Facebook description style of this dealership (Marketplace listing text): Auto-Rotate across the 10 styles, or one
+ * fixed style. Every style is plain English (no emojis, no ALL-CAPS headers, no links); the preview is written for a
+ * sample car with this dealership's own name, phone and address. Listing text the dealer edited by hand is kept.
+ */
+function FbCopyStyle({ tenantId }: { tenantId: string }) {
+  const toast = useToast();
+  const { data, setData, error, reload } = useApi<{ current: string; templates: FbTemplate[] }>(`/platform/tenants/${tenantId}/fb-copy-template`);
+  const [sel, setSel] = useState('');
+  const [pv, setPv] = useState('template_1');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!data) return;
+    setSel(data.current);
+    if (data.current !== 'auto_rotate') setPv(data.current);
+  }, [data]);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      setData(await api(`/platform/tenants/${tenantId}/fb-copy-template`, { method: 'PUT', body: { template: sel } }));
+      toast.ok('Facebook description style saved. New listings use it; text the dealer edited by hand is kept.');
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const shown = data?.templates.find((t) => t.id === pv) || data?.templates[0];
+  const label = (id: string) => (id === 'auto_rotate' ? 'Auto-Rotate Across All 10' : `Template ${id.replace('template_', '')}`);
+  const row = (on: boolean) =>
+    `flex w-full items-start gap-3 rounded-lg border px-3 py-2.5 text-left transition ${on ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500' : 'border-slate-200 bg-white hover:bg-slate-50'}`;
+
+  return (
+    <Card
+      title="Facebook description style"
+      className="lg:col-span-2"
+      actions={
+        <Button size="sm" loading={saving} disabled={!data || sel === data.current} onClick={save}>
+          Save
+        </Button>
+      }
+    >
+      {error ? (
+        <ErrorBox error={error} retry={reload} />
+      ) : !data ? (
+        <Loading />
+      ) : (
+        <div className="grid gap-5 lg:grid-cols-[340px_1fr]">
+          <div className="space-y-2" role="radiogroup" aria-label="Facebook description style">
+            <p className="text-xs text-slate-500">
+              The writing style of this dealership&apos;s Facebook Marketplace listings. All styles are plain English: no emojis, no ALL-CAPS headers, no links. Text the
+              dealer wrote or edited by hand is always kept.
+            </p>
+            <button type="button" role="radio" aria-checked={sel === 'auto_rotate'} className={row(sel === 'auto_rotate')} onClick={() => setSel('auto_rotate')}>
+              <Shuffle className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  Auto-Rotate Across All 10 {data.current === 'auto_rotate' && <Badge color="green">Current</Badge>}
+                </span>
+                <span className="block text-xs text-slate-500">Each vehicle gets one of the 10 styles (always the same one for the same car). Recommended.</span>
+              </span>
+            </button>
+            <div className="max-h-[430px] space-y-1.5 overflow-y-auto pr-1">
+              {data.templates.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={sel === t.id}
+                  className={row(sel === t.id)}
+                  onClick={() => {
+                    setSel(t.id);
+                    setPv(t.id);
+                  }}
+                  onMouseEnter={() => setPv(t.id)}
+                  onFocus={() => setPv(t.id)}
+                >
+                  <PenLine className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+                      {label(t.id)} · {t.name} {data.current === t.id && <Badge color="green">Current</Badge>}
+                    </span>
+                    <span className="block text-xs text-slate-500">{t.style}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="min-w-0 rounded-xl border border-slate-200 bg-slate-50">
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 px-4 py-2.5">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">Live sample</span>
+              <span className="text-sm font-semibold text-slate-900">
+                {shown ? `${label(shown.id)} · ${shown.name}` : ''}
+              </span>
+              {sel === 'auto_rotate' && <span className="ml-auto text-xs text-slate-500">Auto-Rotate uses all 10 — hover a style to preview it</span>}
+            </div>
+            <pre className="m-0 max-h-[470px] overflow-y-auto whitespace-pre-wrap break-words px-4 py-3 font-sans text-[13px] leading-relaxed text-slate-800">{shown?.sample}</pre>
+            <p className="border-t border-slate-200 px-4 py-2 text-[11px] text-slate-500">Sample: a 2019 Honda Civic EX with this dealership&apos;s name, phone and address from Business details.</p>
+          </div>
+        </div>
+      )}
+    </Card>
   );
 }

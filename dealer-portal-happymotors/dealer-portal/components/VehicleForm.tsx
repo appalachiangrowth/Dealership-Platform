@@ -1116,7 +1116,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
           </>
         }
       >
-        It disappears from your website, your feeds and CarGurus. This cannot be undone.
+        This will remove the listing from your website and all connected platforms. This cannot be undone.
       </Modal>
 
       <FbPostModal

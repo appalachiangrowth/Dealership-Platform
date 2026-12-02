@@ -4,6 +4,7 @@ import { PlatformSettingsService } from '../platform-settings/platform-settings.
 import { AuditService } from '../audit/audit.service.js';
 import { CurrentUser, PlatformOnly } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
+import { FacebookService } from '../facebook/facebook.service.js';
 
 /** Platform Admin (platform owners only). Dealer-level actions use the /dealer/* endpoints with X-Tenant-Id. */
 @Controller('platform')
@@ -13,6 +14,7 @@ export class PlatformController {
     private readonly platform: PlatformService,
     private readonly settings: PlatformSettingsService,
     private readonly audit: AuditService,
+    private readonly fb: FacebookService,
   ) {}
 
   @Get('overview')
@@ -43,6 +45,20 @@ export class PlatformController {
   @Patch('tenants/:id')
   updateTenant(@Param('id') id: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.platform.updateTenant(id, b, u);
+  }
+
+  /** Facebook description style of a dealership: the 10 styles with a sample each, and the current choice */
+  @Get('tenants/:id/fb-copy-template')
+  fbCopyTemplates(@Param('id') id: string) {
+    return this.fb.copyTemplates(id);
+  }
+
+  /** { template: auto_rotate | template_1 … template_10 } */
+  @Put('tenants/:id/fb-copy-template')
+  async setFbCopyTemplate(@Param('id') id: string, @Body() b: { template?: string }, @CurrentUser() u: AuthUser) {
+    const out = await this.fb.setCopyTemplate(id, String(b.template || ''));
+    await this.audit.record('tenant.fb_copy_template', { tenantId: id, actor: u.login, detail: { template: out.current } });
+    return out;
   }
 
   @Delete('tenants/:id')

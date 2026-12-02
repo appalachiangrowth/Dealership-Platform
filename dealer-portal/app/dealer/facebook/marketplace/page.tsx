@@ -2,41 +2,41 @@
 
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Loader2 } from 'lucide-react';
+import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Info } from 'lucide-react';
 import { mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
-import { fb, useFb } from '@/lib/facebook';
-import { Badge, Button, Card, Drawer, Empty, Field, Input, Modal, Select, Stat, Textarea, Toggle, cx, ErrorBox, Loading } from '@/components/ui';
+import { fb, fbLeft, useFb, type FbSafety } from '@/lib/facebook';
+import { Badge, Button, Card, Drawer, Empty, Field, Input, Modal, Select, Textarea, Toggle, cx, ErrorBox, Loading } from '@/components/ui';
 import { useToast } from '@/components/toast';
 import { FbActivity } from '@/components/fb/FbChrome';
+import { CrossDealerVinModal, MpListingStatus, crossDealerOf, fbBlockReason, publishErrors, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type Listing = {
   status: string; url: string; fbId: string; postedPrice: number | null; error: string; publishedAt: string | null; checkedAt: string | null;
   postedBy: string; mine: boolean; history: { at: string; note: string }[];
+  /** Facebook flagged this car (similar / duplicate / needs attention): not posted again before this time */
+  retryAfter: string | null;
 };
 type Copy = { title: string; description: string; hashtags: string; copySource: string; fbCondition: string; cleanTitle: boolean };
 type V = {
   id: string; status: string; title: string; year: number | null; make: string; model: string; trim: string; stock: string; vin: string;
   price: number | null; mileage: number | null; photo: string; photos: number; missing: string[]; copy: Copy; listing: Listing; queued: boolean;
+  /** place in the safe queue (1 = next), 0 = not queued */
+  queuePosition: number;
+  /** 48 h VIN guard: this dealership posted this VIN recently (ISO), null = free */
+  vinLockedUntil?: string | null;
 };
-type Data = { vehicles: V[]; publishedToday: number; dailyLimit: number; autoPublish: string; active: { vehicleId: string; action: string } | null; queue: { id: string; action: string }[] };
+type Data = {
+  vehicles: V[]; publishedToday: number; dailyLimit: number; autoPublish: string; active: { vehicleId: string; action: string } | null; queue: { id: string; action: string }[];
+  safety?: FbSafety;
+};
 type Settings = {
   titleTemplate: string; descriptionTemplate: string; defaultHashtags: string; disclaimer: string; dailyLimit: number; autoPublish: string; gapSeconds: number;
   aiProvider: string; aiModel: string; aiKey: string; dealerName: string; phone: string; address: string; city: string; website: string;
 };
 
-const STATUS: Record<string, { color: string; text: string }> = {
-  none: { color: 'slate', text: 'Not listed' },
-  queued: { color: 'blue', text: 'Queued' },
-  publishing: { color: 'blue', text: 'Publishing…' },
-  awaiting_publish: { color: 'amber', text: 'Needs you' },
-  published: { color: 'green', text: 'Published' },
-  unconfirmed: { color: 'amber', text: 'Unconfirmed' },
-  needs_attention: { color: 'red', text: 'Needs attention on Facebook' },
-  failed: { color: 'red', text: 'Failed' },
-  sold: { color: 'violet', text: 'Sold' },
-  removed: { color: 'slate', text: 'Removed' },
-};
+/** a vehicle that can be (re)posted: never listed, failed, removed, or stopped by the safety pause */
+const POSTABLE = ['none', 'failed', 'removed', 'paused'];
 const FILTERS = [
   ['instock', 'In stock (not sold)'],
   ['all', 'All vehicles'],
@@ -60,6 +60,8 @@ export default function MarketplacePage() {
   const [paste, setPaste] = useState<V | null>(null);
   const [priceFor, setPriceFor] = useState<V | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // VIN in stock at another dealership: waits for "Confirm Vehicle Is At My Lot"
+  const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
 
   // keep the list fresh while something is happening
   const mpBusy = !!(state?.mp.running || state?.mp.active || state?.mp.queue.length);
@@ -92,9 +94,9 @@ export default function MarketplacePage() {
       if (t && !`${v.title} ${v.stock} ${v.vin}`.toLowerCase().includes(t)) return false;
       const st = v.listing.status;
       if (filter === 'instock') return v.status !== 'SOLD';
-      if (filter === 'notlisted') return ['none', 'failed', 'removed'].includes(st) && v.status !== 'SOLD';
-      if (filter === 'listed') return ['published', 'unconfirmed', 'needs_attention', 'awaiting_publish', 'publishing', 'queued'].includes(st);
-      if (filter === 'problems') return ['failed', 'unconfirmed', 'needs_attention', 'awaiting_publish'].includes(st) || (st === 'published' && v.listing.postedPrice !== null && v.price !== null && v.listing.postedPrice !== v.price);
+      if (filter === 'notlisted') return POSTABLE.includes(st) && v.status !== 'SOLD';
+      if (filter === 'listed') return ['published', 'in_review', 'unconfirmed', 'needs_attention', 'awaiting_publish', 'publishing', 'queued'].includes(st);
+      if (filter === 'problems') return ['failed', 'unconfirmed', 'needs_attention', 'awaiting_publish', 'paused'].includes(st) || (st === 'published' && v.listing.postedPrice !== null && v.price !== null && v.listing.postedPrice !== v.price);
       if (filter === 'soldlisted') return v.status === 'SOLD' && st === 'published';
       return true;
     });
@@ -113,14 +115,16 @@ export default function MarketplacePage() {
     }
   };
 
-  const publish = (ids: string[]) =>
+  const publish = (ids: string[], confirmVinOwnership = false) =>
     act('publish', async () => {
-      const r = await fb.post<{ queued: number; rejected: { id: string; error: string }[] }>('mp/publish', { ids });
+      const r = await fb.post<MpPublishResult>('mp/publish', { ids, confirmVinOwnership });
       if (r.queued) {
         toast.ok(`${r.queued} vehicle${r.queued === 1 ? '' : 's'} queued for Marketplace.${data?.autoPublish === 'off' ? ' Open "Show browser" to press Publish.' : ''}`);
         setSel(new Set());
       }
-      for (const x of r.rejected.slice(0, 4)) toast.error(x.error);
+      for (const x of publishErrors(r).slice(0, 4)) toast.error(x.error);
+      // CROSS_DEALER_ACTIVE_VIN: ask before publishing these
+      setCross(crossDealerOf(r));
     });
 
   const bulkText = (ai: boolean) =>
@@ -135,20 +139,14 @@ export default function MarketplacePage() {
   const manual = (v: V, action: string, ok: string) => act('m' + v.id, () => fb.post(`mp/vehicles/${v.id}/listing`, { action }), ok);
 
   const allShown = list.length > 0 && list.every((v) => sel.has(v.id));
-  const activeV = data?.active ? data.vehicles.find((v) => v.id === data.active!.vehicleId) : null;
+  // safety: the live status (polled every few seconds) wins over the list's copy
+  const safety = state?.safety || data?.safety || null;
+  const blocked = fbBlockReason(safety, 'mp');
+  const mpLeft = fbLeft(safety).mp;
+  const overSel = !blocked && sel.size > mpLeft;
 
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Stat label="New listings today" value={`${data?.publishedToday ?? 0} / ${data?.dailyLimit ?? 5}`} sub="daily limit allowed for Facebook posting" />
-        <Stat label="Queue" value={data?.queue.length ?? 0} sub={state?.mp.running ? 'working…' : 'one vehicle at a time'} />
-        <Stat
-          label="Now"
-          value={<span className="text-base">{activeV ? activeV.title : '—'}</span>}
-          sub={data?.active ? `${data.active.action}${state?.busyWhat === 'Marketplace' ? '' : ''}` : 'nothing running'}
-        />
-      </div>
-
       <Card pad={false}>
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-5 py-3">
           <div className="relative min-w-[200px] flex-1">
@@ -162,9 +160,11 @@ export default function MarketplacePage() {
               </option>
             ))}
           </Select>
-          <Button variant="success" disabled={!sel.size} loading={busy === 'publish'} onClick={() => publish([...sel])}>
-            <Store className="h-4 w-4" /> Post to Marketplace{sel.size ? ` (${sel.size})` : ''}
-          </Button>
+          <span title={blocked || (overSel ? `Only ${mpLeft} listing${mpLeft === 1 ? '' : 's'} left today: the first ${mpLeft} selected are queued.` : '')} className="inline-flex">
+            <Button variant="success" disabled={!sel.size || !!blocked} loading={busy === 'publish'} onClick={() => publish([...sel])}>
+              <Store className="h-4 w-4" /> Post to Marketplace{sel.size ? ` (${sel.size})` : ''}
+            </Button>
+          </span>
           <Button variant="secondary" size="sm" disabled={!sel.size} loading={busy === 'bulkfalse'} onClick={() => bulkText(false)} title="Write the listing text from your template">
             <FileText className="h-3.5 w-3.5" /> Template
           </Button>
@@ -181,6 +181,18 @@ export default function MarketplacePage() {
           </Button>
         </div>
 
+        {(blocked || overSel) && (
+          <div
+            role="note"
+            className={cx(
+              'flex flex-wrap items-center gap-2 border-b px-5 py-2.5 text-sm',
+              blocked && /cooldown/i.test(blocked) ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-slate-200 bg-slate-50 text-slate-700',
+            )}
+          >
+            <Info className="h-4 w-4 shrink-0" />
+            {blocked || `${mpLeft} Marketplace listing${mpLeft === 1 ? '' : 's'} left for today: the first ${mpLeft} selected will be queued, the rest can go tomorrow.`}
+          </div>
+        )}
         {data?.vehicles.some((v) => v.listing.status === 'awaiting_publish') && (
           <div className="flex flex-wrap items-center gap-3 border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-sm text-amber-900">
             <AlertTriangle className="h-4 w-4" /> A listing is waiting for you: fix the fields Facebook shows, then press Facebook&apos;s Next and Publish.
@@ -215,7 +227,6 @@ export default function MarketplacePage() {
               <tbody className="divide-y divide-slate-100">
                 {list.map((v) => {
                   const l = v.listing;
-                  const s = STATUS[l.status] || { color: 'slate', text: l.status };
                   const working = data?.active?.vehicleId === v.id;
                   const priceDiff = l.status === 'published' && l.postedPrice !== null && v.price !== null && l.postedPrice !== v.price;
                   return (
@@ -270,12 +281,9 @@ export default function MarketplacePage() {
                           </button>
                         )}
                       </td>
-                      <td className="max-w-[320px] px-3 py-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Badge color={s.color}>
-                            {working && <Loader2 className="h-3 w-3 animate-spin" />}
-                            {v.queued && l.status !== 'queued' ? 'Queued' : s.text}
-                          </Badge>
+                      <td className="max-w-[340px] px-3 py-3">
+                        <div className="flex flex-wrap items-start gap-2">
+                          <MpListingStatus listing={l} queued={v.queued || l.status === 'queued'} queuePosition={v.queuePosition} working={working} />
                           {l.url && (
                             <a href={l.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline">
                               View <ExternalLink className="h-3 w-3" />
@@ -283,16 +291,29 @@ export default function MarketplacePage() {
                           )}
                           {v.status === 'SOLD' && l.status === 'published' && <Badge color="amber">sold here, still listed</Badge>}
                         </div>
-                        {l.error && <div className="mt-1 text-xs text-red-600">{l.error}</div>}
+                        {v.vinLockedUntil && !l.retryAfter && (
+                          <div className="mt-1 text-xs font-medium text-amber-800">
+                            This VIN was already posted by your dealership within the last 48 hours. Wait until{' '}
+                            {new Date(v.vinLockedUntil).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} to repost to avoid Facebook
+                            duplicate flags.
+                          </div>
+                        )}
+                        {l.retryAfter && (
+                          <div className="mt-1 text-xs font-medium text-amber-800">Can be posted again after {new Date(l.retryAfter).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}.</div>
+                        )}
+                        {l.error && !['paused', 'needs_attention'].includes(l.status) && <div className="mt-1 text-xs text-red-600">{l.error}</div>}
+                        {l.error && l.status === 'needs_attention' && !l.retryAfter && <div className="mt-1 text-xs text-red-600">{l.error}</div>}
                         {!l.mine && <div className="mt-1 text-xs text-slate-500">Posted with another team member&apos;s Facebook login.</div>}
                         {l.publishedAt && <div className="mt-0.5 text-[11px] text-slate-400">listed {new Date(l.publishedAt).toLocaleDateString()}</div>}
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 text-right">
                         <div className="relative inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                          {['none', 'failed', 'removed'].includes(l.status) && (
-                            <Button size="sm" variant="success" loading={busy === 'publish'} onClick={() => publish([v.id])}>
-                              Post
-                            </Button>
+                          {POSTABLE.includes(l.status) && !v.queued && !(l.status === 'paused' && !/being posted/i.test(l.error)) && (
+                            <span title={blocked || (v.vinLockedUntil ? 'This VIN was posted by your dealership within the last 48 hours.' : '')} className="inline-flex">
+                              <Button size="sm" variant="success" disabled={!!blocked || !!v.vinLockedUntil} loading={busy === 'publish'} onClick={() => publish([v.id])}>
+                                Post
+                              </Button>
+                            </span>
                           )}
                           <Button size="sm" variant="secondary" onClick={() => setEdit(v)}>
                             <Pencil className="h-3.5 w-3.5" /> Text
@@ -325,9 +346,10 @@ export default function MarketplacePage() {
           </div>
         )}
         <div className="border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
-          How it works: the poster opens Facebook&apos;s “Create vehicle listing” form in your Facebook browser, fills every field and uploads the photos (Facebook uses the first
-          20), then {data?.autoPublish === 'off' ? 'waits for you to press Next and Publish' : 'presses Next and Publish'}. It then finds the new listing in “Your listings” and saves
-          its real link. A listing is only marked Published when its link was found; otherwise it says Unconfirmed and you can paste the link.
+          How it works: the poster opens Facebook&apos;s “Create vehicle listing” form in your Facebook browser, fills every field at a person&apos;s typing speed and uploads the
+          photos (Facebook uses the first 20), then {data?.autoPublish === 'off' ? 'waits for you to press Next and Publish' : 'presses Next and Publish'}. It then finds the new listing
+          in “Your listings” and saves its real link. For safety it lists at most 5 vehicles a day, about 5 minutes apart, skips a car Facebook flags as similar to another listing
+          (48 hours), and takes a 24-hour cooldown if Facebook asks it to slow down — then the waiting cars are posted by themselves.
         </div>
       </Card>
 
@@ -336,6 +358,16 @@ export default function MarketplacePage() {
       {edit && <EditCopy v={edit} onClose={() => setEdit(null)} onSaved={reload} />}
       {settingsOpen && <SettingsDrawer onClose={() => setSettingsOpen(false)} onSaved={reload} />}
 
+      <CrossDealerVinModal
+        items={cross}
+        busy={busy === 'publish'}
+        onCancel={() => setCross(null)}
+        onConfirm={() => {
+          const ids = (cross || []).map((x) => x.id);
+          setCross(null);
+          void publish(ids, true);
+        }}
+      />
       <PasteLink v={paste} onClose={() => setPaste(null)} onSaved={reload} />
       <PriceModal v={priceFor} onClose={() => setPriceFor(null)} onSaved={reload} />
     </div>
@@ -601,11 +633,11 @@ function SettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSaved: ()
             {[s.address, s.city].filter(Boolean).join(', ') || '—'}
           </div>
           <div className="grid gap-4 sm:grid-cols-3">
-            <Field label="Max new listings per day">
-              <Input type="number" min={1} max={100} value={s.dailyLimit} onChange={(e) => set('dailyLimit', Number(e.target.value))} />
+            <Field label="Max new listings per day" hint="Safety limit: 5 at most">
+              <Input type="number" min={1} max={5} value={s.dailyLimit} onChange={(e) => set('dailyLimit', Math.min(5, Math.max(1, Number(e.target.value) || 1)))} />
             </Field>
-            <Field label="Pause between listings (s)">
-              <Input type="number" min={10} max={900} value={s.gapSeconds} onChange={(e) => set('gapSeconds', Number(e.target.value))} />
+            <Field label="Pause between listings (s)" hint="At least 300 s (5 min), ±20 % random">
+              <Input type="number" min={300} max={900} value={s.gapSeconds} onChange={(e) => set('gapSeconds', Number(e.target.value))} />
             </Field>
             <div className="pt-5">
               <Toggle checked={s.autoPublish !== 'off'} onChange={(v) => set('autoPublish', v ? 'on' : 'off')} label="Publish automatically" desc="Off: the form is filled and you press Publish." />
@@ -616,7 +648,7 @@ function SettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSaved: ()
           </Field>
           <Field
             label="Description template"
-            hint="Also {transmission} {fuel} {drivetrain} {engine} {features} {features_block} {stock} {vin} {dealer_name} {dealer_phone} {dealer_address} {dealer_website}. Lines whose tokens are all empty are left out."
+            hint="{story} writes the whole description in plain English from the vehicle (the default). Also {transmission} {fuel} {drivetrain} {engine} {features} {features_block} {stock} {vin} {dealer_name} {dealer_phone} {dealer_address} {dealer_website}. Lines whose tokens are all empty are left out. Emojis are removed."
           >
             <Textarea value={s.descriptionTemplate} onChange={(e) => set('descriptionTemplate', e.target.value)} rows={10} className="font-mono text-xs" />
           </Field>

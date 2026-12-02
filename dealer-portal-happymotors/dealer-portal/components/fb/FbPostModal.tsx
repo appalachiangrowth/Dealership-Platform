@@ -14,13 +14,15 @@ import { api, mediaUrl } from '@/lib/api';
 import { useToast } from '@/components/toast';
 import { Button, cx } from '@/components/ui';
 import { money, vehicleName } from '@/lib/format';
-import { FacebookIcon, fb, fbState, type FbItem, type FbJob } from '@/lib/facebook';
+import { FacebookIcon, fb, fbState, type FbItem, type FbJob, type FbSafety } from '@/lib/facebook';
 import { mpMissing, MP_FIX } from '@/lib/marketplace';
 import { announceFbActivity } from './FbActivityBar';
+import { CrossDealerVinModal, QuotaMeters, SafetyPauseBanner, crossDealerOf, fbBlockReason, type CrossDealerVin, type MpPublishResult } from './FbSafety';
 
 type LiveState = {
   job: FbJob | null;
   mp: { active: { vehicleId: string; action: string } | null; queue: { id: string; action: string }[]; running: boolean };
+  safety?: FbSafety;
 };
 type MpListing = { status: string; url: string; error: string };
 /** saved Facebook login on the server (Chrome may be asleep; it starts by itself with this login) */
@@ -82,7 +84,18 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
   const [stopping, setStopping] = useState(false);
   const [conn, setConn] = useState<Connection | null>(null);
   const [needLogin, setNeedLogin] = useState(false);
+  // safety (same as FB Poster): the 24 h safety pause and today's 5 / 5 budget
+  const [safety, setSafety] = useState<FbSafety | null>(null);
+  const [resuming, setResuming] = useState(false);
+  // VIN in stock at another dealership: the Marketplace part waits for "Confirm Vehicle Is At My Lot"
+  const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
+  const [confirming, setConfirming] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadSafety = useCallback(() => {
+    fb.get<FbSafety>('status')
+      .then(setSafety)
+      .catch(() => {});
+  }, []);
 
   /* ───── open: start Facebook on the server right away, load the post text ───── */
   useEffect(() => {
@@ -100,6 +113,8 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     setMpListing(null);
     setNeedLogin(false);
     setConn(null);
+    setSafety(null);
+    loadSafety();
 
     const name = vehicleName(v);
     const priceStr = v.price ? money(v.price) : '';
@@ -140,6 +155,7 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
       // progress only (log=-1: no log lines)
       const s = await fbState<LiveState>('?log=-1');
       setLive({ job: s.job, mp: s.mp });
+      if (s.safety) setSafety(s.safety);
       return s;
     } catch {
       return null;
@@ -189,6 +205,10 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
   const count = (toProfile ? 1 : 0) + pageList.length + (wantMp ? 1 : 0);
   const postsAnywhere = toProfile || pageList.length > 0;
   const autoText = [caption.trim(), hashtags.trim()].filter(Boolean).join('\n\n');
+  // posting is off while the account is paused, or when today's 5 Page posts / 5 Marketplace listings are used
+  const pageBlock = pageList.length ? fbBlockReason(safety, 'page', pageList.length) : '';
+  const mpBlock = wantMp ? fbBlockReason(safety, 'mp') : '';
+  const safetyBlock = pageBlock && mpBlock && pageBlock === mpBlock ? pageBlock : [pageBlock, mpBlock].filter(Boolean).join(' ');
   const text = textEdited ? editText : autoText;
 
   // Esc closes the popup (not while the Post request is being sent)
@@ -221,8 +241,25 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     });
 
   /* ───── the one button: profile and/or Marketplace ───── */
+  async function resume() {
+    setResuming(true);
+    try {
+      await fb.post('resume');
+      toast.ok('Posting resumed. The 5-per-day limits and the 5-minute spacing still apply.');
+      loadSafety();
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setResuming(false);
+    }
+  }
+
   async function postNow() {
     if (!v || !count) return;
+    if (safetyBlock) {
+      toast.error(safetyBlock);
+      return;
+    }
     if (toMp && !mpReady) {
       toast.error(`Marketplace needs: ${missing.join(', ')}. Click a missing item to fill it in, or untick Marketplace.`);
       return;
@@ -254,11 +291,12 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
       }
       if (wantMp) {
         try {
-          const r = await fb.post<{ queued: number; rejected: { id: string; error: string }[] }>('mp/publish', { ids: [v.id] });
+          const r = await fb.post<MpPublishResult>('mp/publish', { ids: [v.id] });
           if (r.queued) {
             setMpListing(null);
             setMpStarted(true);
-          } else errors.push(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
+          } else if (crossDealerOf(r)) setCross(crossDealerOf(r));
+          else errors.push(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
         } catch (e) {
           errors.push(`Marketplace: ${(e as Error).message}`);
         }
@@ -267,8 +305,30 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
       for (const m of errors) toast.error(m);
       announceFbActivity(); // the bar at the top of every page shows it too
       void poll();
+      loadSafety();
     } finally {
       setPosting(false);
+    }
+  }
+
+  /** "Confirm Vehicle Is At My Lot — Publish": the Marketplace listing goes out (the Page post already started) */
+  async function confirmLot() {
+    if (!v) return;
+    setConfirming(true);
+    try {
+      const r = await fb.post<MpPublishResult>('mp/publish', { ids: [v.id], confirmVinOwnership: true });
+      if (r.queued) {
+        setMpListing(null);
+        setMpStarted(true);
+        announceFbActivity();
+        void poll();
+        loadSafety();
+      } else toast.error(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
+      setCross(null);
+    } catch (e) {
+      toast.error(`Marketplace: ${(e as Error).message}`);
+    } finally {
+      setConfirming(false);
     }
   }
 
@@ -425,9 +485,14 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
         </div>
 
         <div className="flex flex-col gap-[22px] px-6 py-5">
+          <CrossDealerVinModal items={cross} busy={confirming} onCancel={() => setCross(null)} onConfirm={confirmLot} />
+          {/* safety pause (24 h): same alert as FB Poster */}
+          {safety && <SafetyPauseBanner compact safety={safety} onOpenBrowser={openFbPoster} onResume={resume} resuming={resuming} />}
           {/* live progress stays on top while posting */}
           {progress}
           {intro}
+          {/* today's safety budget */}
+          {safety && !started && <QuotaMeters safety={safety} />}
 
           {/* vehicle */}
           <div className="flex items-center gap-3.5 rounded-xl border border-[#E5E9F0] bg-[#F8FAFC] p-3">
@@ -593,18 +658,25 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
 
         {/* footer */}
         <div className="flex flex-wrap items-center gap-3 border-t border-[#E5E9F0] bg-[#F8FAFC] px-6 py-4">
-          <span className="flex-1" />
+          {safetyBlock && !started ? (
+            <p role="note" className={cx('m-0 flex min-w-[220px] flex-1 items-start gap-1.5 text-[13px] font-medium', /cooldown/i.test(safetyBlock) ? 'text-[#92400E]' : 'text-[#475569]')}>
+              <Info className="mt-0.5 h-4 w-4 shrink-0" /> {safetyBlock}
+            </p>
+          ) : (
+            <span className="flex-1" />
+          )}
           <button type="button" onClick={onClose} disabled={posting} className="inline-flex min-h-[42px] items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-[#CBD5E1] bg-white px-5 text-sm font-semibold text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-60">
             {busy ? 'Close (keeps posting)' : started ? 'Close' : 'Cancel'}
           </button>
           {!started && (
             <button
               type="button"
-              disabled={!count || disconnected || posting}
+              disabled={!count || disconnected || posting || !!safetyBlock}
+              title={safetyBlock}
               onClick={postNow}
               className={cx(
                 'inline-flex min-h-[42px] items-center justify-center gap-2 whitespace-nowrap rounded-lg px-[18px] text-sm font-semibold transition disabled:cursor-not-allowed',
-                count && !disconnected ? 'bg-[#1877F2] text-white hover:bg-[#166fe5]' : 'bg-[#C7D2E3] text-[#334155]',
+                count && !disconnected && !safetyBlock ? 'bg-[#1877F2] text-white hover:bg-[#166fe5]' : 'bg-[#C7D2E3] text-[#334155]',
               )}
             >
               {posting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}

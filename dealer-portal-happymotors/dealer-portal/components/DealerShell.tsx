@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, Rss, ShieldAlert, X, Send, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings,
+  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, ShieldAlert, X, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings, Megaphone,
 } from 'lucide-react';
 import { api, auth, mediaUrl, siteUrl, PLATFORM_ADMIN_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -30,7 +30,8 @@ export const useTenant = () => useContext(TenantCtx);
 const MENU_ITEM =
   'flex w-full items-center gap-3 px-3.5 py-2 text-left text-sm font-medium text-[#0F172A] outline-none transition hover:bg-[#F1F5F9] focus-visible:bg-[#F1F5F9]';
 
-type SubItem = { href: string; label: string; feature?: string };
+/** `soon`: a placeholder shown greyed out (not a link), e.g. "+ Add Future Platforms" */
+type SubItem = { href: string; label: string; feature?: string; soon?: boolean };
 /**
  * A sidebar item. With `sub` it is a dropdown (chevron; open by default on any of its pages, toggled on click).
  * `group: true` = the row itself only opens / closes the dropdown (Themes & Design, FB Poster); otherwise the row
@@ -150,37 +151,10 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
   if (loading || !me || !tenant) return <Loading />;
 
   const done = (...ids: string[]) => !!setup && ids.every((id) => setup.done.has(id));
+  // one list, in the order dealers use it most (thin lines between the groups, no headings)
   const groups: { title?: string; items: Item[] }[] = [
     { items: [{ href: '/dealer', label: 'Home', icon: House, perm: ['dashboard'] }] },
     {
-      title: 'Your website',
-      items: [
-        { href: '/dealer/business', label: 'Business details', icon: Store, perm: ['business'], done: done('business', 'logo', 'hours') },
-        {
-          href: '/dealer/design',
-          label: 'Themes & Design',
-          icon: Palette,
-          perm: ['design'],
-          done: done('design'),
-          group: true,
-          sub: [
-            { href: '/dealer/design', label: 'Design & Colors' },
-            { href: '/dealer/design/pages', label: 'Add Pages' },
-            { href: '/dealer/design/custom', label: 'Add Custom Design / Theme' },
-          ],
-        },
-        {
-          href: '/dealer/content',
-          label: 'Website content',
-          icon: FileText,
-          perm: ['content'],
-          done: done('content'),
-          sub: [{ href: '/dealer/content/branding', label: 'Photo branding' }],
-        },
-      ],
-    },
-    {
-      title: 'Inventory & marketing',
       items: [
         {
           href: '/dealer/inventory',
@@ -193,32 +167,65 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
             { href: '/dealer/inventory/import', label: 'Import vehicles' },
           ],
         },
-        { href: '/dealer/leads', label: 'Leads & inquiries', icon: Mail, perm: ['leads'], badge: unread },
-        { href: '/dealer/deals', label: 'Deals / Bill of Sale', icon: FileSignature, perm: ['inventory'] },
-        { href: '/dealer/cargurus', label: 'CarGurus feed', icon: Rss, perm: ['inventory'], feature: 'cargurus' },
+        { href: '/dealer/leads', label: 'Leads & Inquiries', icon: Mail, perm: ['leads'], badge: unread },
         {
-          href: '/dealer/facebook',
-          label: 'FB Poster',
-          icon: Send,
-          perm: ['inventory'],
-          feature: 'facebook',
+          href: '/dealer/design',
+          label: 'Themes & Designs',
+          icon: Palette,
+          perm: ['design'],
+          done: done('design'),
           group: true,
           sub: [
-            { href: '/dealer/facebook', label: 'Create a post' },
-            { href: '/dealer/facebook/history', label: 'Posting history' },
-            { href: '/dealer/facebook/marketplace', label: 'Marketplace' },
+            { href: '/dealer/design', label: 'Design & Colors' },
+            { href: '/dealer/design/pages', label: 'Add Pages' },
+            { href: '/dealer/design/custom', label: 'Add Custom Design / Theme' },
           ],
         },
-        { href: '/dealer/blog', label: 'Blog & news', icon: Newspaper, perm: ['blog'], feature: 'blog' },
+        {
+          // where the vehicles are advertised; more platforms are added here later
+          href: '/dealer/marketing',
+          label: 'Marketing',
+          icon: Megaphone,
+          perm: ['inventory'],
+          group: true,
+          sub: [
+            { href: '/dealer/cargurus', label: 'CarGurus', feature: 'cargurus' },
+            { href: '/dealer/facebook', label: 'Facebook', feature: 'facebook' },
+            { href: '#future-platforms', label: '+ Add Future Platforms', soon: true },
+          ],
+        },
+        { href: '/dealer/deals', label: 'Deals & Bill of Sale', icon: FileSignature, perm: ['inventory'] },
       ],
     },
     {
-      title: 'Settings',
-      items: [{ href: '/dealer/team', label: 'Team & permissions', icon: Users, perm: ['users'] }],
+      items: [
+        {
+          href: '/dealer/content',
+          label: 'Website Content',
+          icon: FileText,
+          perm: ['content'],
+          done: done('content'),
+          sub: [{ href: '/dealer/content/branding', label: 'Photo branding' }],
+        },
+        { href: '/dealer/business', label: 'Business Details', icon: Store, perm: ['business'], done: done('business', 'logo', 'hours') },
+        { href: '/dealer/blog', label: 'Blog & News', icon: Newspaper, perm: ['blog'], feature: 'blog' },
+      ],
+    },
+    {
+      items: [{ href: '/dealer/team', label: 'Team & Permissions', icon: Users, perm: ['users'] }],
     },
   ];
   const visible = groups
-    .map((g) => ({ ...g, items: g.items.filter((i) => can(...i.perm) && (!i.feature || tenant.features[i.feature] !== false)) }))
+    .map((g) => ({
+      ...g,
+      items: g.items.filter(
+        (i) =>
+          can(...i.perm) &&
+          (!i.feature || tenant.features[i.feature] !== false) &&
+          // a dropdown with nothing usable in it (e.g. Marketing with CarGurus and Facebook both switched off) is hidden
+          (!i.group || !i.sub || i.sub.some((s) => !s.soon && (!s.feature || tenant.features[s.feature] !== false))),
+      ),
+    }))
     .filter((g) => g.items.length);
   // editors with a live website preview use the full width
   const wide = pathname.startsWith('/dealer/content') || (pathname.startsWith('/dealer/design') && !/^\/dealer\/design\/(pages|custom)/.test(pathname));
@@ -230,7 +237,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
   };
   /** the sub-item of a dropdown that is the current page: the most specific match (Design & Colors vs Add Pages) */
   const activeSub = (i: Item) => {
-    const hits = (i.sub || []).filter((s) => onPage(s.href)).sort((a, b) => b.href.length - a.href.length);
+    const hits = (i.sub || []).filter((s) => !s.soon && onPage(s.href)).sort((a, b) => b.href.length - a.href.length);
     return hits[0]?.href ?? null;
   };
   const menuOpen = (i: Item) => openMenus[i.label] ?? !!(activeSub(i) || (i.group && onPage(i.href)));
@@ -302,7 +309,8 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                   <span className="flex-1 truncate" title={i.label}>
                     {i.label}
                   </span>
-                  {i.done && <Check className="h-4 w-4 text-[#22C55E]" strokeWidth={2.4} aria-label="Complete" />}
+                  {/* the "done" tick (set-up checklist); left out on dropdown rows, where the chevron needs the room */}
+                  {i.done && !(i.group && subs.length) && <Check className="h-4 w-4 text-[#22C55E]" strokeWidth={2.4} aria-label="Complete" />}
                   {!!i.badge && <span className="rounded-full bg-[#1E293B] px-2 py-px text-xs font-semibold text-[#CBD5E1]">{i.badge}</span>}
                 </>
               );
@@ -345,6 +353,20 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                       <div className="flex min-h-0 flex-col gap-0.5 overflow-hidden">
                         {subs.map((s) => {
                           const on = cur === s.href;
+                          if (s.soon) {
+                            // placeholder: not a link, clearly "coming soon"
+                            return (
+                              <span
+                                key={s.href}
+                                aria-disabled="true"
+                                aria-hidden={isOpen ? undefined : true}
+                                title="More platforms are coming soon"
+                                className="ml-[30px] flex cursor-default items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] italic text-[#64748B]"
+                              >
+                                <span className="truncate">{s.label}</span>
+                              </span>
+                            );
+                          }
                           return (
                             <Link
                               key={s.href}

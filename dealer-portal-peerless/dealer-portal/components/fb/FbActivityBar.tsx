@@ -93,7 +93,7 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
           if (before && before !== it.status && ITEM_ENDED.includes(it.status)) {
             const next = b.items.find((x) => x.status === 'running' || x.status === 'queued');
             const nextText = next && !b.finishedAt ? ` Next: ${nameOf(next)}${next.status === 'running' ? ' is starting' : ''}.` : '';
-            if (it.status === 'done') setFlash({ text: `✓ ${nameOf(it)} ${it.action === 'publish' ? 'is live on Marketplace' : 'done'}.${nextText}`, tone: 'ok', at: Date.now() });
+            if (it.status === 'done') setFlash({ text: `✓ ${nameOf(it)} ${it.action === 'publish' ? (it.outcome === 'in_review' ? 'was submitted (Facebook is reviewing it, usually 5–15 minutes)' : 'is live on Marketplace') : 'done'}.${nextText}`, tone: 'ok', at: Date.now() });
             else if (it.status === 'attention') setFlash({ text: `${nameOf(it)} was created but needs attention on Facebook.${nextText}`, tone: 'warn', at: Date.now() });
             else if (it.status === 'failed') setFlash({ text: `${nameOf(it)} was not posted: ${(it.error || 'see the list').replace(/[.\s]+$/, '')}.${nextText}`, tone: 'bad', at: Date.now() });
           }

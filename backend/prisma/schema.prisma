@@ -226,6 +226,8 @@ model Tenant {
   /// per-dealer feature overrides, e.g. { "facebook": true, "cargurus": false }
   features    Json           @default("{}")
   notes       String         @default("")
+  /// Facebook listing text style, set by the platform owner: auto_rotate | template_1 … template_10 (fb-copy.ts)
+  fbCopyTemplate String       @default("auto_rotate")
   /// set-up checklist flags (old data/onboarding.json)
   onboarding  Json           @default("{}")
   /// optional custom lead form definition (old inventory.json → leadForm)
@@ -254,6 +256,8 @@ model Tenant {
   fbCollections      FbCollection[]
   fbListings         FbListing[]
   fbPostRuns         FbPostRun[]
+  fbVinPosts         FbVinPost[]
+  fbQueueJobs        FbQueueJob[]
   sitePages          SitePage[]
   siteMenu           SiteMenu?
   siteFooter         SiteFooter?
@@ -750,6 +754,18 @@ model FbAccount {
   groups       Json      @default("[]")
   /// optional proxy for this login, e.g. http://user:pass@host:port
   proxy        String    @default("")
+  // ── safety (circuit breaker): Facebook showed a checkpoint / block / limit → every automatic post stops until
+  // cooldownUntil (24 h), or until the dealer resolves it in the live browser and presses "Resume posting"
+  cooldownUntil     DateTime?
+  cooldownReason    String    @default("")
+  /// unexpected failures back to back (2 → safety pause)
+  consecutiveErrors Int       @default(0)
+  /// daily safety budget (server day, YYYY-MM-DD): Marketplace listing attempts and Page / profile posts started
+  quotaDay          String    @default("")
+  mpUsedToday       Int       @default(0)
+  pageUsedToday     Int       @default(0)
+  /// human safety spacing: no post starts before this time (kept here so it survives a restart)
+  nextSlotAt        DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -782,7 +798,8 @@ model FbListing {
   id          String    @id @default(uuid())
   tenantId    String
   vehicleId   String    @unique
-  /// none | queued | publishing | awaiting_publish | published | unconfirmed | failed | sold | removed
+  /// none | queued | publishing | awaiting_publish | published | in_review | unconfirmed | needs_attention | paused |
+  /// failed | sold | removed  (in_review = submitted, Facebook's normal review; paused = stopped by the safety pause)
   status      String    @default("none")
   url         String    @default("")
   fbId        String    @default("")
@@ -790,6 +807,8 @@ model FbListing {
   error       String    @default("")
   publishedAt DateTime?
   checkedAt   DateTime?
+  /// Facebook flagged this vehicle (similar / duplicate listing, Needs attention): not posted again before this time (48 h)
+  retryAfter  DateTime?
   /// userKey of the Facebook login that posted it (only that login can edit it on Facebook)
   postedBy    String    @default("")
   // listing text (title = first line of the Facebook description)
@@ -809,6 +828,55 @@ model FbListing {
   vehicle Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, status])
+}
+
+/**
+ * Every time a dealership's VIN went to Marketplace (published, in review or flagged). Kept even when the vehicle or
+ * its Facebook listing is deleted: the same dealership cannot post that VIN again within 48 hours (Facebook flags
+ * re-posts as duplicates). Another dealership with the same VIN is not affected.
+ */
+model FbVinPost {
+  id        String   @id @default(uuid())
+  tenantId  String
+  /// upper case, no spaces
+  vin       String
+  vehicleId String   @default("")
+  /// published | in_review | needs_attention
+  status    String
+  postedAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, vin, postedAt])
+}
+
+/**
+ * The Marketplace queue, in the database: queued vehicles and their place in line survive a restart. One job runs at
+ * a time per Facebook login, 5 minutes apart (FbAccount.nextSlotAt); logins take turns (round robin) for the server's
+ * browsers, so a busy server makes jobs wait instead of refusing them.
+ * status: PENDING → PROCESSING → PUBLISHED | IN_REVIEW | NEEDS_ATTENTION | DONE (non-publish actions, unconfirmed)
+ *         | FAILED | PAUSED (safety pause) | CANCELLED (stopped by the dealer)
+ */
+model FbQueueJob {
+  id         String    @id @default(uuid())
+  tenantId   String
+  userKey    String
+  vehicleId  String
+  /// publish | update | sold | delete | verify
+  action     String    @default("publish")
+  /// { price } for update
+  opts       Json      @default("{}")
+  name       String    @default("")
+  status     String    @default("PENDING")
+  error      String    @default("")
+  createdAt  DateTime  @default(now())
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([tenantId, userKey, status])
 }
 
 /// One "Start posting" run to groups / Pages

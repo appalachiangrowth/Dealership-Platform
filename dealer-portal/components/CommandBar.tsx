@@ -254,7 +254,7 @@ export function CommandBar({ enabled = true }: { enabled?: boolean }) {
           value={text}
           onChange={(e) => setText(e.target.value)}
           onFocus={() => setFocus(true)}
-          placeholder={enabled ? 'Just tell it… e.g. “Turn off the CarGurus feed” or “Mark the silver Corolla as sold” — or search' : 'Search vehicles by make, model, VIN or stock number…'}
+          placeholder={enabled ? 'Ask me anything...' : 'Search vehicles by make, model, VIN or stock number…'}
           className="min-w-0 flex-1 border-0 bg-transparent text-sm text-[#0F172A] outline-none placeholder:text-[#64748B]"
         />
         {enabled && <VoiceButton onText={(t) => setText((x) => `${x.trim() ? `${x.trim()} ` : ''}${t}`.trim())} onError={(m) => toast.error(m)} onDone={() => inputRef.current?.focus()} />}

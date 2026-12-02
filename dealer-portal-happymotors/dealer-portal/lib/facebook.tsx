@@ -28,6 +28,38 @@ export type MpBatch = {
   total: number; done: number; attention: number; failed: number; cancelled: number; queued: number; running: number;
   items: MpBatchItem[];
 };
+/**
+ * Safety status (GET state → safety, or GET status): the 24 h safety pause, the next start of the safe queue and
+ * today's budget (5 Marketplace listings + 5 Page posts per day). Times are ISO strings from the server's clock.
+ */
+export type FbSafety = {
+  serverTime: string;
+  cooldownUntil: string | null;
+  cooldownReason: string;
+  /** where the cooldown stopped the queue: 1 of 5 cars posted, stopped on the 2nd (name) */
+  cooldownProgress?: { posted: number; total: number; stoppedAt: string; stoppedIndex: number } | null;
+  consecutiveErrors: number;
+  nextRunAt: string | null;
+  gapSeconds: number;
+  queuePosition: number;
+  totalQueued: number;
+  marketplaceUsedToday: number;
+  marketplaceQueued: number;
+  marketplaceLimit: number;
+  pagePostsUsedToday: number;
+  pagePostsQueued: number;
+  pageLimit: number;
+};
+
+/** the safety pause is on (from the server's clock, corrected for this computer's clock) */
+export const fbPaused = (s: FbSafety | null | undefined) =>
+  !!s?.cooldownUntil && new Date(s.cooldownUntil).getTime() - new Date(s.serverTime).getTime() > 0;
+/** what is still allowed today (queued ones already hold a place) */
+export const fbLeft = (s: FbSafety | null | undefined) => ({
+  mp: s ? Math.max(0, s.marketplaceLimit - s.marketplaceUsedToday - s.marketplaceQueued) : 5,
+  page: s ? Math.max(0, s.pageLimit - s.pagePostsUsedToday - s.pagePostsQueued) : 5,
+});
+
 export type FbState = {
   browserOpen: boolean;
   loggedIn: boolean | null;
@@ -39,6 +71,7 @@ export type FbState = {
   mp: { active: { vehicleId: string; action: string } | null; queue: { id: string; action: string }[]; running: boolean; report: unknown; batch?: MpBatch | null };
   /** Page posts waiting for the current one to finish */
   postQueue?: { runId?: string; label: string; total: number }[];
+  safety?: FbSafety;
   logSeq: number;
   account: {
     fbUserId: string; fbName: string; connectedAt: string | null; actingAs: { url?: string; name?: string; verified?: boolean };

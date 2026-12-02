@@ -8,6 +8,7 @@ import { FacebookIcon, fb, fbFetch, screenshotIn, useFb } from '@/lib/facebook';
 import { Button, Card, Field, Input, Modal, cx } from '../ui';
 import { useToast } from '../toast';
 import { LiveBrowser } from './LiveBrowser';
+import { FbSafetyPanel } from './FbSafety';
 
 /** Header of every FB Poster screen: connection, live browser, tabs. */
 export function FbHeader() {
@@ -94,6 +95,9 @@ export function FbHeader() {
           })}
         </nav>
       </header>
+
+      {/* safety pause (24 h circuit breaker): first thing on the page while it is on */}
+      <FbSafetyPanel placement="top" />
 
       {/* connection */}
       <div className="rounded-[14px] border border-[#E5E9F0] bg-white shadow-[0_1px_2px_rgba(15,23,42,0.05)]">
@@ -194,8 +198,11 @@ export function FbHeader() {
         )}
       </div>
 
+      {/* live queue (vehicle 2 of 5, next one in 04:32) and today's safety budget (X / 5) */}
+      <FbSafetyPanel placement="status" />
+
       {viewOpen && (
-        <div className="space-y-2">
+        <div id="fb-live-browser" className="scroll-mt-4 space-y-2">
           <LiveBrowser />
           <p className="text-xs text-slate-500">
             This is your Facebook, running on our server. Log in, answer Facebook&apos;s security checks (codes, &quot;Was this you?&quot;) and watch the posting here. Click on the

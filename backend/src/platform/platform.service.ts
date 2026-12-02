@@ -7,6 +7,7 @@ import { publicUser } from '../team/team.service.js';
 import type { Prisma, ReleaseChannel, TenantStatus } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { forgetAuthCache } from '../common/auth.guard.js';
+import { COPY_TEMPLATE_IDS } from '../facebook/fb-copy.js';
 
 const page = (p?: string, size = 50) => {
   const n = Math.max(1, parseInt(p || '1', 10) || 1);
@@ -177,6 +178,12 @@ export class PlatformService {
     }
     if ('themePin' in b) data.themePin = clean(b.themePin, 20);
     if ('notes' in b) data.notes = clean(b.notes, 1000);
+    // Facebook description style (also: PUT /platform/tenants/:id/fb-copy-template)
+    if ('fbCopyTemplate' in b) {
+      const v = String(b.fbCopyTemplate);
+      if (!COPY_TEMPLATE_IDS.includes(v)) throw new BadRequestException('Unknown Facebook description template');
+      data.fbCopyTemplate = v;
+    }
     // the storefront switches also arrive as enableFinancing / financingEnabled / enableTradeIn / tradeInEnabled
     const alias: Record<string, string> = { enableFinancing: 'financing', financingEnabled: 'financing', enableTradeIn: 'tradeIn', tradeInEnabled: 'tradeIn' };
     const aliased = Object.keys(alias).filter((k) => typeof b[k] === 'boolean');

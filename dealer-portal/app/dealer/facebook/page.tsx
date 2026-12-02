@@ -2,13 +2,14 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, ArrowRight, Car, CheckCircle2, Film, Hash, Layers, Loader2, Pencil, Play, RefreshCw, Square, Star, Store, Trash2, Upload, XCircle } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Car, CheckCircle2, Film, Hash, Info, Layers, Loader2, Pencil, Play, RefreshCw, Square, Star, Store, Trash2, Upload, XCircle } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { FacebookIcon, fb, useFb, type FbItem } from '@/lib/facebook';
 import { cx } from '@/components/ui';
 import { useToast } from '@/components/toast';
 import { announceFbActivity } from '@/components/fb/FbActivityBar';
+import { CrossDealerVinModal, crossDealerOf, fbBlockReason, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type MpVehicle = { id: string; title: string; status: string; stock: string; price?: number | null; photos: number; missing: string[]; listing: { status: string } };
 type Media = { key: string; kind: 'file' | 'vehicle'; file?: File; url: string; preview: string; video: boolean };
@@ -44,6 +45,8 @@ export default function FbPostPage() {
   const [pageLink, setPageLink] = useState('');
   const [addOpen, setAddOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  // VIN in stock at another dealership: the Marketplace part waits for "Confirm Vehicle Is At My Lot"
+  const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
   const captionRef = useRef<HTMLTextAreaElement>(null);
 
   const job = state?.job;
@@ -186,8 +189,9 @@ export default function FbPostPage() {
       }
       if (toMp && vehicle && mpReady) {
         try {
-          const r = await fb.post<{ queued: number; rejected: { id: string; error: string }[] }>('mp/publish', { ids: [vehicle.id] });
+          const r = await fb.post<MpPublishResult>('mp/publish', { ids: [vehicle.id] });
           if (r.queued) done.push('Marketplace');
+          else if (crossDealerOf(r)) setCross(crossDealerOf(r));
           else errors.push(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
         } catch (e) {
           errors.push(`Marketplace: ${(e as Error).message}`);
@@ -200,6 +204,16 @@ export default function FbPostPage() {
       if (errors.length) throw new Error(errors.join(' · '));
     });
 
+  const confirmLot = () =>
+    run('lot', async () => {
+      const ids = (cross || []).map((x) => x.id);
+      const r = await fb.post<MpPublishResult>('mp/publish', { ids, confirmVinOwnership: true });
+      setCross(null);
+      if (!r.queued) throw new Error(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
+      announceFbActivity();
+      toast.ok('Marketplace listing queued. Follow it on the Posting history tab — you can leave this page.');
+    });
+
   const stop = () =>
     run(
       'stop',
@@ -209,10 +223,13 @@ export default function FbPostPage() {
       'Stopped.',
     );
 
-  const cantPost = !count || !connected || (pageList.length > 0 && !toMp && !caption.trim() && !hashtags.trim() && !media.length);
+  // safety: no posting while paused; at most 5 Page posts and 5 Marketplace listings per day
+  const safetyBlock = (pageList.length ? fbBlockReason(state?.safety, 'page', pageList.length) : '') || (toMp ? fbBlockReason(state?.safety, 'mp') : '');
+  const cantPost = !count || !connected || !!safetyBlock || (pageList.length > 0 && !toMp && !caption.trim() && !hashtags.trim() && !media.length);
 
   return (
     <div className="flex flex-col gap-5">
+      <CrossDealerVinModal items={cross} busy={loading === 'lot'} onCancel={() => setCross(null)} onConfirm={confirmLot} />
       <div className="flex flex-wrap items-start gap-5">
         {/* ============ left: the post ============ */}
         <section aria-labelledby="cp-h" className={cx(CARD, 'min-w-0 flex-[1.3_1_460px]')}>
@@ -483,6 +500,7 @@ export default function FbPostPage() {
                   </button>
                 </div>
               ) : (
+                <span title={safetyBlock} className="flex w-full">
                 <button
                   type="button"
                   disabled={cantPost || loading === 'post'}
@@ -491,6 +509,12 @@ export default function FbPostPage() {
                 >
                   {loading === 'post' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Start posting
                 </button>
+                </span>
+              )}
+              {safetyBlock && !(running || mpBusy) && (
+                <p role="note" className={cx('m-0 flex items-start gap-1.5 text-[13px] font-medium', /cooldown/i.test(safetyBlock) ? 'text-[#92400E]' : 'text-[#475569]')}>
+                  <Info className="mt-0.5 h-4 w-4 shrink-0" /> {safetyBlock}
+                </p>
               )}
             </div>
           </section>

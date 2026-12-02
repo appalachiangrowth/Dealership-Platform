@@ -34,6 +34,21 @@ export class FacebookController {
     return this.fb.state(t, u, after, peek === '1');
   }
 
+  /**
+   * Safety status alone: { cooldownUntil, cooldownReason, nextRunAt, queuePosition, totalQueued, marketplaceUsedToday,
+   * marketplaceLimit (5), pagePostsUsedToday, pageLimit (5), … } — also part of GET state as `safety`.
+   */
+  @Get('status')
+  status(@TenantId() t: string, @CurrentUser() u: AuthUser) {
+    return this.fb.status(t, u);
+  }
+
+  /** "I've resolved it — Resume posting": lifts the safety pause (refused while Facebook still shows the problem) */
+  @Post('resume')
+  resume(@TenantId() t: string, @CurrentUser() u: AuthUser) {
+    return this.fb.resume(t, u);
+  }
+
   @Post('connect')
   connect(@TenantId() t: string, @CurrentUser() u: AuthUser) {
     return this.fb.connect(t, u);
@@ -98,8 +113,8 @@ export class FacebookController {
 
   /** problem screenshots mentioned in the activity log */
   @Get('debug/:file')
-  debug(@TenantId() t: string, @Param('file') file: string) {
-    return new StreamableFile(this.fb.debugFile(t, file), { type: 'image/png', disposition: 'inline' });
+  async debug(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('file') file: string) {
+    return new StreamableFile(await this.fb.debugFile(t, u, file), { type: 'image/png', disposition: 'inline' });
   }
 
   // ───────── posting (your profile and your Pages) ─────────
@@ -199,8 +214,9 @@ export class FacebookController {
   }
 
   @Post('mp/publish')
-  mpPublish(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { ids?: string[] }) {
-    return this.fb.publish(t, u, Array.isArray(b.ids) ? b.ids : []);
+  /** { ids, confirmVinOwnership? } — code CROSS_DEALER_ACTIVE_VIN + crossDealer[] when a VIN is in stock at another dealership */
+  mpPublish(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { ids?: string[]; confirmVinOwnership?: boolean }) {
+    return this.fb.publish(t, u, Array.isArray(b.ids) ? b.ids : [], b.confirmVinOwnership === true);
   }
 
   @Post('mp/vehicles/:id/update-listing')

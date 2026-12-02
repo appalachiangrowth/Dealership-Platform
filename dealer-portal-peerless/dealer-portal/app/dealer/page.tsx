@@ -267,7 +267,8 @@ export default function DealerOverview() {
                   </h2>
                   <span className="text-[13px] text-[#526077]">Simple things that help you get more inquiries.</span>
                 </div>
-                <span className="rounded-full border border-[#E5E9F0] bg-[#F8FAFC] px-2.5 py-1 text-xs font-semibold text-[#526077]">
+                {/* plain label (not a button) */}
+                <span className="shrink-0 whitespace-nowrap pt-1 text-[13px] font-medium text-[#64748B]">
                   {nextSteps.length} suggestion{nextSteps.length === 1 ? '' : 's'}
                 </span>
               </div>

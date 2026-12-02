@@ -43,18 +43,48 @@ export interface VehicleQuery {
   cg?: string;
 }
 
-const SORTS: Record<string, Prisma.VehicleOrderByWithRelationInput> = {
-  newest: { createdAt: 'desc' },
-  oldest: { createdAt: 'asc' },
-  updated: { updatedAt: 'desc' },
-  price_asc: { price: 'asc' },
-  price_desc: { price: 'desc' },
-  year_desc: { year: 'desc' },
-  mileage_asc: { mileage: 'asc' },
+/**
+ * Inventory sort orders (the portal's Sort by menu). Vehicles without the value (no price, no mileage …) always come
+ * last; vehicles with the same value keep the newest first. Stock numbers are sorted like a person reads them
+ * (D9 before D10, 52 before 101) — see listSorted().
+ */
+const SORTS: Record<string, Prisma.VehicleOrderByWithRelationInput[]> = {
+  newest: [{ createdAt: 'desc' }],
+  oldest: [{ createdAt: 'asc' }],
+  updated: [{ updatedAt: 'desc' }],
+  price_asc: [{ price: { sort: 'asc', nulls: 'last' } }, { createdAt: 'desc' }],
+  price_desc: [{ price: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
+  year_desc: [{ year: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
+  year_asc: [{ year: { sort: 'asc', nulls: 'last' } }, { createdAt: 'desc' }],
+  mileage_asc: [{ mileage: { sort: 'asc', nulls: 'last' } }, { createdAt: 'desc' }],
+  mileage_desc: [{ mileage: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }],
 };
+/** stock number sorts: natural order (numbers inside compared as numbers), done here, not in the database */
+const STOCK_SORTS = new Set(['stock_asc', 'stock_desc']);
+const stockCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 @Injectable()
 export class VehiclesService {
+  /**
+   * One page sorted by stock number in natural order (D9, D10, D052 → by number; empty stock numbers last). The ids
+   * are sorted first (light query), then only the vehicles of the page are loaded.
+   */
+  private async listByStock(where: Prisma.VehicleWhereInput, desc: boolean, page: number, pageSize: number) {
+    type Key = { id: string; stockNumber: string; createdAt: Date };
+    const keys = (await this.prisma.vehicle.findMany({ where, select: { id: true, stockNumber: true, createdAt: true } })) as Key[];
+    keys.sort((a: Key, b: Key) => {
+      const sa = a.stockNumber.trim();
+      const sb = b.stockNumber.trim();
+      if (!sa !== !sb) return sa ? -1 : 1; // no stock number: always last
+      const c = sa && sb ? stockCollator.compare(sa, sb) * (desc ? -1 : 1) : 0;
+      return c || b.createdAt.getTime() - a.createdAt.getTime();
+    });
+    const ids: string[] = keys.slice((page - 1) * pageSize, page * pageSize).map((k: Key) => k.id);
+    const rows = await this.prisma.vehicle.findMany({ where: { id: { in: ids } } });
+    const at = new Map<string, number>(ids.map((id, i): [string, number] => [id, i]));
+    return rows.sort((a: { id: string }, b: { id: string }) => (at.get(a.id) ?? 0) - (at.get(b.id) ?? 0));
+  }
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -135,7 +165,9 @@ export class VehiclesService {
     const cgFilter = q.cg === 'ready' || q.cg === 'bad';
     const readyP = this.cargurus.cargurusOn(tenantId).then(async (on) => ({ on, ready: on ? await this.cargurus.readiness(tenantId) : (new Map() as CgReady) }));
     const pageQueries = () => Promise.all([
-      this.prisma.vehicle.findMany({ where, orderBy: SORTS[q.sort || 'newest'] ?? SORTS.newest, skip: (page - 1) * pageSize, take: pageSize }),
+      STOCK_SORTS.has(q.sort || '')
+        ? this.listByStock(where, q.sort === 'stock_desc', page, pageSize)
+        : this.prisma.vehicle.findMany({ where, orderBy: SORTS[q.sort || 'newest'] ?? SORTS.newest, skip: (page - 1) * pageSize, take: pageSize }),
       this.prisma.vehicle.count({ where }),
       this.prisma.vehicle.groupBy({ by: ['status'], where: { tenantId }, _count: true }),
     ]);

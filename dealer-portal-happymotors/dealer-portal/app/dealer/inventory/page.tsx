@@ -1,14 +1,14 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { brandRun, onBrandingChange } from '@/lib/branding';
 import { useRouter } from 'next/navigation';
-import { Car, FileSignature, ImageIcon, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
+import { ArrowUpDown, Car, ChevronDown, FileSignature, ImageIcon, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
-import { Button, ErrorBox, Input, LinkButton, Loading, Modal, PageHeader, Pagination, Select, cx } from '@/components/ui';
+import { Button, ErrorBox, Input, LinkButton, Loading, Modal, PageHeader, Pagination, cx } from '@/components/ui';
 import { money, vehicleName } from '@/lib/format';
 import { FacebookIcon } from '@/lib/facebook';
 import { mpMissing } from '@/lib/marketplace';
@@ -45,6 +45,105 @@ function CgPill({ v, onFix }: { v: any; onFix: (field: string) => void }) {
     >
       <i className="h-1.5 w-1.5 rounded-full bg-amber-500" /> On CarGurus · {iss.length} detail{iss.length === 1 ? '' : 's'} missing
     </button>
+  );
+}
+
+/** Sort by (the server sorts: the whole inventory, not only the page shown) */
+const SORT_OPTIONS: [string, string][] = [
+  ['newest', 'Newest First'],
+  ['stock_asc', 'Stock Number: Low to High'],
+  ['stock_desc', 'Stock Number: High to Low'],
+  ['year_desc', 'Year: Newest First'],
+  ['year_asc', 'Year: Oldest First'],
+  ['mileage_asc', 'Mileage: Lowest First'],
+  ['mileage_desc', 'Mileage: Highest First'],
+  ['price_asc', 'Price: Low to High'],
+  ['price_desc', 'Price: High to Low'],
+];
+
+/** "Sort by" menu: a button that opens the 9 orders as radio choices (keyboard: ↑ ↓ Home End, Enter, Esc) */
+function SortMenu({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const current = SORT_OPTIONS.find(([k]) => k === value) || SORT_OPTIONS[0];
+  useEffect(() => {
+    if (!open) return;
+    const out = (e: MouseEvent | TouchEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
+    document.addEventListener('mousedown', out);
+    document.addEventListener('touchstart', out);
+    // focus the chosen option
+    box.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+    return () => {
+      document.removeEventListener('mousedown', out);
+      document.removeEventListener('touchstart', out);
+    };
+  }, [open]);
+  const pick = (k: string) => {
+    onChange(k);
+    setOpen(false);
+    btn.current?.focus();
+  };
+  return (
+    <div ref={box} className="relative">
+      <button
+        ref={btn}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-800 shadow-sm hover:bg-slate-50"
+      >
+        <ArrowUpDown className="h-4 w-4 text-slate-500" aria-hidden />
+        <span className="text-slate-500">Sort:</span>
+        <span className="font-semibold">{current[1]}</span>
+        <ChevronDown className={cx('h-4 w-4 text-slate-500 transition-transform', open && 'rotate-180')} aria-hidden />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Sort by"
+          className="absolute right-0 z-30 mt-1.5 w-[min(290px,calc(100vw-2rem))] overflow-hidden rounded-xl border border-slate-200 bg-white py-1.5 shadow-[0_16px_40px_rgba(15,23,42,0.18)]"
+          onKeyDown={(e) => {
+            const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitemradio"]'));
+            const i = items.indexOf(document.activeElement as HTMLElement);
+            const go = (n: number) => {
+              e.preventDefault();
+              items[(n + items.length) % items.length]?.focus();
+            };
+            if (e.key === 'ArrowDown') go(i + 1);
+            else if (e.key === 'ArrowUp') go(i - 1);
+            else if (e.key === 'Home') go(0);
+            else if (e.key === 'End') go(items.length - 1);
+            else if (e.key === 'Escape' || e.key === 'Tab') {
+              setOpen(false);
+              if (e.key === 'Escape') btn.current?.focus();
+            }
+          }}
+        >
+          <div className="px-3.5 pb-1.5 pt-1 text-[11px] font-semibold uppercase tracking-wide text-slate-400">Sort by</div>
+          {SORT_OPTIONS.map(([k, label]) => {
+            const on = k === value;
+            return (
+              <button
+                key={k}
+                type="button"
+                role="menuitemradio"
+                aria-checked={on}
+                onClick={() => pick(k)}
+                className={cx('flex w-full items-center gap-3 px-3.5 py-2 text-left text-sm outline-none transition hover:bg-slate-50 focus-visible:bg-slate-100', on ? 'font-semibold text-blue-700' : 'text-slate-700')}
+              >
+                {/* radio indicator */}
+                <span className={cx('flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2', on ? 'border-blue-600' : 'border-slate-300')} aria-hidden>
+                  {on && <span className="h-2 w-2 rounded-full bg-blue-600" />}
+                </span>
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -202,13 +301,13 @@ export default function InventoryPage() {
             }}
           />
         </div>
-        <Select value={sort} onChange={(e) => setSort(e.target.value)} className="w-auto">
-          <option value="newest">Newest first</option>
-          <option value="price_desc">Price: high to low</option>
-          <option value="price_asc">Price: low to high</option>
-          <option value="year_desc">Year: newest</option>
-          <option value="mileage_asc">Mileage: lowest</option>
-        </Select>
+        <SortMenu
+          value={sort}
+          onChange={(v) => {
+            setSort(v);
+            setPage(1);
+          }}
+        />
       </div>
 
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -262,10 +361,15 @@ export default function InventoryPage() {
                           </div>
                           <div className="min-w-0">
                             <b className="block truncate text-slate-900">{vehicleName(v)}</b>
-                            <div className="text-xs text-slate-500">
+                            {/* phones: Stock # first (the Stock # column is hidden there) · desktop: unchanged */}
+                            <div className="text-xs text-slate-500 md:hidden">
+                              {[String(v.stockNumber || '').trim() && `Stock #${String(v.stockNumber).trim()}`, v.bodyStyle, v.exteriorColor].filter(Boolean).join(' · ')}
+                              {[String(v.stockNumber || '').trim(), v.bodyStyle, v.exteriorColor].some(Boolean) && ' · '}
+                              {v.images.length ? `${v.images.length} photo${v.images.length === 1 ? '' : 's'}` : <span className="font-semibold text-amber-600">no photos</span>}
+                            </div>
+                            <div className="hidden text-xs text-slate-500 md:block">
                               {[v.bodyStyle, v.exteriorColor].filter(Boolean).join(' · ') || '—'} ·{' '}
                               {v.images.length ? `${v.images.length} photo${v.images.length === 1 ? '' : 's'}` : <span className="font-semibold text-amber-600">no photos</span>}
-                              {String(v.stockNumber || '').trim() && <span className="md:hidden"> · Stock #{String(v.stockNumber).trim()}</span>}
                             </div>
                           </div>
                         </div>

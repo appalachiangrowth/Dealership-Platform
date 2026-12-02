@@ -19,6 +19,80 @@ import fs from 'fs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (a, b) => Math.floor(a + Math.random() * (b - a));
+
+/* ---------- safety (Phase 1 anti-ban hardening) ----------
+ * Category 1, account-level risk: a checkpoint / verification / locked page, a forced logout, or Facebook's own
+ * "temporarily blocked / try again later / reached the limit / suspicious activity …" message. Every automatic post
+ * stops at once (both queues are emptied, nothing is retried) and the account is paused for 24 hours.
+ * Category 2, one vehicle: "similar / duplicate listing" or "Needs attention" → only that vehicle is skipped (48 h).
+ * Category 3: Published, or In review (Facebook's normal 5–15 min review) → success, the next one follows.
+ */
+export const SAFETY = {
+  /** minimum pause between two posts (Marketplace listings and Page posts alike), ±20 % random */
+  GAP_SECONDS: 300,
+  COOLDOWN_MS: 24 * 3600_000,
+  FLAG_LOCK_MS: 48 * 3600_000,
+  /** unexpected failures back to back that pause the account */
+  MAX_ERRORS: 2,
+  /** vehicles in a row Facebook flags as similar / duplicate that pause the account */
+  MAX_FLAGGED: 3,
+};
+const RISK_PATH = /^\/(checkpoint|two_step_verification|two_factor|recover|account_status|accountquality|locked|disabled|login(\.php)?)(\/|$)/i;
+const RISK_TEXT =
+  /temporarily blocked|temporarily restricted|try again later|misusing (this|a|the) feature|reached (the|your|a) limit|can.?t create (any )?more listings|suspicious activity|action blocked|confirm (your identity|it.?s you|that it.?s you)|account (has been|was|is) (temporarily )?(locked|disabled|suspended|restricted)|we limit how often/i;
+/**
+ * Category 1 check on a Facebook tab: dangerous addresses, a forced logout, and Facebook's block / limit messages in
+ * dialogs, alerts, status banners (or a short full-page block screen). Returns a plain-language reason or null.
+ */
+export async function riskOnPage(p) {
+  if (!p || p.isClosed()) return null;
+  let path = '';
+  try {
+    const u = new URL(p.url());
+    if (/(^|\.)facebook\.com$/i.test(u.hostname)) path = u.pathname;
+  } catch (e) {}
+  const m = path.match(RISK_PATH);
+  if (m) {
+    const k = m[1].toLowerCase();
+    if (k === 'checkpoint') return 'Security checkpoint detected: Facebook wants to check this account';
+    if (k.startsWith('two_')) return 'Facebook asked for two-step verification on this account';
+    if (k.startsWith('login')) return 'Facebook logged this account out (it asked for the password again)';
+    if (k === 'recover') return 'Facebook asked to recover this account';
+    return 'Facebook says this account is locked or restricted';
+  }
+  const seen = await p.evaluate((src) => {
+    const re = new RegExp(src, 'i');
+    const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+    const loginBox = Array.from(document.querySelectorAll('#email, input[name="email"]')).some(vis);
+    const quote = (t, mm) => {
+      const i = Math.max(0, t.lastIndexOf('.', mm.index) + 1);
+      return t.slice(i, i + 180).trim();
+    };
+    const boxes = Array.from(document.querySelectorAll('div[role="dialog"], div[role="alert"], [role="alertdialog"], [role="status"], [aria-live="assertive"]')).filter(vis);
+    for (const b of boxes) {
+      const t = (b.innerText || '').replace(/\s+/g, ' ');
+      const mm = t.match(re);
+      if (mm) return { loginBox, text: quote(t, mm) };
+    }
+    // a block screen without a dialog (short page with the message)
+    const body = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
+    if (body.length < 1800) {
+      const mm = body.match(re);
+      if (mm) return { loginBox, text: quote(body, mm) };
+    }
+    return { loginBox, text: '' };
+  }, RISK_TEXT.source).catch(() => null);
+  if (!seen) return null;
+  if (seen.text) return `Facebook temporarily limited posting: "${seen.text}"`;
+  if (seen.loginBox) return 'Facebook logged this account out (it asked for the password again)';
+  return null;
+}
+
+export const PAUSED_NOTE = 'Waiting for the cooldown to end — it is posted by itself afterwards.';
+/** the car that was being posted when the cooldown started: it may or may not be on Facebook, so never re-sent by itself */
+export const PAUSED_RUNNING_NOTE = 'This car was being posted when the cooldown started. Check Facebook, then post it again if it is not there.';
+/** failures that say nothing about the account (the dealer stopped it, a manual step timed out, a Page setting) */
+const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause/i;
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.3gp', '.wmv', '.mpg', '.mpeg', '.flv', '.ogv']);
 const isVideoFile = (f) => VIDEO_EXT.has(path.extname(f).toLowerCase());
 const clamp = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
@@ -121,6 +195,118 @@ export function createFbSession(opts) {
     logSeq++;
     logs.push({ seq: logSeq, at: Date.now(), msg: String(msg) });
     if (logs.length > 400) logs.shift();
+  }
+
+  // ---------- safety: circuit breaker, error streaks and the spacing between posts ----------
+  // until: the account is paused until then (ms) · errStreak: unexpected failures in a row · flagStreak: vehicles in a
+  // row Facebook flagged as similar / duplicate · nextSlotAt: no post (listing or Page post) starts before this time
+  const safety = { until: 0, reason: '', errStreak: 0, flagStreak: 0, nextSlotAt: 0 };
+  const breakerOn = () => safety.until > Date.now();
+  /** 300 s (or the dealer's longer setting) ±20 % → 4–6 minutes */
+  function gapMs() {
+    const g = Math.max(SAFETY.GAP_SECONDS, Number(hooks.gapSeconds && hooks.gapSeconds()) || SAFETY.GAP_SECONDS);
+    return Math.round(g * (0.8 + Math.random() * 0.4)) * 1000;
+  }
+  /** a post was made (or tried) on Facebook: the next one waits the human safety spacing */
+  function markPosted() {
+    safety.nextSlotAt = Date.now() + gapMs();
+    try { hooks.onSlot && hooks.onSlot(new Date(safety.nextSlotAt)); } catch (e) {} // kept in the database (restart-safe)
+    log(`Safety spacing: the next post starts in about ${Math.round((safety.nextSlotAt - Date.now()) / 60000)} minutes.`);
+  }
+  const humanPause = () => sleep(rand(400, 1100));
+  function riskError(reason) {
+    const e = new Error(reason);
+    e.accountRisk = true;
+    e.clicked = true; // never retried
+    return e;
+  }
+
+  /**
+   * Category 1 check on the Facebook tab: dangerous addresses, a forced logout, and Facebook's block / limit messages
+   * in dialogs, alerts, status banners (or a short full-page block screen). Returns a plain-language reason or null.
+   */
+  async function detectAccountRisk(pg) {
+    return riskOnPage(pg || page);
+  }
+
+  /** run before every step and after every dialog / error: trips the breaker and stops this task at once */
+  async function riskGuard() {
+    if (breakerOn()) throw riskError(`Posting is paused: ${safety.reason}`);
+    const r = await detectAccountRisk();
+    if (r) {
+      tripBreaker(r);
+      throw riskError(r);
+    }
+  }
+
+  /**
+   * CIRCUIT BREAKER: stop everything at once — the vehicle / post in progress stops at its next step, both queues are
+   * emptied (no further clicks or requests), nothing is retried, and the account is paused for 24 hours (saved in the
+   * database: also after a restart). Only "Resume posting" (after the dealer fixed it in the live browser) or the end
+   * of the 24 hours lifts it.
+   */
+  function tripBreaker(reason) {
+    const first = !breakerOn();
+    if (first) {
+      safety.until = Date.now() + SAFETY.COOLDOWN_MS;
+      safety.reason = String(reason || 'Facebook showed a warning on this account').slice(0, 300);
+    }
+    safety.errStreak = 0;
+    safety.flagStreak = 0;
+    cancelFlag = true;
+    mpCancel = true;
+    for (const t of queue.splice(0)) {
+      if (t.action === 'publish') hooks.setListing(t.id, { status: 'paused', error: PAUSED_NOTE }, 'Paused: safety pause on the Facebook account');
+      const it = batchItem(t.id, t.action);
+      finishItem(it, 'cancelled', PAUSED_NOTE);
+      taskDone(t, it);
+    }
+    closeBatchIfDone();
+    for (const q of postQueue.splice(0)) {
+      for (const r of q.job.results) { r.status = 'cancelled'; r.error = PAUSED_NOTE; }
+      Object.assign(q.job, { status: 'finished', cancelled: true, finishedAt: Date.now() });
+      for (const f of q.spec.tempFiles || []) fs.unlink(f, () => {});
+      try { hooks.onJobDone && hooks.onJobDone(q.job); } catch (e) {}
+    }
+    if (first) {
+      log(`Cooldown period started: ${safety.reason}. Automatic posting takes a 24-hour break to keep the account safe (the account is not locked). It starts again by itself.`);
+      try { hooks.onCooldown && hooks.onCooldown(new Date(safety.until), safety.reason); } catch (e) {}
+    }
+  }
+
+  /** success resets the error streak; 2 unexpected failures in a row pause the account */
+  function noteOutcome(ok, err) {
+    if (ok) {
+      if (safety.errStreak) {
+        safety.errStreak = 0;
+        try { hooks.onErrors && hooks.onErrors(0); } catch (e) {}
+      }
+      return;
+    }
+    const msg = String((err && err.message) || err || '');
+    if ((err && err.accountRisk) || NOT_ACCOUNT_ERRORS.test(msg)) return;
+    safety.errStreak++;
+    try { hooks.onErrors && hooks.onErrors(safety.errStreak); } catch (e) {}
+    if (safety.errStreak >= SAFETY.MAX_ERRORS) {
+      tripBreaker(`${safety.errStreak} Facebook steps failed back to back (last one: ${msg.replace(/\s+/g, ' ').slice(0, 140)})`);
+    }
+  }
+
+  /** human-like typing at the cursor: one key at a time, a short random pause after each, a longer one at line breaks */
+  async function typeHuman(text, minMs, maxMs, newline, stopped = () => false) {
+    const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (breakerOn()) throw riskError(`Posting is paused: ${safety.reason}`);
+      if (stopped()) throw new Error('Stopped by you.');
+      if (i > 0) {
+        await newline();
+        await sleep(rand(200, 500));
+      }
+      for (const ch of Array.from(lines[i])) {
+        await page.keyboard.type(ch);
+        await sleep(rand(minMs, maxMs));
+      }
+    }
   }
 
   // ---------- group posting job ----------
@@ -1036,26 +1222,25 @@ export function createFbSession(opts) {
 
   // Types the description fast. Emoji, links and line breaks all work.
   // (sendCharacter inserts the whole text at once, instead of key-by-key with a delay)
+  /** the post text, typed like a person: 25–55 ms per key, 200–500 ms at each line break (Shift+Enter) */
   async function typeCaption(box, text) {
-    const lines = text.replace(/\r\n?/g, '\n').split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (i > 0) {
-        await page.keyboard.down('Shift');
-        await page.keyboard.press('Enter');
-        await page.keyboard.up('Shift');
-      }
-      if (lines[i]) await page.keyboard.sendCharacter(lines[i]);
-    }
-    // Safety net: if Facebook ignored the fast insert, clear the box and type it the slow, key-by-key way
+    const shiftEnter = async () => {
+      await page.keyboard.down('Shift');
+      await page.keyboard.press('Enter');
+      await page.keyboard.up('Shift');
+    };
+    await typeHuman(text, 25, 55, shiftEnter, () => cancelFlag);
+    // Safety net: if Facebook lost the text, clear the box and type it again (still key by key)
     const probe = Array.from(text.replace(/\s+/g, '')).slice(0, 12).join('');
     const got = await box.evaluate((e) => (e.innerText || e.textContent || '').replace(/\s+/g, '')).catch(() => probe);
     if (probe && !got.includes(probe)) {
-      log('Fast typing was ignored, typing slowly instead...');
+      log('The text did not arrive in the post box, typing it again...');
       await box.click();
       const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
       await page.keyboard.down(mod); await page.keyboard.press('KeyA'); await page.keyboard.up(mod);
       await page.keyboard.press('Backspace');
-      await page.keyboard.type(text, { delay: 8 });
+      await humanPause();
+      await typeHuman(text, 25, 55, shiftEnter, () => cancelFlag);
     }
   }
 
@@ -1083,10 +1268,7 @@ export function createFbSession(opts) {
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('[role="main"], #email, input[name="email"]', { timeout: 15000 }).catch(() => {});
     await sleep(700);
-
-    if (await page.$('#email, input[name="email"]')) {
-      throw new Error('Facebook asked for login again. Click "Connect Facebook" and log in.');
-    }
+    await riskGuard(); // checkpoint / logout / block message → safety pause, nothing more is clicked
 
     // Post AS the right one: a Page is posted as the Page itself (a normal post on its timeline);
     // groups as the Page chosen in FB Poster, or as your personal profile.
@@ -1125,6 +1307,8 @@ export function createFbSession(opts) {
     const hasMedia = mediaPaths.length > 0;
     const hasVideo = mediaPaths.some(isVideoFile);
 
+    await riskGuard();
+    await humanPause();
     // Open composer (retries for up to 30s, then reports what it could see)
     const opened = await openComposer(hasMedia);
     if (!opened) {
@@ -1139,6 +1323,7 @@ export function createFbSession(opts) {
     if (hasMedia) {
       log(`Uploading ${mediaPaths.length} file${mediaPaths.length > 1 ? 's' : ''}${hasVideo ? ' (includes video, this can take a while)' : ''}...`);
       await attachMedia(mediaPaths, uploadMs);
+      await riskGuard();
     }
 
     // Description (+ hashtags, already merged into `caption`)
@@ -1156,6 +1341,7 @@ export function createFbSession(opts) {
       }
       if (!box) throw new Error('Could not find the description box.');
       await box.click();
+      await humanPause();
       await typeCaption(box, caption);
       // A link without media makes Facebook fetch a preview card: give it a moment
       if (!hasMedia && /https?:\/\/\S+/i.test(caption)) await sleep(2500); else await sleep(600);
@@ -1166,13 +1352,15 @@ export function createFbSession(opts) {
     let clicked = false, nextClicks = 0;
     const start = Date.now();
     while (Date.now() - start < Math.max(60000, uploadMs)) {
+      await riskGuard();
       await dismissPrompts();
       const lim = /https?:\/\/|www\./i.test(caption) ? await linkLimitShown() : '';
       if (lim) throw linkLimitError(lim);
       const found = await findPostButton();
       if (found && !found.disabled) {
         await found.handle.evaluate((b) => b.scrollIntoView({ block: 'center' }));
-        await sleep(300);
+        await humanPause();
+        await riskGuard();
         await found.handle.click();
         clicked = true;
         break;
@@ -1182,7 +1370,8 @@ export function createFbSession(opts) {
         if (nxt && !nxt.disabled) {
           log('Page post box: clicking "Next"...');
           await nxt.handle.evaluate((b) => b.scrollIntoView({ block: 'center' }));
-          await sleep(300);
+          await humanPause();
+          await riskGuard();
           await nxt.handle.click();
           nextClicks++;
           await sleep(1500);
@@ -1205,6 +1394,7 @@ export function createFbSession(opts) {
       const until = Date.now() + (hasVideo ? Math.max(60000, uploadMs) : 45000);
       const hasLink = /https?:\/\/|www\./i.test(caption);
       while (Date.now() < until) {
+        await riskGuard();
         await dismissPrompts();
         const lim = hasLink ? await linkLimitShown() : '';
         if (lim) throw linkLimitError(lim); // Facebook refused the post because of the links: safe to post again without them
@@ -1216,6 +1406,7 @@ export function createFbSession(opts) {
       }
       // a last pop-up right after posting ("Add button" / "Boost post"): close it so the next target starts clean
       await sleep(800);
+      await riskGuard(); // a block / limit dialog right after Post: safety pause before anything is dismissed
       await dismissPrompts();
     }
     const fbError = await page.evaluate(() => {
@@ -1400,7 +1591,7 @@ export function createFbSession(opts) {
     while (Date.now() < end && !cancelFlag) await sleep(500);
   }
 
-  async function runJob({ targets, mediaPaths, tempFiles, caption, delayMin, delayMax }) {
+  async function runJob({ targets, mediaPaths, tempFiles, caption }) {
     let totalBytes = 0;
     for (const p of mediaPaths) { try { totalBytes += fs.statSync(p).size; } catch (e) {} }
     // time allowed for uploads: 60s + 3s per MB (max 15 min)
@@ -1411,13 +1602,32 @@ export function createFbSession(opts) {
     let pagesWithoutLinks = false;
     try {
       for (let i = 0; i < targets.length; i++) {
+        if (breakerOn()) { log('Safety pause: the remaining posts of this run were stopped.'); break; }
         if (cancelFlag) { log('Stopped by you.'); break; }
         if (!browser || !page || page.isClosed()) { log('The browser was closed, stopping.'); break; }
         const url = targets[i];
         const meta = { url, index: i + 1, total: targets.length };
+        // human safety spacing: about 5 minutes (4–6, random) between two posts, also across vehicles and Marketplace
+        if (Date.now() < safety.nextSlotAt) {
+          const left = Math.round((safety.nextSlotAt - Date.now()) / 1000);
+          log(`Safety spacing: next post in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}...`);
+          if (job) job.nextAt = safety.nextSlotAt;
+          while (Date.now() < safety.nextSlotAt && !cancelFlag) await sleep(1000);
+          if (job) job.nextAt = null;
+          if (cancelFlag) { log(breakerOn() ? 'Safety pause: the remaining posts of this run were stopped.' : 'Stopped by you.'); break; }
+        }
+        // daily safety budget (5 Page / profile posts per day, kept in the database)
+        const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('page') : true).catch(() => true);
+        if (!allowed) {
+          for (let k = i; k < targets.length; k++) {
+            emit({ type: 'target', url: targets[k], index: k + 1, total: targets.length, status: 'skipped', error: 'Daily safety limit reached: 5 Page posts per day. Post it again tomorrow.' });
+            failed++;
+          }
+          log('Daily safety limit reached (5 Page posts per day): the rest of this run was not posted.');
+          break;
+        }
         log(`--- [${i + 1}/${targets.length}] ---`);
         emit({ type: 'target', ...meta, status: 'running' });
-        let posted = false;
         const isGroupTarget = /facebook\.com\/groups\//i.test(url);
         let noLinks = !isGroupTarget && pagesWithoutLinks;
         for (let attempt = 1; attempt <= 2 && !cancelFlag; attempt++) {
@@ -1425,11 +1635,24 @@ export function createFbSession(opts) {
             const text = noLinks ? withoutLinks(caption) : caption;
             if (noLinks && text !== caption && attempt === 1) log('Posting without links (this Page reached Facebook\'s link limit).');
             const note = await postToTarget(url, mediaPaths, text, uploadMs);
-            ok++; posted = true;
+            ok++;
             emit({ type: 'target', ...meta, status: 'done', note });
             log(note === 'posted' ? 'Posted.' : `Posted: ${note}.`);
+            noteOutcome(true);
             break;
-          } catch (err) {
+          } catch (caught) {
+            let err = caught;
+            // right after any error: is it the account? (checkpoint, block dialog, logout) → safety pause, no retry
+            if (!err.accountRisk) {
+              const r = await detectAccountRisk();
+              if (r) { tripBreaker(r); err = riskError(r); }
+            }
+            if (err.accountRisk) {
+              failed++;
+              emit({ type: 'target', ...meta, status: 'cancelled', error: `${PAUSED_NOTE} (${err.message})` });
+              log(`Stopped: ${err.message}`);
+              break;
+            }
             await closeLeftoverComposer();
             // Page link limit ("Get more links with Meta Verified"): remove the links and post again (once)
             if (err.linkLimit && !noLinks) {
@@ -1437,7 +1660,7 @@ export function createFbSession(opts) {
               noLinks = true;
               if (!isGroupTarget) pagesWithoutLinks = true;
               emit({ type: 'target', ...meta, status: 'retry' });
-              await interruptibleSleep(2500);
+              await interruptibleSleep(rand(2500, 5000));
               attempt--; // this retry does not count as a failed try
               continue;
             }
@@ -1446,31 +1669,31 @@ export function createFbSession(opts) {
             if (retry) {
               log(`Problem: ${err.message} Trying this one again...`);
               emit({ type: 'target', ...meta, status: 'retry' });
-              await interruptibleSleep(3000);
+              await interruptibleSleep(rand(4000, 8000));
               continue;
             }
             failed++;
             emit({ type: 'target', ...meta, status: /^Skipped:/.test(err.message) ? 'skipped' : 'failed', error: err.message });
             log(`Failed: ${err.message}`);
-            if (/asked for login/i.test(err.message)) cancelFlag = true; // no point going on
+            noteOutcome(false, err);
             break;
           }
         }
-        if (i < targets.length - 1 && !cancelFlag) {
-          // Full wait only after a real post; after a skip/failure nothing was posted, so a short pause is enough
-          const gap = posted ? rand(delayMin, delayMax) : 4000;
-          log(`Waiting ${Math.round(gap / 1000)}s before the next one...`);
-          if (job) job.nextAt = Date.now() + gap;
-          await interruptibleSleep(gap);
-          if (job) job.nextAt = null;
-        }
+        // something was done on Facebook for this target: the next post waits the safety spacing
+        markPosted();
       }
     } finally {
       for (const p of tempFiles) fs.unlink(p, () => {});
       busy = false; busyWhat = '';
       if (job) {
-        for (const r of job.results) if (r.status === 'waiting' || r.status === 'running' || r.status === 'retry') r.status = cancelFlag ? 'cancelled' : r.status === 'waiting' ? 'not posted' : 'failed';
-        Object.assign(job, { status: 'finished', ok, failed, cancelled: cancelFlag, finishedAt: Date.now() });
+        const paused = breakerOn();
+        for (const r of job.results) {
+          if (r.status === 'waiting' || r.status === 'running' || r.status === 'retry') {
+            if (paused) { r.status = 'cancelled'; r.error = PAUSED_NOTE; }
+            else r.status = cancelFlag ? 'cancelled' : r.status === 'waiting' ? 'not posted' : 'failed';
+          }
+        }
+        Object.assign(job, { status: 'finished', ok, failed, cancelled: cancelFlag, finishedAt: Date.now(), nextAt: null });
         try { hooks.onJobDone && hooks.onJobDone(job); } catch (e) {}
       }
       log(`Finished. Success: ${ok}, Failed: ${failed}`);
@@ -1485,6 +1708,7 @@ export function createFbSession(opts) {
   const postQueue = []; // [{ spec, job }]
 
   async function startPost({ targets, names, mediaPaths, tempFiles, caption, delayMin, delayMax, runId, actAs, label }) {
+    if (breakerOn()) throw new Error(`Posting is paused for safety: ${safety.reason}. Fix it in the live browser, then press "Resume posting".`);
     if (busy && busyWhat !== 'Marketplace' && busyWhat !== 'posting') throw new Error('Another task is running (' + (busyWhat || 'Facebook') + '). Wait for it to finish or press Stop.');
     await needLogin(); // starts Chrome with the saved login when it is asleep
     const spec = { targets, mediaPaths, tempFiles, caption, delayMin, delayMax, actAs };
@@ -1515,11 +1739,17 @@ export function createFbSession(opts) {
       ? `Media received: ${mediaPaths.length - nVid} photo(s), ${nVid} video(s)${mediaPaths.length > 1 ? ' (featured first)' : ''}.`
       : 'No media selected: text-only post.');
     (async () => {
-      // a Marketplace listing is being filled in: post to the groups right after it (one Chrome, one task at a time)
-      if (busy) log(`Waiting for the ${busyWhat || 'current task'} to finish, then posting to your profile...`);
-      while (busy && !cancelFlag) await sleep(1000);
-      if (cancelFlag) {
-        for (const r of myJob.results) r.status = 'cancelled';
+      // a Marketplace listing is being filled in: post right after it (one Chrome, one task at a time), and never
+      // sooner than the safety spacing after the last post
+      if (busy) log(`Waiting for the ${busyWhat || 'current task'} to finish, then posting...`);
+      while ((busy || Date.now() < safety.nextSlotAt) && !cancelFlag && !breakerOn()) {
+        myJob.nextAt = !busy && Date.now() < safety.nextSlotAt ? safety.nextSlotAt : null;
+        await sleep(1000);
+      }
+      myJob.nextAt = null;
+      if (cancelFlag || breakerOn()) {
+        const paused = breakerOn();
+        for (const r of myJob.results) { r.status = 'cancelled'; if (paused) r.error = PAUSED_NOTE; }
         Object.assign(myJob, { status: 'finished', cancelled: true, finishedAt: Date.now() });
         for (const p of tempFiles) fs.unlink(p, () => {});
         try { hooks.onJobDone && hooks.onJobDone(myJob); } catch (e) {}
@@ -1645,18 +1875,20 @@ export function createFbSession(opts) {
         return { h: el, kind: info.kind };
       }
 
+      /**
+       * Typed like a person: short fields (year, make, model, price, mileage) 40–90 ms per key; the description
+       * 25–55 ms per key with a 200–500 ms pause at each line break.
+       */
       async function typeInto(h, value, multiline) {
         await realClick(h);
+        await sleep(rand(150, 350));
         const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
         await page().keyboard.down(mod); await page().keyboard.press('KeyA'); await page().keyboard.up(mod);
         await page().keyboard.press('Backspace');
+        await sleep(rand(120, 300));
         const text = String(value);
-        if (!multiline) { await page().keyboard.type(text, { delay: 0 }); return; }
-        const lines = text.replace(/\r\n?/g, '\n').split('\n');
-        for (let i = 0; i < lines.length; i++) {
-          if (i > 0) await page().keyboard.press('Enter');
-          if (lines[i]) await page().keyboard.sendCharacter(lines[i]);
-        }
+        if (!multiline) await typeHuman(text, 40, 90, async () => {}, () => mpCancel);
+        else await typeHuman(text, 25, 55, () => page().keyboard.press('Enter'), () => mpCancel);
       }
 
       // Open a dropdown and pick the option whose text matches one of `choices` (scrolls long lists such as Year)
@@ -1856,7 +2088,10 @@ export function createFbSession(opts) {
       async function fillVehicleForm(v) {
         const report = [];
         const step = async (name, fn) => {
-          if (mpCancel) throw new Error('Stopped by you.');
+          if (mpCancel) throw new Error(breakerOn() ? `Posting is paused: ${safety.reason}` : 'Stopped by you.');
+          // before every field: a person's pause, and the account check (outside the try: a risk stops the listing)
+          await humanPause();
+          await riskGuard();
           mpStep(name.startsWith('Photos') ? `Uploading photos${name.slice(6)}` : `Filling in ${name.toLowerCase()}`);
           try { const r = await fn(); report.push({ name, ok: r !== false, note: typeof r === 'string' ? r : '' }); }
           catch (e) { report.push({ name, ok: false, note: e.message }); }
@@ -2078,6 +2313,7 @@ export function createFbSession(opts) {
           await page().goto('https://www.facebook.com/marketplace/you/selling', { waitUntil: 'domcontentloaded' });
           await page().waitForSelector('a[href*="/marketplace/item/"], a[href*="listing_id="]', { timeout: 8000 }).catch(() => {});
           await sleep(800);
+          await riskGuard();
           for (let i = 0; i < 2; i++) { await page().mouse.wheel({ deltaY: 1200 }).catch(() => {}); await sleep(500); }
           let found = await scanListings(v, skip);
           if (found[0] && found[0].score >= 4) return hit(found[0]);
@@ -2106,7 +2342,8 @@ export function createFbSession(opts) {
         mpStep('Opening the Marketplace form');
         await useProfile(); // vehicles are listed by your personal profile (Pages cannot list vehicles)
         await page().goto('https://www.facebook.com/marketplace/create/vehicle', { waitUntil: 'domcontentloaded' });
-        if (await page().$('#email, input[name="email"]')) throw new Error('Facebook asked for login again. Click "Connect Facebook" and log in.');
+        await sleep(rand(800, 1500));
+        await riskGuard(); // checkpoint / logout / "can't create more listings" → safety pause before anything is typed
         // wait for the form instead of a fixed pause
         const typeField = await waitForField(['Vehicle type', 'Vehicle Type', 'Type of vehicle', 'Year'], 15000);
         if (/\/marketplace\/create\/vehicle/.test(page().url()) === false) {
@@ -2115,6 +2352,7 @@ export function createFbSession(opts) {
         if (!typeField) {
           const txt = await pageText();
           const s0 = await shot('mp_noform');
+          await riskGuard();
           if (/(isn't|is not|not) available|you can.t (sell|use marketplace)|marketplace is unavailable/i.test(txt)) {
             throw new Error('Facebook says Marketplace / vehicle listings are not available for this account. Use a personal profile that has Marketplace access (pages cannot list vehicles).');
           }
@@ -2141,6 +2379,8 @@ export function createFbSession(opts) {
           let next = await waitFbButton(['next'], 12000);
           let pub = null;
           if (next && !next.disabled) {
+            await humanPause();
+            await riskGuard();
             log('Marketplace: clicking Next...');
             await realClick(next.h);
             pub = await waitFbButton(['publish', 'post', 'list item'], 20000);
@@ -2148,6 +2388,8 @@ export function createFbSession(opts) {
             pub = await waitFbButton(['publish', 'post', 'list item'], 3000); // some layouts publish from page 1
           }
           if (pub && !pub.disabled) {
+            await humanPause();
+            await riskGuard();
             log('Marketplace: clicking Publish...');
             await realClick(pub.h);
             published = true;
@@ -2186,28 +2428,47 @@ export function createFbSession(opts) {
         for (let i = 0; i < 40 && page().url().includes('/marketplace/create'); i++) await sleep(500);
         await overlay('Publishing… waiting for Facebook to finish.');
         await sleep(1500);
-        const fbErr = await page().evaluate(() => {
-          const t = Array.from(document.querySelectorAll('div[role="dialog"], div[role="alert"]')).map((d) => d.innerText || '').join(' ');
-          const m = t.match(/(couldn.t (publish|post|list)[^.\n]*|something went wrong[^.\n]*|limit[^.\n]*listings?[^.\n]*|you can.t (list|post|sell)[^.\n]*|try again later[^.\n]*|temporarily blocked[^.\n]*|[^.\n]*duplicate[^.\n]*|[^.\n]*similar to (a|one of your|another) listing[^.\n]*)/i);
-          return m ? m[0].trim() : '';
-        }).catch(() => '');
-        if (fbErr) throw new Error('Facebook said: "' + fbErr + '"');
+        // Category 1 first: a block / limit / checkpoint right after Publish pauses the whole account
+        await riskGuard();
+        const after = await page().evaluate(() =>
+          Array.from(document.querySelectorAll('div[role="dialog"], div[role="alert"], [role="status"]')).map((d) => d.innerText || '').join(' ').replace(/\s+/g, ' '),
+        ).catch(() => '');
+        const reviewSeen = /being reviewed|under review|pending review|in review|we.re reviewing/i.test(after);
+        // Category 2: this one vehicle (similar / duplicate listing): skip it, the other vehicles continue
+        const flagMsg = (after.match(/[^.]*\b(duplicate|similar to (a|one of your|another|an existing) listing)[^.]*/i) || [])[0];
+        if (flagMsg) {
+          flagVehicle(v, flagMsg.trim().slice(0, 160), {});
+          return;
+        }
+        const fbErr = (after.match(/(couldn.t (publish|post|list)[^.]*|something went wrong[^.]*|you can.t (list|post|sell)[^.]*)/i) || [])[0];
+        if (fbErr) throw new Error('Facebook said: "' + fbErr.trim() + '"');
 
         mpStep('Confirming the listing on Facebook');
         const hit = await findListingOnSellingPage(v);
         if (hit && hit.flagged) {
-          // created, but Facebook did not publish it (e.g. "duplicate listing", rejected, under review)
+          // Category 3: under review = Facebook's normal 5–15 minute check of a new listing → success
+          if (/review|pending/i.test(hit.flagged) && !/needs attention|duplicate|similar|reject|declin|violat|removed/i.test(hit.flagged)) {
+            safety.flagStreak = 0;
+            setListing(v, { status: 'in_review', url: hit.url, fbId: hit.fbId, postedPrice: v.price, error: '', publishedAt: now(), checkedAt: now(), retryAfter: null },
+              'Submitted — Facebook standard review in progress');
+            log('Marketplace: submitted ✓ — Facebook is reviewing it (usually 5–15 minutes).');
+            return;
+          }
+          // Category 2: created, but Facebook did not publish it (similar / duplicate, needs attention)
           const s2 = await shot('mp_needs_attention');
-          setListing(v, {
-            status: 'needs_attention', url: hit.url, fbId: hit.fbId, postedPrice: v.price, publishedAt: now(), checkedAt: now(),
-            error: `Facebook put this listing under "Needs attention": ${hit.flagged}. Open it on Facebook to see why (for example a duplicate of an earlier listing) and fix or delete it (screenshot ${s2}).`,
-          }, 'Needs attention on Facebook: ' + hit.flagged);
-          log(`Marketplace: created but NOT live — Facebook says "${hit.flagged}" (Needs attention).`);
+          flagVehicle(v, hit.flagged, { url: hit.url, fbId: hit.fbId, postedPrice: v.price, publishedAt: now(), checkedAt: now() }, s2);
           return;
         }
         if (hit) {
-          setListing(v, { status: 'published', url: hit.url, fbId: hit.fbId, postedPrice: v.price, error: '', publishedAt: now(), checkedAt: now() }, 'Published, listing link found: ' + hit.url);
+          safety.flagStreak = 0;
+          setListing(v, { status: 'published', url: hit.url, fbId: hit.fbId, postedPrice: v.price, error: '', publishedAt: now(), checkedAt: now(), retryAfter: null }, 'Published, listing link found: ' + hit.url);
           log(`Marketplace: PUBLISHED ✓ ${hit.url}`);
+          return;
+        }
+        if (reviewSeen) {
+          safety.flagStreak = 0;
+          setListing(v, { status: 'in_review', error: '', publishedAt: now(), checkedAt: now(), retryAfter: null }, 'Submitted — Facebook standard review in progress');
+          log('Marketplace: submitted ✓ — Facebook is reviewing it. Use "Check listing" later, or paste the link once it is live.');
           return;
         }
         const s = await shot('mp_unconfirmed');
@@ -2215,11 +2476,35 @@ export function createFbSession(opts) {
         log('Marketplace: Publish was clicked but the listing was not found in "Your listings" or "Needs attention" yet. Paste its link on the Marketplace page once it appears.');
       }
 
+      /**
+       * Category 2 — one vehicle flagged by Facebook (similar / duplicate listing, Needs attention): only this vehicle
+       * is skipped and locked for 48 hours (also its VIN); the queue goes on after the normal spacing. 3 flagged
+       * vehicles in a row pause the whole account.
+       */
+      function flagVehicle(v, flagText, extra, screenshot) {
+        const similar = /similar|duplicate/i.test(flagText);
+        const reason = similar
+          ? 'Flagged by Facebook as similar to an existing listing — skipped'
+          : `Facebook marked this listing "Needs attention" (${String(flagText).slice(0, 120)}) — skipped`;
+        setListing(v, {
+          ...extra,
+          status: 'needs_attention',
+          retryAfter: new Date(Date.now() + SAFETY.FLAG_LOCK_MS).toISOString(),
+          error: `${reason}. This car is not posted again for 48 hours; the other cars continue.${screenshot ? ` (screenshot ${screenshot})` : ''}`,
+        }, (similar ? 'Similar listing — skipped: ' : 'Needs attention — skipped: ') + flagText);
+        safety.flagStreak++;
+        log(`Marketplace: ${reason} ("${flagText}"). Continuing with the next vehicle.`);
+        if (safety.flagStreak >= SAFETY.MAX_FLAGGED) {
+          tripBreaker(`Facebook flagged ${safety.flagStreak} vehicles in a row as similar / duplicate listings`);
+        }
+      }
+
       async function updateListing(v, { price, description }) {
         if (!v.listing.fbId) throw new Error('This vehicle has no saved Facebook listing ID. Paste the listing link first.');
         mpActive = { vehicleId: v.id, action: 'update' }; emit({ type: 'mp', active: mpActive });
         await page().goto(`https://www.facebook.com/marketplace/edit/?listing_id=${v.listing.fbId}`, { waitUntil: 'domcontentloaded' });
         await sleep(4500);
+        await riskGuard();
         const priceF = await findField(['Price']);
         if (!priceF) { const s = await shot('mp_edit'); throw new Error(`The edit form did not open (screenshot ${s}). The listing may have been removed.`); }
         if (price) await typeInto(priceF.h, price);
@@ -2253,6 +2538,7 @@ export function createFbSession(opts) {
       async function checkListing(v) {
         await page().goto(v.listing.url, { waitUntil: 'domcontentloaded' });
         await sleep(4500);
+        await riskGuard();
         const t = await pageText();
         if (/this listing (isn.t|is no longer) available|content isn.t available|listing (was|has been) (removed|deleted)|page isn.t available/i.test(t)) return 'gone';
         if (/\bsold\b/i.test(t.slice(0, 3000)) && t.toLowerCase().includes(String(v.model || '').toLowerCase().split(' ')[0])) return 'sold';
@@ -2265,6 +2551,7 @@ export function createFbSession(opts) {
         mpActive = { vehicleId: v.id, action: mode }; emit({ type: 'mp', active: mpActive });
         await page().goto(v.listing.url, { waitUntil: 'domcontentloaded' });
         await sleep(4000);
+        await riskGuard();
         await armClickWatch(['mark as sold', 'delete', 'delete listing', 'mark as available']);
         await overlay(mode === 'sold'
           ? 'Click <b>Mark as sold</b> on this listing (it may be under the <b>⋯</b> menu).'
@@ -2339,6 +2626,7 @@ export function createFbSession(opts) {
     const it = runningItem();
     if (!it || it.id !== id || !patch || !patch.status) return;
     if (patch.status === 'published') it.outcome = 'published';
+    else if (patch.status === 'in_review') it.outcome = 'in_review';
     else if (patch.status === 'needs_attention') { it.outcome = 'needs_attention'; it.error = String(patch.error || '').slice(0, 400); }
     else if (patch.status === 'unconfirmed') { it.outcome = 'unconfirmed'; it.error = String(patch.error || '').slice(0, 400); }
     else if (patch.status === 'sold' || patch.status === 'removed') it.outcome = patch.status;
@@ -2360,31 +2648,62 @@ export function createFbSession(opts) {
     }
   }
 
+  /** Marketplace actions that create or change something on Facebook wait the safety spacing (a check does not) */
+  const spaced = (action) => action !== 'verify';
+
   async function pump() {
     if (running) return;
     running = true;
     try {
       while (queue.length) {
+        if (breakerOn()) { tripBreaker(safety.reason); break; } // pauses whatever is still waiting
+        // wait (still "queued") for the Chrome to be free and for the human safety spacing after the last post
+        const head = queue[0];
+        while (queue[0] === head && !mpCancel && (busy || (spaced(head.action) && Date.now() < safety.nextSlotAt))) {
+          if (batch) batch.nextAt = !busy && Date.now() < safety.nextSlotAt ? safety.nextSlotAt : null;
+          await sleep(1000);
+        }
+        if (batch) batch.nextAt = null;
+        if (mpCancel || queue[0] !== head) {
+          if (mpCancel && !breakerOn()) break;
+          continue;
+        }
         const task = queue.shift();
         const it = batchItem(task.id, task.action);
         if (it) { it.status = 'running'; it.startedAt = Date.now(); it.step = 'Getting the vehicle ready'; it.error = ''; it.outcome = ''; }
-        if (batch) batch.nextAt = null;
+        try { hooks.onTaskStart && hooks.onTaskStart(task); } catch (e) {}
         let v = null;
-        try { v = await hooks.getVehicle(task.id, task.action); } catch (e) { log(`Marketplace: ${e.message}`); }
+        let loadError = '';
+        try { v = await hooks.getVehicle(task.id, task.action); } catch (e) { loadError = e.message; log(`Marketplace: ${e.message}`); }
         if (!v) {
-          finishItem(it, 'failed', 'The vehicle could not be loaded (deleted?).');
+          const why = loadError || 'The vehicle could not be loaded (deleted?).';
+          finishItem(it, 'failed', why);
+          if (task.action === 'publish') hooks.setListing(task.id, { status: 'failed', error: why }, 'Failed: ' + why);
+          try { hooks.releaseVehicle && hooks.releaseVehicle(task.id); } catch (e) {}
+          taskDone(task, it);
           continue;
         }
         if (it && !it.name) it.name = [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
+        let touched = false;
         try {
-          // a group posting run (or a Pages / groups load) may be busy: wait for it instead of failing
-          if (busy && !mpCancel) mpStep(`Waiting for the ${busyWhat || 'current'} task to finish`);
-          while (busy && !mpCancel) await sleep(1000);
-          if (mpCancel) throw new Error('Stopped by you.');
-          busy = true; busyWhat = 'Marketplace'; mpCancel = false; S.lastAction = Date.now();
+          // a Page post may have started meanwhile: wait for it, and again for the spacing after it
+          while ((busy || (spaced(task.action) && Date.now() < safety.nextSlotAt)) && !mpCancel) {
+            mpStep(busy ? `Waiting for the ${busyWhat || 'current'} task to finish` : 'Waiting — human safety spacing');
+            if (batch) batch.nextAt = !busy ? safety.nextSlotAt : null;
+            await sleep(1000);
+          }
+          if (batch) batch.nextAt = null;
+          if (mpCancel) throw new Error(breakerOn() ? `Posting is paused: ${safety.reason}` : 'Stopped by you.');
+          busy = true; busyWhat = 'Marketplace'; mpCancel = false; S.lastAction = Date.now(); // claimed right after the wait
           try {
+            // daily safety budget: 5 listing attempts per day (published, flagged and failed ones all count)
+            if (task.action === 'publish') {
+              const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('mp') : true).catch(() => true);
+              if (!allowed) throw new Error('Daily safety limit reached: 5 Marketplace listings per day. Post it again tomorrow.');
+            }
             mpStep('Starting Facebook');
             await needLogin(); // starts Chrome with the saved login when it is asleep
+            touched = true;
             if (task.action === 'publish') await MP.publishVehicle(v);
             else if (task.action === 'update') await MP.updateListing(v, task.opts || {});
             else if (task.action === 'sold' || task.action === 'delete') await MP.removeListing(v, task.action);
@@ -2394,27 +2713,37 @@ export function createFbSession(opts) {
             await MP.removeOverlay();
           }
           finishItem(it, 'done');
-        } catch (e) {
-          log(`Marketplace: ${task.action} failed: ${e.message}`);
-          finishItem(it, /Stopped by you/.test(e.message) ? 'cancelled' : 'failed', e.message);
-          if (task.action === 'publish') hooks.setListing(v.id, { status: 'failed', error: e.message }, 'Failed: ' + e.message);
-          else hooks.setListing(v.id, { error: e.message }, `${task.action} failed: ${e.message}`);
-          if (/Stopped by you|login|Not logged in/i.test(e.message)) dropQueue(/Stopped by you/.test(e.message) ? '' : 'Facebook asked for login again. Connect Facebook, then retry.');
+          noteOutcome(true);
+        } catch (caught) {
+          let e = caught;
+          // right after any error: is it the account? (checkpoint, block dialog, logout) → safety pause, no retry
+          if (!e.accountRisk && touched) {
+            const r = await detectAccountRisk();
+            if (r) { tripBreaker(r); e = riskError(r); }
+          }
+          log(`Marketplace: ${task.action} ${e.accountRisk ? 'stopped' : 'failed'}: ${e.message}`);
+          if (e.accountRisk || (breakerOn() && /paused/i.test(e.message))) {
+            finishItem(it, 'cancelled', PAUSED_RUNNING_NOTE);
+            if (task.action === 'publish') hooks.setListing(v.id, { status: 'paused', error: PAUSED_RUNNING_NOTE }, 'Paused: the cooldown started while this car was being posted');
+          } else {
+            finishItem(it, /Stopped by you/.test(e.message) ? 'cancelled' : 'failed', e.message);
+            if (task.action === 'publish') hooks.setListing(v.id, { status: /Daily safety limit/.test(e.message) ? 'none' : 'failed', error: e.message }, 'Failed: ' + e.message);
+            else hooks.setListing(v.id, { error: e.message }, `${task.action} failed: ${e.message}`);
+            noteOutcome(false, e);
+            if (/Stopped by you|login|Not logged in/i.test(e.message)) dropQueue(/Stopped by you/.test(e.message) ? '' : 'Facebook asked for login again. Connect Facebook, then retry.');
+          }
         } finally {
-          try { hooks.releaseVehicle && hooks.releaseVehicle(v.id); } catch (e) {}
+          try { hooks.releaseVehicle && hooks.releaseVehicle(v.id); } catch (e) {} // the unique temp photo copies are deleted now
+          taskDone(task, it);
         }
-        if (queue.length) {
-          const gap = Math.max(10, Number(hooks.gapSeconds()) || 45);
-          const wait = Math.round(gap * (0.8 + Math.random() * 0.4));
-          log(`Marketplace: next vehicle in ${wait}s (${queue.length} left)...`);
-          if (batch) batch.nextAt = Date.now() + wait * 1000;
-          for (let i = 0; i < wait && !mpCancel; i++) await sleep(1000);
-          if (batch) batch.nextAt = null;
-        }
+        // something was done on Facebook: the next post waits the human safety spacing (4–6 minutes)
+        if (touched && spaced(task.action)) markPosted();
+        if (queue.length && !breakerOn()) log(`Marketplace: ${queue.length} vehicle${queue.length === 1 ? '' : 's'} left in the safe queue.`);
       }
     } finally {
       running = false;
       mpCancel = false;
+      if (batch) batch.nextAt = null;
       closeBatchIfDone();
     }
   }
@@ -2422,13 +2751,31 @@ export function createFbSession(opts) {
   function dropQueue(reason = '') {
     for (const t of queue.splice(0)) {
       if (t.action === 'publish') hooks.setListing(t.id, { status: 'none' }, 'Removed from queue');
-      finishItem(batchItem(t.id, t.action), 'cancelled', reason || 'Removed from the queue (stopped).');
+      const it = batchItem(t.id, t.action);
+      finishItem(it, 'cancelled', reason || 'Removed from the queue (stopped).');
+      taskDone(t, it);
     }
     closeBatchIfDone();
   }
 
+  /** how a task ended, for the database queue: { status: done | attention | failed | cancelled, outcome, error } */
+  function taskDone(task, it) {
+    try {
+      if (hooks.onTaskDone) hooks.onTaskDone(task, { status: it ? it.status : 'failed', outcome: it ? it.outcome : '', error: it ? it.error : '', paused: breakerOn() });
+    } catch (e) {}
+  }
+
   /** tasks: [{ id, action, name?, opts? }] — vehicles queued while another one is posting simply wait their turn */
   function mpEnqueue(tasks) {
+    if (breakerOn()) {
+      for (const t of tasks) {
+        if (t.action === 'publish') hooks.setListing(t.id, { status: 'paused', error: PAUSED_NOTE }, 'Not queued: safety pause');
+        taskDone(t, { status: 'cancelled', outcome: '', error: PAUSED_NOTE });
+      }
+      log(`Not queued: posting is paused for safety (${safety.reason}).`);
+      return;
+    }
+    if (!running) mpCancel = false; // an old Stop / safety pause does not stop vehicles queued now
     // retrying vehicles of a batch that just finished: that batch opens again, so its counts stay together
     const retry = batch && batch.finishedAt && Date.now() - batch.finishedAt < 10 * 60000 &&
       tasks.some((t) => { const o = batchItem(t.id, t.action); return o && ['failed', 'cancelled', 'attention'].includes(o.status); });
@@ -2467,7 +2814,7 @@ export function createFbSession(opts) {
       id: batch.id,
       startedAt: batch.startedAt,
       finishedAt: batch.finishedAt,
-      nextAt: batch.nextAt,
+      nextAt: batch.nextAt || (queue.length && !busy && safety.nextSlotAt > Date.now() ? safety.nextSlotAt : null),
       total: batch.items.length,
       done: count('done'),
       attention: count('attention'),
@@ -2536,6 +2883,7 @@ export function createFbSession(opts) {
       job,
       mp: { active: mpActive, queue: queue.map((q) => ({ id: q.id, action: q.action })), running, report: lastReport, batch: batchView() },
       postQueue: postQueue.map((q) => ({ runId: q.job.runId, label: q.job.label || '', total: q.job.total })),
+      safety: safetyView(),
       // logAfter is a cursor ("lines after #n"), not a count. peek / a negative cursor = status only, no lines;
       // otherwise at most the newest 150 lines (the log itself is kept in memory, 400 lines at most)
       logs: peek || !(logAfter >= 0) ? [] : logs.filter((l) => l.seq > Math.min(logAfter, logSeq)).slice(-150),
@@ -2545,6 +2893,68 @@ export function createFbSession(opts) {
 
   const idle = () => !busy && !running && !queue.length && !postQueue.length && !launching;
 
+  /** Page / profile posts not started yet (the running job's waiting targets + the queued jobs) */
+  function pendingPagePosts() {
+    let n = 0;
+    if (job && job.status === 'running') n += job.results.filter((r) => r.status === 'waiting').length;
+    for (const q of postQueue) n += q.job.total;
+    return n;
+  }
+  /** what the portal shows: pause, next start, queue position (the numbers of the daily budget come from the database) */
+  function safetyView() {
+    const now = Date.now();
+    const waiting = queue.length > 0 || postQueue.length > 0 || (job && job.status === 'running');
+    const b = batch && !batch.finishedAt ? batch : null;
+    const doneN = b ? b.items.filter((it) => ended(it)).length : 0;
+    return {
+      cooldownUntil: breakerOn() ? new Date(safety.until).toISOString() : null,
+      cooldownReason: breakerOn() ? safety.reason : '',
+      consecutiveErrors: safety.errStreak,
+      flaggedInARow: safety.flagStreak,
+      gapSeconds: Math.max(SAFETY.GAP_SECONDS, Number(hooks.gapSeconds && hooks.gapSeconds()) || SAFETY.GAP_SECONDS),
+      nextRunAt: waiting && safety.nextSlotAt > now ? new Date(safety.nextSlotAt).toISOString() : null,
+      /** Marketplace batch: the vehicle being posted (or the next one) and how many are in it */
+      queuePosition: b ? Math.min(b.items.length, doneN + 1) : 0,
+      totalQueued: b ? b.items.length : 0,
+      pagePostsPending: pendingPagePosts(),
+      mpPublishesPending: queue.filter((q) => q.action === 'publish').length,
+    };
+  }
+
+  /** the pause saved in the database (after a restart, or tripped by another request) */
+  function setCooldown(untilMs, reason, errStreak) {
+    if (untilMs && untilMs > Date.now() && untilMs > safety.until) {
+      safety.until = untilMs;
+      safety.reason = String(reason || safety.reason || 'Safety pause').slice(0, 300);
+    }
+    if (Number.isFinite(errStreak) && errStreak > safety.errStreak) safety.errStreak = errStreak;
+  }
+  /** the spacing saved in the database (after a restart): the next post never starts sooner */
+  function setNextSlot(ms) {
+    if (Number.isFinite(ms) && ms > safety.nextSlotAt) safety.nextSlotAt = ms;
+  }
+  /** the vehicle being posted now and the step it is at (for the database-backed queue view) */
+  function mpRunning() {
+    const it = runningItem();
+    return it ? { id: it.id, action: it.action, step: it.step || '' } : null;
+  }
+
+  /** "Resume posting": the dealer fixed it in the live browser */
+  function clearCooldown() {
+    safety.until = 0;
+    safety.reason = '';
+    safety.errStreak = 0;
+    safety.flagStreak = 0;
+    cancelFlag = false;
+    mpCancel = false;
+    log('Posting resumed by you. The 5-per-day limits and the 5-minute spacing still apply.');
+  }
+  /** before "Resume posting": does the open Facebook tab still show the problem? (null when the browser is closed) */
+  async function riskNow() {
+    if (!browser || !page || page.isClosed()) return null;
+    return detectAccountRisk();
+  }
+
   return {
     S, log, state, idle, cachedUserId,
     isOpen: () => !!browser,
@@ -2553,5 +2963,11 @@ export function createFbSession(opts) {
     viewStart, viewStop, frame, input, nav, onFrame, currentFrame, viewWanted: () => { view.on = true; S.lastAction = Date.now(); },
     loadPages, loadGroups, switchToPage, startPost, stopPosting,
     mpEnqueue, mpStop, mpQueued: () => queue.map((q) => q.id),
+    // safety
+    setCooldown, clearCooldown, riskNow, pendingPagePosts, safetyView, setNextSlot, mpRunning,
+    nextSlot: () => safety.nextSlotAt,
+    mpBusy: () => running || queue.length > 0,
+    mpPendingPublishes: () => queue.filter((q) => q.action === 'publish').length,
+    mpQueuePositions: () => queue.map((q) => q.id),
   };
 }
