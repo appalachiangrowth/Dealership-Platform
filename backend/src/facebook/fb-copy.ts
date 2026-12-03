@@ -78,9 +78,13 @@ export function validate(v) {
 
 const fmtNum = (n) => (n === null || n === undefined || n === '' ? '' : Number(n).toLocaleString('en-US'));
 
-/** small stable number from the vehicle (VIN / stock / id): the same car always gets the same wording */
+/**
+ * small stable number from the vehicle (VIN / stock / id): the same car always gets the same wording — unless a salt
+ * is given (v.copySalt: set for every new publish / retry), then a repost gets fresh wording and, with auto_rotate,
+ * possibly another of the 10 styles, so Facebook never sees a word-for-word copy of an earlier listing
+ */
 function seedOf(v, s) {
-  const key = [v.vin, v.stock, v.id, v.year, v.make, v.model, s && s.dealerName].map((x) => String(x || '')).join('|');
+  const key = [v.vin, v.stock, v.id, v.year, v.make, v.model, s && s.dealerName, v.copySalt].map((x) => String(x || '')).join('|');
   let h = 2166136261;
   for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 16777619); }
   return h >>> 0;

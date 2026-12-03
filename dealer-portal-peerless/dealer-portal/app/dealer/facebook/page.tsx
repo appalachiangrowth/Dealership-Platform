@@ -12,6 +12,10 @@ import { announceFbActivity } from '@/components/fb/FbActivityBar';
 import { CrossDealerVinModal, crossDealerOf, fbBlockReason, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type MpVehicle = { id: string; title: string; status: string; stock: string; price?: number | null; photos: number; missing: string[]; listing: { status: string } };
+/** what the server accepts for a Page post (see facebook.controller.ts): photos only, 15 MB each */
+const PHOTO_MAX_MB = 15;
+const PHOTO_TYPES = /^image\/(jpeg|pjpeg|png|gif|webp|heic|heif)$/i;
+const PHOTO_EXT = /\.(jpe?g|png|gif|webp|heic|heif)$/i;
 type Media = { key: string; kind: 'file' | 'vehicle'; file?: File; url: string; preview: string; video: boolean };
 
 const EMOJI = ['🚗', '🔥', '✅', '💯', '📞', '📍', '💰', '⭐', '👉', '🎉', '⚡', '🛞'];
@@ -45,7 +49,7 @@ export default function FbPostPage() {
   const [pageLink, setPageLink] = useState('');
   const [addOpen, setAddOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  // VIN in stock at another dealership: the Marketplace part waits for "Confirm Vehicle Is At My Lot"
+  // VIN active at another dealership: hard block, the dealer can only close the notice
   const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
   const captionRef = useRef<HTMLTextAreaElement>(null);
 
@@ -96,10 +100,20 @@ export default function FbPostPage() {
   const addFiles = (list: FileList | null) => {
     if (!list) return;
     const next: Media[] = [];
+    const skipped: string[] = [];
     for (const f of Array.from(list)) {
-      if (!/^(image|video)\//.test(f.type)) continue;
-      next.push({ key: `f${Date.now()}${Math.random()}`, kind: 'file', file: f, url: '', preview: URL.createObjectURL(f), video: f.type.startsWith('video/') });
+      // the server takes photos only (JPG, PNG, WEBP, GIF, HEIC), at most 15 MB each
+      if (!PHOTO_TYPES.test(f.type) || !PHOTO_EXT.test(f.name)) {
+        skipped.push(`${f.name} (not a photo)`);
+        continue;
+      }
+      if (f.size > PHOTO_MAX_MB * 1024 * 1024) {
+        skipped.push(`${f.name} (over ${PHOTO_MAX_MB} MB)`);
+        continue;
+      }
+      next.push({ key: `f${Date.now()}${Math.random()}`, kind: 'file', file: f, url: '', preview: URL.createObjectURL(f), video: false });
     }
+    if (skipped.length) toast.error(`Not added: ${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? ` and ${skipped.length - 3} more` : ''}. Only photos up to ${PHOTO_MAX_MB} MB can be posted.`);
     setMedia((m) => [...m, ...next].slice(0, 20));
   };
   const move = (i: number, d: number) =>
@@ -159,7 +173,7 @@ export default function FbPostPage() {
       if (!count) throw new Error('Tick a Page and/or "Facebook Marketplace".');
       if (toMp && !vehicle) throw new Error('Choose the vehicle to list on Marketplace (step 1).');
       if (toMp && vehicle && !mpReady) throw new Error(`Marketplace needs: ${vehicle.missing.join(', ')}. Fill these in on the vehicle first.`);
-      if (pageList.length && !caption.trim() && !hashtags.trim() && !media.length) throw new Error('Add a photo/video or write the post text.');
+      if (pageList.length && !caption.trim() && !hashtags.trim() && !media.length) throw new Error('Add a photo or write the post text.');
       try {
         localStorage.setItem(CHOICE_KEY, JSON.stringify({ profile: false, mp: toMp, pages: [...selPages], hashtags }));
       } catch {}
@@ -204,16 +218,6 @@ export default function FbPostPage() {
       if (errors.length) throw new Error(errors.join(' · '));
     });
 
-  const confirmLot = () =>
-    run('lot', async () => {
-      const ids = (cross || []).map((x) => x.id);
-      const r = await fb.post<MpPublishResult>('mp/publish', { ids, confirmVinOwnership: true });
-      setCross(null);
-      if (!r.queued) throw new Error(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
-      announceFbActivity();
-      toast.ok('Marketplace listing queued. Follow it on the Posting history tab — you can leave this page.');
-    });
-
   const stop = () =>
     run(
       'stop',
@@ -229,7 +233,7 @@ export default function FbPostPage() {
 
   return (
     <div className="flex flex-col gap-5">
-      <CrossDealerVinModal items={cross} busy={loading === 'lot'} onCancel={() => setCross(null)} onConfirm={confirmLot} />
+      <CrossDealerVinModal items={cross} onClose={() => setCross(null)} />
       <div className="flex flex-wrap items-start gap-5">
         {/* ============ left: the post ============ */}
         <section aria-labelledby="cp-h" className={cx(CARD, 'min-w-0 flex-[1.3_1_460px]')}>
@@ -276,7 +280,7 @@ export default function FbPostPage() {
             {/* 2. photos */}
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-0.5">
-                <span className={LBL}>Photos &amp; videos</span>
+                <span className={LBL}>Photos</span>
                 <span className="ml-auto text-xs font-semibold text-[#526077]">{media.length} of 20</span>
               </div>
               {!!media.length && (
@@ -327,7 +331,7 @@ export default function FbPostPage() {
                   ref={fileInput}
                   type="file"
                   multiple
-                  accept="image/*,video/*"
+                  accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif"
                   className="hidden"
                   onChange={(e) => {
                     addFiles(e.target.files);

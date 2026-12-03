@@ -16,6 +16,7 @@
  * ===================================================================================== */
 import path from 'path';
 import fs from 'fs';
+import { checkBrowserUrl, isFacebookUrl } from './fb-net-guard.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (a, b) => Math.floor(a + Math.random() * (b - a));
@@ -92,7 +93,7 @@ export const PAUSED_NOTE = 'Waiting for the cooldown to end — it is posted by 
 /** the car that was being posted when the cooldown started: it may or may not be on Facebook, so never re-sent by itself */
 export const PAUSED_RUNNING_NOTE = 'This car was being posted when the cooldown started. Check Facebook, then post it again if it is not there.';
 /** failures that say nothing about the account (the dealer stopped it, a manual step timed out, a Page setting) */
-const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause/i;
+const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not/i;
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.3gp', '.wmv', '.mpg', '.mpeg', '.flv', '.ogv']);
 const isVideoFile = (f) => VIDEO_EXT.has(path.extname(f).toLowerCase());
 const clamp = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
@@ -169,12 +170,40 @@ export function parseProxy(raw) {
  *   onJobDone(job): void                             group posting finished
  * }
  */
+/**
+ * The Chrome profile holds the dealer's Facebook login (cookies): folders 0700 and the files Chrome keeps the login in
+ * 0600, so other users / services on the server cannot read them. (No effect on Windows, where chmod is a no-op.)
+ */
+export function privateDir(dir) {
+  try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (e) {}
+  try { fs.chmodSync(dir, 0o700); } catch (e) {}
+}
+/** --host-resolver-rules: every name fails to resolve except Facebook's (and reCAPTCHA's, used in Facebook's checks) */
+const HOST_RULES = ['MAP * ~NOTFOUND', ...['facebook.com', 'fbcdn.net', 'fbsbx.com', 'messenger.com', 'facebook.net', 'gstatic.com'].flatMap((h) => [`EXCLUDE ${h}`, `EXCLUDE *.${h}`]), 'EXCLUDE www.google.com', 'EXCLUDE www.recaptcha.net'].join(' , ');
+const SKIP_DIRS = new Set(['Cache', 'Code Cache', 'GPUCache', 'GrShaderCache', 'ShaderCache', 'DawnCache', 'Service Worker', 'blob_storage', 'Crashpad']);
+export function hardenProfile(dir, depth = 0) {
+  if (depth > 2) return;
+  let list = [];
+  try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+  for (const d of list) {
+    const p = path.join(dir, d.name);
+    try {
+      if (d.isDirectory()) {
+        if (SKIP_DIRS.has(d.name)) continue;
+        fs.chmodSync(p, 0o700);
+        hardenProfile(p, depth + 1);
+      } else if (d.isFile()) fs.chmodSync(p, 0o600);
+    } catch (e) {}
+  }
+}
+
 export function createFbSession(opts) {
   const hooks = opts.hooks;
   const DEBUG_DIR = opts.debugDir;
   const profileDir = opts.profileDir;
-  fs.mkdirSync(DEBUG_DIR, { recursive: true });
-  fs.mkdirSync(profileDir, { recursive: true });
+  privateDir(path.dirname(profileDir));
+  privateDir(profileDir);
+  privateDir(DEBUG_DIR);
 
   let browser = null;
   let page = null;
@@ -342,6 +371,9 @@ export function createFbSession(opts) {
     ];
     if (process.platform === 'linux') args.push('--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu');
     if (proxy) args.push(`--proxy-server=${proxy.server}`);
+    // browser-wide backstop of the Facebook lock (also service workers and tabs a link opens before their lock is set):
+    // other host names do not resolve. (With a proxy the proxy resolves names; the per-tab lock still applies.)
+    args.push(`--host-resolver-rules=${HOST_RULES}`);
     const o = {
       headless: process.env.FB_HEADLESS !== 'false',
       protocolTimeout: 120000, // a hung Chrome fails a call after 2 minutes instead of blocking the dealer forever
@@ -368,6 +400,41 @@ export function createFbSession(opts) {
     }
   }
 
+  /**
+   * Lock a tab to Facebook: every request goes through checkBrowserUrl (Facebook hosts only; local, private and numeric
+   * addresses never). A blocked page load is reported in the activity log. Fails closed: if the lock cannot be set up the
+   * tab is closed. The proxy login (if any) is set on the same tab, so both work together.
+   */
+  const guarded = new WeakSet();
+  let lastBlockLog = 0;
+  async function guardPage(p, proxy) {
+    if (!p || guarded.has(p)) return;
+    guarded.add(p);
+    try {
+      if (proxy && proxy.username) await p.authenticate({ username: proxy.username, password: proxy.password });
+      await p.setRequestInterception(true);
+    } catch (e) {
+      log(`A browser tab could not be locked to Facebook and was closed (${e.message}).`);
+      try { await p.close(); } catch (e2) {}
+      return;
+    }
+    p.on('request', (req) => {
+      try {
+        if (typeof req.isInterceptResolutionHandled === 'function' && req.isInterceptResolutionHandled()) return;
+        const doc = req.isNavigationRequest() || req.resourceType() === 'document';
+        const v = checkBrowserUrl(req.url(), doc);
+        if (v.ok) { req.continue().catch(() => {}); return; }
+        req.abort('blockedbyclient').catch(() => {});
+        if (doc && Date.now() - lastBlockLog > 3000) {
+          lastBlockLog = Date.now();
+          log(`Blocked: only Facebook can be opened in this browser (${v.reason}).`);
+        }
+      } catch (e) {
+        req.abort('blockedbyclient').catch(() => {});
+      }
+    });
+  }
+
   async function ensureBrowser() {
     if (browser && page && !page.isClosed()) return;
     if (launching) return launching;
@@ -382,8 +449,31 @@ export function createFbSession(opts) {
         browser = null; page = null; busy = false; view.cdp = null; view.page = null;
         log('The Facebook browser was closed.');
       });
+      // every tab of this browser (also ones a link opens) may only load Facebook — see fb-net-guard.ts
+      browser.on('targetcreated', (t) => {
+        if (t.type() !== 'page') return;
+        void t.page().then(async (p) => {
+          if (!p) return;
+          await guardPage(p, proxy);
+          // a tab a link opened: it may have started loading before its lock was set — close it if it is not Facebook
+          const check = () => {
+            try {
+              if (p.isClosed() || p === page) return;
+              const u = p.url();
+              if (u && u !== 'about:blank' && !checkBrowserUrl(u, true).ok) {
+                log('A tab with a non-Facebook page was closed.');
+                void p.close().catch(() => {});
+              }
+            } catch (e) {}
+          };
+          check();
+          setTimeout(check, 1500);
+          p.on('framenavigated', (f) => { if (f === p.mainFrame()) check(); });
+        }).catch(() => {});
+      });
       page = (await browser.pages())[0] || (await browser.newPage());
-      if (proxy && proxy.username) await page.authenticate({ username: proxy.username, password: proxy.password });
+      await guardPage(page, proxy);
+      hardenProfile(profileDir);
       // The automation reads Facebook's English labels ("Year", "Post", "Join group" ...)
       await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' }).catch(() => {});
       page.setDefaultNavigationTimeout(60000);
@@ -586,7 +676,7 @@ export function createFbSession(opts) {
     else if (action === 'forward') await page.goForward({ waitUntil: 'domcontentloaded' }).catch(() => {});
     else if (action === 'reload') await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
     else if (action === 'url') {
-      if (!/^https:\/\/(www\.|m\.|web\.)?facebook\.com(\/|$)/i.test(String(url || ''))) throw new Error('Only facebook.com links can be opened here.');
+      if (!isFacebookUrl(String(url || ''))) throw new Error('Only facebook.com links can be opened here.');
       await page.goto(url, { waitUntil: 'domcontentloaded' });
     } else await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded' });
   }
@@ -632,6 +722,7 @@ export function createFbSession(opts) {
     const b = browser;
     browser = null; page = null; busy = false;
     try { if (b) await b.close(); } catch (e) {}
+    hardenProfile(profileDir); // files Chrome wrote while it ran
   }
 
   async function switchAccount() {
@@ -1617,13 +1708,24 @@ export function createFbSession(opts) {
           if (cancelFlag) { log(breakerOn() ? 'Safety pause: the remaining posts of this run were stopped.' : 'Stopped by you.'); break; }
         }
         // daily safety budget (5 Page / profile posts per day, kept in the database)
-        const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('page') : true).catch(() => true);
-        if (!allowed) {
+        // fail closed: when the check itself fails (database down) nothing is posted
+        const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('page', job && job.runId) : false).catch((e) => {
+          log(`The safety check could not be completed (${e.message}): not posted.`);
+          return null;
+        });
+        if (allowed === null) {
           for (let k = i; k < targets.length; k++) {
-            emit({ type: 'target', url: targets[k], index: k + 1, total: targets.length, status: 'skipped', error: 'Daily safety limit reached: 5 Page posts per day. Post it again tomorrow.' });
+            emit({ type: 'target', url: targets[k], index: k + 1, total: targets.length, status: 'failed', error: 'The safety check could not be completed. Nothing was posted; try again in a moment.' });
             failed++;
           }
-          log('Daily safety limit reached (5 Page posts per day): the rest of this run was not posted.');
+          break;
+        }
+        if (!allowed) {
+          for (let k = i; k < targets.length; k++) {
+            emit({ type: 'target', url: targets[k], index: k + 1, total: targets.length, status: 'skipped', error: 'Daily safety limit reached: 5 Page posts in 24 hours. Post it again later.' });
+            failed++;
+          }
+          log('Daily safety limit reached (5 Page posts in 24 hours): the rest of this run was not posted.');
           break;
         }
         log(`--- [${i + 1}/${targets.length}] ---`);
@@ -1707,13 +1809,13 @@ export function createFbSession(opts) {
    */
   const postQueue = []; // [{ spec, job }]
 
-  async function startPost({ targets, names, mediaPaths, tempFiles, caption, delayMin, delayMax, runId, actAs, label }) {
+  async function startPost({ targets, names, mediaPaths, tempFiles, caption, delayMin, delayMax, runId, actAs, label, jobId }) {
     if (breakerOn()) throw new Error(`Posting is paused for safety: ${safety.reason}. Fix it in the live browser, then press "Resume posting".`);
     if (busy && busyWhat !== 'Marketplace' && busyWhat !== 'posting') throw new Error('Another task is running (' + (busyWhat || 'Facebook') + '). Wait for it to finish or press Stop.');
     await needLogin(); // starts Chrome with the saved login when it is asleep
     const spec = { targets, mediaPaths, tempFiles, caption, delayMin, delayMax, actAs };
     const newJob = {
-      runId, label: String(label || '').slice(0, 120), status: 'running', total: targets.length, ok: 0, failed: 0, cancelled: false, startedAt: Date.now(), finishedAt: null, nextAt: null,
+      runId, jobId: jobId || '', label: String(label || '').slice(0, 120), status: 'running', total: targets.length, ok: 0, failed: 0, cancelled: false, startedAt: Date.now(), finishedAt: null, nextAt: null,
       results: targets.map((u) => ({ url: u, name: (names && names[u]) || u, status: 'waiting', note: '', error: '' })),
     };
     if ((job && job.status === 'running') || postQueue.length) {
@@ -2698,8 +2800,10 @@ export function createFbSession(opts) {
           try {
             // daily safety budget: 5 listing attempts per day (published, flagged and failed ones all count)
             if (task.action === 'publish') {
-              const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('mp') : true).catch(() => true);
-              if (!allowed) throw new Error('Daily safety limit reached: 5 Marketplace listings per day. Post it again tomorrow.');
+              // fail closed: when the check itself fails (database down) the car is not posted
+              const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('mp', task.jobId) : false).catch(() => null);
+              if (allowed === null) throw new Error('The safety check could not be completed (database). Nothing was posted; try again in a moment.');
+              if (!allowed) throw new Error('Daily safety limit reached: 5 Marketplace listings in 24 hours. It can be posted again later.');
             }
             mpStep('Starting Facebook');
             await needLogin(); // starts Chrome with the saved login when it is asleep
@@ -2955,6 +3059,21 @@ export function createFbSession(opts) {
     return detectAccountRisk();
   }
 
+  /**
+   * For "Resume posting": what the open Facebook tab shows right now. A closed browser proves nothing (open: false),
+   * and neither does a tab that is not on Facebook or not logged in — only an open, logged-in Facebook page without a
+   * checkpoint / block / verification message counts as "resolved".
+   */
+  async function riskStatus() {
+    if (!browser || !page || page.isClosed()) return { open: false, onFacebook: false, loggedIn: false, risk: null };
+    let url = '';
+    try { url = page.url(); } catch (e) {}
+    const onFacebook = /^https:\/\/([a-z0-9-]+\.)*facebook\.com\//i.test(url);
+    const risk = await detectAccountRisk();
+    const loggedIn = onFacebook ? await isLoggedIn().catch(() => false) : false;
+    return { open: true, onFacebook, loggedIn: !!loggedIn, risk: risk || null };
+  }
+
   return {
     S, log, state, idle, cachedUserId,
     isOpen: () => !!browser,
@@ -2964,7 +3083,7 @@ export function createFbSession(opts) {
     loadPages, loadGroups, switchToPage, startPost, stopPosting,
     mpEnqueue, mpStop, mpQueued: () => queue.map((q) => q.id),
     // safety
-    setCooldown, clearCooldown, riskNow, pendingPagePosts, safetyView, setNextSlot, mpRunning,
+    setCooldown, clearCooldown, riskNow, riskStatus, pendingPagePosts, safetyView, setNextSlot, mpRunning,
     nextSlot: () => safety.nextSlotAt,
     mpBusy: () => running || queue.length > 0,
     mpPendingPublishes: () => queue.filter((q) => q.action === 'publish').length,

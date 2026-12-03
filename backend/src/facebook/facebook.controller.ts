@@ -1,15 +1,24 @@
-import { BadRequestException, Body, Controller, Get, Param, Post, Put, Query, Res, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Param, Post, Put, Query, Res, StreamableFile, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
 import { AnyFilesInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { FacebookService, FB_TMP, fbUploadName } from './facebook.service.js';
 import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
+import { FbRateLimit, FbRateLimitGuard } from './fb-rate-limit.js';
+import {
+  FrameQueryDto, GenerateBulkDto, GenerateDto, ManualListingDto, MpSettingsDto, PostDto, ProxyDto, PublishDto, QuickConfigDto,
+  RemoveListingDto, SaveCopyDto, StateQueryDto, TargetsDto, UpdateListingDto, ViewInputDto, ViewNavDto,
+} from './facebook.dto.js';
 
 type Upload = { path: string; originalname: string; fieldname: string; mimetype: string };
 type Res = { setHeader(name: string, value: string): void; status(code: number): void };
 
-const MEDIA_EXT = /^\.(jpe?g|png|gif|webp|bmp|heic|mp4|mov|m4v|webm|avi|mkv|3gp|wmv|mpe?g|flv|ogv)$/i;
+/** Page posts: photos only (no videos), at most 20 files of 15 MB */
+const PHOTO_EXT = /^\.(jpe?g|png|gif|webp|heic|heif)$/i;
+const PHOTO_MIME = /^image\/(jpeg|pjpeg|png|gif|webp|heic|heif)$/i;
+export const FB_UPLOAD_MAX_MB = 15;
+export const FB_UPLOAD_MAX_FILES = 20;
 
 /**
  * Dealership Portal › FB Poster (the old fb-poster app, now inside the platform).
@@ -17,6 +26,7 @@ const MEDIA_EXT = /^\.(jpe?g|png|gif|webp|bmp|heic|mp4|mov|m4v|webm|avi|mkv|3gp|
  */
 @Controller('dealer/facebook')
 @Perms('inventory')
+@UseGuards(FbRateLimitGuard)
 export class FacebookController {
   constructor(private readonly fb: FacebookService) {}
 
@@ -27,11 +37,11 @@ export class FacebookController {
    * ?peek=1 or ?log=-1: status only, no log lines (the activity bar and the Post popup).
    */
   @Get('state')
-  state(@TenantId() t: string, @CurrentUser() u: AuthUser, @Query('log') log?: string, @Query('peek') peek?: string) {
+  state(@TenantId() t: string, @CurrentUser() u: AuthUser, @Query() q: StateQueryDto) {
     // peek=1: the progress bar on every portal page — it must not keep an unused Facebook browser awake
-    const n = Number(log);
-    const after = log === undefined || log === '' || !Number.isFinite(n) ? 0 : Math.max(-1, Math.min(Math.trunc(n), Number.MAX_SAFE_INTEGER));
-    return this.fb.state(t, u, after, peek === '1');
+    const n = Number(q.log);
+    const after = q.log === undefined || q.log === '' || !Number.isFinite(n) ? 0 : Math.max(-1, Math.min(Math.trunc(n), Number.MAX_SAFE_INTEGER));
+    return this.fb.state(t, u, after, q.peek === '1');
   }
 
   /**
@@ -50,6 +60,7 @@ export class FacebookController {
   }
 
   @Post('connect')
+  @FbRateLimit(6, 60)
   connect(@TenantId() t: string, @CurrentUser() u: AuthUser) {
     return this.fb.connect(t, u);
   }
@@ -61,6 +72,7 @@ export class FacebookController {
   }
 
   @Post('switch-account')
+  @FbRateLimit(6, 60)
   switchAccount(@TenantId() t: string, @CurrentUser() u: AuthUser) {
     return this.fb.switchAccount(t, u);
   }
@@ -72,7 +84,8 @@ export class FacebookController {
   }
 
   @Put('proxy')
-  proxy(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { proxy?: string }) {
+  @FbRateLimit(10, 60)
+  proxy(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: ProxyDto) {
     return this.fb.setProxy(t, u, String(b.proxy || ''));
   }
 
@@ -88,8 +101,8 @@ export class FacebookController {
 
   /** next screen picture after ?after=<seq> (waits up to 8 s; 204 = nothing new) */
   @Get('view/frame')
-  async frame(@TenantId() t: string, @CurrentUser() u: AuthUser, @Query('after') after: string, @Res({ passthrough: true }) res: Res) {
-    const f = await this.fb.frame(t, u, Number(after) || 0);
+  async frame(@TenantId() t: string, @CurrentUser() u: AuthUser, @Query() q: FrameQueryDto, @Res({ passthrough: true }) res: Res) {
+    const f = await this.fb.frame(t, u, Number(q.after) || 0);
     res.setHeader('Cache-Control', 'no-store');
     if (!f) {
       res.status(204);
@@ -101,13 +114,13 @@ export class FacebookController {
 
   /** { type: click|move|wheel|key|text, x, y, dx, dy, key, ctrl, shift, alt, text } */
   @Post('view/input')
-  input(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: Record<string, unknown>) {
-    return this.fb.input(t, u, b);
+  input(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: ViewInputDto) {
+    return this.fb.input(t, u, { ...b });
   }
 
   /** { action: back|forward|reload|home|url, url? } */
   @Post('view/nav')
-  nav(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { action?: string; url?: string }) {
+  nav(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: ViewNavDto) {
     return this.fb.nav(t, u, String(b.action || 'home'), b.url);
   }
 
@@ -121,18 +134,20 @@ export class FacebookController {
 
   /** read your Pages from Facebook (saved with the account) */
   @Post('pages/load')
+  @FbRateLimit(6, 60)
   loadPages(@TenantId() t: string, @CurrentUser() u: AuthUser) {
     return this.fb.loadPages(t, u);
   }
 
   /** save the Pages list (a Page link added or removed by hand): { pages } */
   @Put('targets')
-  targets(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { pages?: unknown }) {
+  targets(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: TargetsDto) {
     return this.fb.saveTargets(t, u, { pages: b.pages });
   }
 
   /** start the Facebook browser with the saved login in the background (the popup / FB Poster calls it on open) */
   @Post('warm')
+  @FbRateLimit(12, 60)
   warm(@TenantId() t: string, @CurrentUser() u: AuthUser) {
     return this.fb.warm(t, u);
   }
@@ -143,24 +158,26 @@ export class FacebookController {
   }
 
   @Put('quick-config')
-  saveQuickConfig(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: Record<string, unknown>) {
-    return this.fb.saveQuickConfig(t, u, b);
+  saveQuickConfig(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: QuickConfigDto) {
+    return this.fb.saveQuickConfig(t, u, { ...b });
   }
 
   /** multipart: media files + caption, hashtags, order, profile (1/0), pages ([{url,name}]) */
   @Post('post')
+  @FbRateLimit(10, 60)
   @UseInterceptors(
     AnyFilesInterceptor({
       storage: diskStorage({ destination: FB_TMP, filename: (_req: unknown, file: Upload, cb: (e: Error | null, name: string) => void) => cb(null, fbUploadName(file.originalname)) }),
-      limits: { fileSize: 500 * 1024 * 1024, files: 20 },
+      limits: { fileSize: FB_UPLOAD_MAX_MB * 1024 * 1024, files: FB_UPLOAD_MAX_FILES, fields: 40, fieldSize: 512 * 1024, parts: 80 },
       fileFilter: (_req: unknown, file: Upload, cb: (e: Error | null, ok: boolean) => void) => {
-        const ok = file.fieldname === 'media' && (/^(image|video)\//.test(file.mimetype) || MEDIA_EXT.test(extname(file.originalname)));
-        cb(ok ? null : new BadRequestException(`Unsupported file: ${file.originalname}. Use photos (JPG, PNG, WEBP, GIF) or videos (MP4, MOV, WEBM…).`), ok);
+        // both must look like a photo: an image type AND a photo file extension
+        const ok = file.fieldname === 'media' && PHOTO_MIME.test(file.mimetype) && PHOTO_EXT.test(extname(file.originalname));
+        cb(ok ? null : new BadRequestException(`Unsupported file: ${file.originalname}. Only photos can be posted (JPG, PNG, WEBP, GIF or HEIC, up to ${FB_UPLOAD_MAX_MB} MB each).`), ok);
       },
     }),
   )
-  post(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: Record<string, string>, @UploadedFiles() files: Upload[] | undefined) {
-    return this.fb.post(t, u, b, files || []);
+  post(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: PostDto, @UploadedFiles() files: Upload[] | undefined) {
+    return this.fb.post(t, u, { ...b } as Record<string, string>, files || []);
   }
 
   @Post('stop')
@@ -181,8 +198,8 @@ export class FacebookController {
   }
 
   @Put('mp/settings')
-  mpSaveSettings(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: Record<string, unknown>) {
-    return this.fb.saveSettings(t, u, b);
+  mpSaveSettings(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: MpSettingsDto) {
+    return this.fb.saveSettings(t, u, { ...b });
   }
 
   /** inventory vehicles with their Marketplace listing */
@@ -193,8 +210,8 @@ export class FacebookController {
 
   /** listing text & Facebook-only fields: { title, description, hashtags, fbCondition, cleanTitle } */
   @Put('mp/vehicles/:id')
-  mpSaveCopy(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: Record<string, unknown>) {
-    return this.fb.saveCopy(t, u, id, b);
+  mpSaveCopy(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: SaveCopyDto) {
+    return this.fb.saveCopy(t, u, id, { ...b });
   }
 
   @Get('mp/vehicles/:id/preview')
@@ -204,29 +221,35 @@ export class FacebookController {
 
   /** { ai: boolean, save?: false } → template or AI text (save=false: only return it) */
   @Post('mp/vehicles/:id/generate')
-  mpGenerate(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: { ai?: boolean; save?: boolean }) {
+  @FbRateLimit(30, 60)
+  mpGenerate(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: GenerateDto) {
     return this.fb.generate(t, u, id, !!b.ai, b.save !== false);
   }
 
   @Post('mp/generate-bulk')
-  mpGenerateBulk(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { ids?: string[]; ai?: boolean }) {
-    return this.fb.generateBulk(t, u, Array.isArray(b.ids) ? b.ids : [], !!b.ai);
+  @FbRateLimit(3, 60)
+  mpGenerateBulk(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: GenerateBulkDto) {
+    return this.fb.generateBulk(t, u, b.ids, !!b.ai);
   }
 
+  /**
+   * { ids } — a VIN for sale at another dealership is a hard block (no override): those vehicles come back in
+   * crossDealer[] with that dealership's name and contact, code CROSS_DEALER_ACTIVE_VIN; the others are queued.
+   */
   @Post('mp/publish')
-  /** { ids, confirmVinOwnership? } — code CROSS_DEALER_ACTIVE_VIN + crossDealer[] when a VIN is in stock at another dealership */
-  mpPublish(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: { ids?: string[]; confirmVinOwnership?: boolean }) {
-    return this.fb.publish(t, u, Array.isArray(b.ids) ? b.ids : [], b.confirmVinOwnership === true);
+  @FbRateLimit(20, 60)
+  mpPublish(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: PublishDto) {
+    return this.fb.publish(t, u, b.ids);
   }
 
   @Post('mp/vehicles/:id/update-listing')
-  mpUpdate(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: { price?: unknown }) {
+  mpUpdate(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: UpdateListingDto) {
     return this.fb.updateListing(t, u, id, b);
   }
 
   /** { mode: sold | delete } */
   @Post('mp/vehicles/:id/remove')
-  mpRemove(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: { mode?: string }) {
+  mpRemove(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: RemoveListingDto) {
     return this.fb.removeListing(t, u, id, String(b.mode || 'delete'));
   }
 
@@ -237,7 +260,7 @@ export class FacebookController {
 
   /** { action: set_url | mark_removed | mark_sold | reset, url? } */
   @Post('mp/vehicles/:id/listing')
-  mpManual(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: { action?: string; url?: string }) {
+  mpManual(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: ManualListingDto) {
     return this.fb.manualListing(t, u, id, b);
   }
 

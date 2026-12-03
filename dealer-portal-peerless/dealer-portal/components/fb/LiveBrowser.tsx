@@ -68,7 +68,11 @@ export function LiveBrowser() {
           if (r.status === 200) {
             seq = Number(r.headers.get('X-Frame-Seq')) || seq + 1;
             show(await r.blob());
-          } else if (r.status !== 204) {
+          } else if (r.status === 204) {
+            // nothing new: the server normally waits up to 8 s first, but a proxy or a closed browser can answer at
+            // once — a short pause keeps this from turning into a tight loop of requests
+            await new Promise((ok) => setTimeout(ok, 300 + Math.floor(Math.random() * 200)));
+          } else {
             await new Promise((ok) => setTimeout(ok, 1500));
           }
         } catch {

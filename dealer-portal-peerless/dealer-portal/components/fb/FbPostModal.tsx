@@ -14,10 +14,10 @@ import { api, mediaUrl } from '@/lib/api';
 import { useToast } from '@/components/toast';
 import { Button, cx } from '@/components/ui';
 import { money, vehicleName } from '@/lib/format';
-import { FacebookIcon, fb, fbState, type FbItem, type FbJob, type FbSafety } from '@/lib/facebook';
+import { FacebookIcon, fb, fbLive, type FbItem, type FbJob, type FbSafety, type FbState } from '@/lib/facebook';
 import { mpMissing, MP_FIX } from '@/lib/marketplace';
 import { announceFbActivity } from './FbActivityBar';
-import { CrossDealerVinModal, QuotaMeters, SafetyPauseBanner, crossDealerOf, fbBlockReason, type CrossDealerVin, type MpPublishResult } from './FbSafety';
+import { CrossDealerVinModal, QuotaMeters, SafetyPauseBanner, crossDealerOf, fbBlockReason, safeHttps, type CrossDealerVin, type MpPublishResult } from './FbSafety';
 
 type LiveState = {
   job: FbJob | null;
@@ -87,10 +87,8 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
   // safety (same as FB Poster): the 24 h safety pause and today's 5 / 5 budget
   const [safety, setSafety] = useState<FbSafety | null>(null);
   const [resuming, setResuming] = useState(false);
-  // VIN in stock at another dealership: the Marketplace part waits for "Confirm Vehicle Is At My Lot"
+  // VIN for sale at another dealership: Marketplace is blocked for this car (the dealer contacts that dealership)
   const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
-  const [confirming, setConfirming] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadSafety = useCallback(() => {
     fb.get<FbSafety>('status')
       .then(setSafety)
@@ -150,34 +148,26 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
 
   /* ───── live progress: poll the FB state while a post / Marketplace listing runs ───── */
   const tracking = runId !== null || mpStarted;
-  const poll = useCallback(async () => {
-    try {
-      // progress only (log=-1: no log lines)
-      const s = await fbState<LiveState>('?log=-1');
-      setLive({ job: s.job, mp: s.mp });
-      if (s.safety) setSafety(s.safety);
-      return s;
-    } catch {
-      return null;
-    }
-  }, []);
+  /** ask the shared status now (the bar at the top and this popup share one request) */
+  const poll = useCallback(() => fbLive.refresh(), []);
 
+  // follows the shared status (lib/facebook.tsx fbLive: every 3 s while this post runs, no poll of its own)
   useEffect(() => {
     if (!tracking || !v) return;
     let alive = true;
     let mpEnded = false;
-    const loop = async () => {
-      // tab in the background: look again later without asking the server
-      if (document.visibilityState !== 'visible') {
-        timer.current = setTimeout(loop, 5000);
-        return;
-      }
-      const s = await poll();
+    let checking = false;
+    let release: (() => void) | null = fbLive.follow();
+    const onStatus = async (s: FbState) => {
       if (!alive) return;
-      const mpBusy = !!s && (s.mp.active?.vehicleId === v.id || s.mp.queue.some((q) => q.id === v.id));
+      setLive({ job: s.job, mp: s.mp });
+      if (s.safety) setSafety(s.safety);
+      const mpBusy = s.mp.active?.vehicleId === v.id || s.mp.queue.some((q) => q.id === v.id);
       // the Marketplace listing left the queue: read how it ended
-      if (mpStarted && s && !mpBusy && !mpEnded) {
+      if (mpStarted && !mpBusy && !mpEnded && !checking) {
+        checking = true;
         const r = await fb.get<{ vehicles: { id: string; listing: MpListing }[] }>('mp/vehicles').catch(() => null);
+        checking = false;
         const l = r?.vehicles.find((x) => x.id === v.id)?.listing;
         if (alive && l && l.status !== 'queued') {
           mpEnded = true;
@@ -185,14 +175,20 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
           if (l.status === 'failed' && NEEDS_LOGIN.test(l.error || '')) setNeedLogin(true);
         }
       }
-      const sameJob = !!s?.job && (!runId || s.job.runId === runId);
-      const jobBusy = runId !== null && (!sameJob || s!.job!.status === 'running');
-      if (alive && (jobBusy || mpBusy || (mpStarted && !mpEnded))) timer.current = setTimeout(loop, 3000);
+      const sameJob = !!s.job && (!runId || s.job.runId === runId);
+      const jobBusy = runId !== null && (!sameJob || s.job!.status === 'running' || s.job!.status === 'queued');
+      // nothing left to follow closely: back to the normal pace
+      if (!(jobBusy || mpBusy || (mpStarted && !mpEnded)) && release) {
+        release();
+        release = null;
+      }
     };
-    void loop();
+    const off = fbLive.subscribe((s) => void onStatus(s));
+    void fbLive.refresh();
     return () => {
       alive = false;
-      if (timer.current) clearTimeout(timer.current);
+      off();
+      release?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracking, runId, mpStarted, v?.id]);
@@ -311,27 +307,6 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     }
   }
 
-  /** "Confirm Vehicle Is At My Lot — Publish": the Marketplace listing goes out (the Page post already started) */
-  async function confirmLot() {
-    if (!v) return;
-    setConfirming(true);
-    try {
-      const r = await fb.post<MpPublishResult>('mp/publish', { ids: [v.id], confirmVinOwnership: true });
-      if (r.queued) {
-        setMpListing(null);
-        setMpStarted(true);
-        announceFbActivity();
-        void poll();
-        loadSafety();
-      } else toast.error(`Marketplace: ${r.rejected?.[0]?.error || 'could not be queued'}`);
-      setCross(null);
-    } catch (e) {
-      toast.error(`Marketplace: ${(e as Error).message}`);
-    } finally {
-      setConfirming(false);
-    }
-  }
-
   async function stop() {
     setStopping(true);
     try {
@@ -425,8 +400,8 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
           <span className="min-w-0 flex-1">
             <b className="block text-slate-900">Marketplace: {mpText}</b>
             {mpListing?.error && <small className="block text-xs text-red-700">{mpListing.error}</small>}
-            {mpListing?.url && (
-              <a href={mpListing.url} target="_blank" rel="noopener" className="text-xs font-semibold text-blue-700 hover:underline">
+            {!!safeHttps(mpListing?.url) && (
+              <a href={safeHttps(mpListing?.url)} target="_blank" rel="noopener noreferrer" className="text-xs font-semibold text-blue-700 hover:underline">
                 Open the listing
               </a>
             )}
@@ -485,7 +460,7 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
         </div>
 
         <div className="flex flex-col gap-[22px] px-6 py-5">
-          <CrossDealerVinModal items={cross} busy={confirming} onCancel={() => setCross(null)} onConfirm={confirmLot} />
+          <CrossDealerVinModal items={cross} onClose={() => setCross(null)} />
           {/* safety pause (24 h): same alert as FB Poster */}
           {safety && <SafetyPauseBanner compact safety={safety} onOpenBrowser={openFbPoster} onResume={resume} resuming={resuming} />}
           {/* live progress stays on top while posting */}

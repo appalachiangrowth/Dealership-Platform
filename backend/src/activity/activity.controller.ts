@@ -63,9 +63,12 @@ export class ActivityPlatformController {
     return this.activity.overview(q);
   }
 
-  /** ?visitorId= limits the stream to one visitor (with ?tenantId= to one dealership) */
+  /**
+   * ?visitorId= limits the stream to one visitor (with ?tenantId= to one dealership); ?eventType= one type, a comma list
+   * or a group (CONTACT_CLICKS = WhatsApp + call, LEAD_FORMS = form started + inquiry); ?days=1|7|30|90 = time range
+   */
   @Get('feed')
-  feed(@Query() q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; page?: string; pageSize?: string }) {
+  feed(@Query() q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string; page?: string; pageSize?: string }) {
     return this.activity.feed(q);
   }
 

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { Readable } from 'node:stream';
 
 /**
  * Server-side proxy from this app to the backend: /api/*, /uploads/* and /themes/* (route handlers in app/).
@@ -12,8 +13,9 @@ import https from 'node:https';
  *   - fetch() hides the real network error behind "fetch failed" and nothing was logged.
  *     → errors keep their exact code (ECONNREFUSED, ETIMEDOUT, ECONNRESET…) and are logged with [api-proxy].
  *
- * Rules: IPv4 only (family 4); hop-by-hop headers are not forwarded; the body is buffered once and sent with an exact
- * Content-Length (GET / HEAD never send one); connect limit 5 s; answer limit by request kind (below); the timer is
+ * Rules: IPv4 only (family 4); hop-by-hop headers are not forwarded; a body is buffered once and sent with an exact
+ * Content-Length (GET / HEAD never send one) — except file uploads (multipart), which are streamed straight through
+ * (no copy of a 20-photo upload in this app's memory); connect limit 5 s; answer limit by request kind (below); the timer is
  * always cleared; a timeout answers 504 and a network error 502, both as JSON, right away.
  *
  *   GET / HEAD                     15 s
@@ -52,7 +54,8 @@ const LONG = [
   /^\/dealer\/feeds\//,
   /^\/platform\/cargurus\//,
   /^\/api\/cargurus\//,
-  /^\/dealer\/facebook\/(connect|switch-account|forget|post|pages\/load|warm|view\/(start|stop|nav|input)|mp\/)/,
+  // view/frame is a long-poll: the backend holds it up to 8 s waiting for the next picture of the live browser
+  /^\/dealer\/facebook\/(connect|switch-account|forget|post|pages\/load|warm|view\/(start|stop|nav|input|frame)|mp\/)/,
   /^\/platform\/themes\/(install|custom|activate-tenant|rollback-tenant)$/,
   /^\/dealer\/site-pages\/media$/,
   /^\/dealer\/branding\//,
@@ -96,7 +99,7 @@ class ProxyError extends Error {
 }
 
 /** one request on its own fresh IPv4 connection; resolves with the whole answer, or rejects with a ProxyError */
-function send(method: string, path: string, headers: Record<string, string | string[]>, body: Buffer | null, totalMs: number, clientSignal?: AbortSignal): Promise<Upstream> {
+function send(method: string, path: string, headers: Record<string, string | string[]>, body: Buffer | Readable | null, totalMs: number, clientSignal?: AbortSignal): Promise<Upstream> {
   return new Promise((resolve, reject) => {
     const lib = IS_HTTPS ? https : http;
     let done = false;
@@ -149,7 +152,11 @@ function send(method: string, path: string, headers: Record<string, string | str
       res.on('end', () => finish(null, { status: res.statusCode || 502, statusText: res.statusMessage || '', headers: res.headers, body: Buffer.concat(chunks) }));
     });
 
-    if (body && body.length) req.end(body);
+    if (body instanceof Readable) {
+      // streamed upload: a broken browser connection ends the backend request too
+      body.on('error', (e: Error) => finish(new ProxyError(`upload interrupted: ${e.message}`, 'BODY_STREAM', 400)));
+      body.pipe(req);
+    } else if (body && body.length) req.end(body);
     else req.end();
   });
 }
@@ -178,9 +185,16 @@ export async function proxy(req: Request, segments: string[] | undefined, prefix
   headers['x-forwarded-host'] = incoming.host;
   headers['x-forwarded-proto'] = incoming.protocol.replace(':', '');
 
-  // the body is read completely first (never streamed): an exact Content-Length, nothing left waiting
-  let body: Buffer | null = null;
-  if (method !== 'GET' && method !== 'HEAD') {
+  // the body is read completely first: an exact Content-Length, nothing left waiting — except file uploads
+  // (multipart/form-data), which are streamed through with the browser's own Content-Length (or chunked)
+  let body: Buffer | Readable | null = null;
+  const type = (req.headers.get('content-type') || '').toLowerCase();
+  if (method !== 'GET' && method !== 'HEAD' && type.startsWith('multipart/form-data') && req.body) {
+    const len = req.headers.get('content-length');
+    if (len && /^\d+$/.test(len)) headers['content-length'] = len;
+    else headers['transfer-encoding'] = 'chunked';
+    body = Readable.fromWeb(req.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>);
+  } else if (method !== 'GET' && method !== 'HEAD') {
     try {
       body = Buffer.from(await req.arrayBuffer());
     } catch (e) {

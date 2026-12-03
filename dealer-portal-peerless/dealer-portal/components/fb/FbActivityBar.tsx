@@ -9,14 +9,14 @@
  * · 2 queued · 0 failed), announces each finished vehicle and the next one starting, and opens a list of every vehicle
  * of the batch with a Retry button for the ones that failed.
  *
- * It asks the server every 2 s while something runs and every 20 s otherwise ("peek": it never keeps an idle Facebook
- * browser awake). The popup announces a new post with the "fb-activity" event so the bar shows at once.
+ * It reads the portal's ONE shared Facebook status (fbLive in lib/facebook.tsx: every few seconds while something
+ * runs, once a minute otherwise, never while the tab is hidden). The popup announces a new post with the
+ * "fb-activity" event so the bar shows at once.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
 import { AlertTriangle, CheckCircle2, ChevronDown, Clock, Loader2, RotateCcw, Store, X, XCircle } from 'lucide-react';
-import { FacebookIcon, fb, fbState, type FbJob, type MpBatch, type MpBatchItem } from '@/lib/facebook';
+import { FacebookIcon, fb, fbLive, type FbJob, type FbState, type MpBatch, type MpBatchItem } from '@/lib/facebook';
 import { cx } from '@/components/ui';
 
 type Live = {
@@ -60,16 +60,12 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
   const [, tick] = useState(0); // countdown "starts in 34s"
   const seenRunning = useRef<{ job: string | null; mp: number | null }>({ job: null, mp: null });
   const lastStatus = useRef<Record<string, string>>({});
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = useRef(true);
-  const off = useRef(false); // feature switched off / no permission: stop asking
 
-  const poll = useCallback(async () => {
-    if (off.current) return null;
-    try {
-      // status only: no log lines, and it does not keep an unused Facebook browser awake
-      const s = await fbState<Live>('?peek=1');
-      if (!alive.current) return null;
+  /** a new shared status (only called when it changed) */
+  const apply = useCallback((s: FbState) => {
+    {
+      if (!alive.current) return;
       setLive({ job: s.job, mp: s.mp, postQueue: s.postQueue || [] });
 
       // a Page post that was running and is now finished → its summary for a moment
@@ -110,65 +106,23 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
           if (!b.failed && !b.attention) setTimeout(() => alive.current && setMpShowDone(false), 15000);
         }
       }
-      return s;
-    } catch (e) {
-      const st = (e as { status?: number }).status;
-      if (st === 401 || st === 403 || st === 404) off.current = true;
-      return null;
     }
   }, []);
+  const poll = useCallback(() => fbLive.refresh(), []);
 
-  // on the FB Poster pages it follows runs closely; everywhere else it only checks now and then
-  const pathname = usePathname() || '';
-  const onFbPage = pathname.startsWith('/dealer/facebook');
-  const onFbRef = useRef(onFbPage);
-  onFbRef.current = onFbPage;
-
+  // the shared status (no poll of its own); "fb-activity" makes the store look again at once
   useEffect(() => {
     alive.current = true;
     if (!enabled) return;
-    let fastUntil = 0;
-    let busy = false;
-    const schedule = () => {
-      if (timer.current) clearTimeout(timer.current);
-      timer.current = null;
-      // hidden tab: no polling at all — it starts again when the dealer comes back (visibilitychange)
-      if (!alive.current || off.current || document.visibilityState !== 'visible') return;
-      const fb = onFbRef.current;
-      const ms = Date.now() < fastUntil ? 3000 : busy ? (fb ? 5000 : 10000) : fb ? 30000 : 60000;
-      timer.current = setTimeout(loop, ms);
-    };
-    const loop = async () => {
-      if (document.visibilityState === 'visible') {
-        const s = await poll();
-        if (!alive.current || off.current) return;
-        busy =
-          !!s && (s.job?.status === 'running' || !!(s.postQueue || []).length || !!s.mp.active || s.mp.queue.length > 0 || s.mp.running || !!(s.mp.batch && !s.mp.batch.finishedAt));
-      }
-      schedule();
-    };
-    const kick = () => {
-      fastUntil = Date.now() + 15000; // the server may need a moment to start the run
-      setHidden(false);
-      void loop();
-    };
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void loop();
-      else if (timer.current) {
-        clearTimeout(timer.current);
-        timer.current = null;
-      }
-    };
+    const off = fbLive.subscribe(apply);
+    const kick = () => setHidden(false);
     window.addEventListener('fb-activity', kick);
-    document.addEventListener('visibilitychange', onVisible);
-    void loop();
     return () => {
       alive.current = false;
+      off();
       window.removeEventListener('fb-activity', kick);
-      document.removeEventListener('visibilitychange', onVisible);
-      if (timer.current) clearTimeout(timer.current);
     };
-  }, [enabled, poll]);
+  }, [enabled, apply]);
 
   // the "next vehicle starts in 34s" countdown, and the finished-vehicle note fades after a few seconds
   const batch = live?.mp.batch || null;
@@ -176,6 +130,7 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
   useEffect(() => {
     if (!counting) return;
     const t = setInterval(() => {
+      if (document.hidden) return; // nobody sees it: no re-render (it catches up when the tab is shown)
       tick((n) => n + 1);
       setFlash((f) => (f && Date.now() - f.at > 9000 ? null : f));
     }, 1000);

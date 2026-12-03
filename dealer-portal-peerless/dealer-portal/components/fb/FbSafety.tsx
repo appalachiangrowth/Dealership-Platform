@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock3, Loader2, Monitor, PauseCircle, ShieldCheck, Store, Users } from 'lucide-react';
+import { AlertTriangle, Ban, CheckCircle2, Clock3, Loader2, Monitor, PauseCircle, ShieldCheck, Store, Users } from 'lucide-react';
 import { fb, fbLeft, useFb, type FbSafety, type FbState } from '@/lib/facebook';
 import { cx } from '../ui';
 import { useToast } from '../toast';
@@ -10,7 +10,7 @@ import { useToast } from '../toast';
  *  FB Poster safety (Phase 1): everything the dealer needs to see about the automatic posting —
  *   1. the Safety Pause banner (24 h circuit breaker) with a live countdown and "Resume posting"
  *   2. the live queue bar ("Publishing vehicle 2 of 5", "Next vehicle posts in 04:32")
- *   3. today's budget: Marketplace X / 5 and Business Pages Y / 5
+ *   3. the rolling 24-hour budget: Marketplace X / 5 and Business Pages Y / 5
  *   4. the status badge of every vehicle (MpListingStatus)
  *  Every time comes from the server's clock (serverTime), so a dealer PC with a wrong clock still counts right,
  *  and reopening the page after closing the tab shows the exact time left.
@@ -28,7 +28,10 @@ export function useCountdown(target: string | null | undefined, serverTime?: str
   useEffect(() => {
     setLeft(calc());
     if (!target) return;
-    const t = setInterval(() => setLeft(calc()), 1000);
+    // 1 s ticks only while someone can see them (it is recalculated from the clock when the tab is shown again)
+    const t = setInterval(() => {
+      if (!document.hidden) setLeft(calc());
+    }, 1000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target, serverTime]);
@@ -225,10 +228,18 @@ export function LiveQueueBar({ view, safety }: { view: QueueView; safety?: FbSaf
 
 // ───────────────────────────────────────── 3. Daily quota meters ─────────────────────────────────────────
 
+/** "next one from 3:40 PM" — when the oldest post of the last 24 hours leaves the window */
+function freeAgain(at?: string | null) {
+  if (!at) return 'more within 24 hours';
+  const d = new Date(at);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return `next one from ${d.toLocaleString('en-US', sameDay ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' })}`;
+}
+
 export function QuotaMeters({ safety }: { safety: FbSafety }) {
   const cards = [
-    { key: 'mp', icon: Store, label: 'Marketplace Today', used: safety.marketplaceUsedToday, queued: safety.marketplaceQueued, limit: safety.marketplaceLimit, unit: 'listings' },
-    { key: 'page', icon: Users, label: 'Business Pages Today', used: safety.pagePostsUsedToday, queued: safety.pagePostsQueued, limit: safety.pageLimit, unit: 'posts' },
+    { key: 'mp', icon: Store, label: 'Marketplace · last 24 h', used: safety.marketplaceUsedToday, queued: safety.marketplaceQueued, limit: safety.marketplaceLimit, unit: 'listings', resetAt: safety.marketplaceResetAt },
+    { key: 'page', icon: Users, label: 'Business Pages · last 24 h', used: safety.pagePostsUsedToday, queued: safety.pagePostsQueued, limit: safety.pageLimit, unit: 'posts', resetAt: safety.pageResetAt },
   ];
   return (
     <div className="grid gap-3 sm:grid-cols-2">
@@ -275,11 +286,11 @@ export function QuotaMeters({ safety }: { safety: FbSafety }) {
               <div className={cx('mt-1 text-[12px]', full ? 'font-medium text-[#475569]' : 'text-[#64748B]')}>
                 {full
                   ? c.queued
-                    ? `Today's ${c.limit} are planned · ${c.queued} waiting in the queue · more tomorrow`
-                    : `All ${c.limit} done for today · more tomorrow`
+                    ? `All ${c.limit} are planned · ${c.queued} waiting in the queue · ${freeAgain(c.resetAt)}`
+                    : `All ${c.limit} done for now · ${freeAgain(c.resetAt)}`
                   : c.queued
-                    ? `${c.queued} waiting in the queue · ${c.limit - taken} left today`
-                    : `${c.limit - taken} left today`}
+                    ? `${c.queued} waiting in the queue · ${c.limit - taken} left`
+                    : `${c.limit - taken} left`}
               </div>
             </div>
           </div>
@@ -412,97 +423,134 @@ export function fbBlockReason(safety: FbSafety | null | undefined, kind: 'mp' | 
   }
   const left = fbLeft(safety)[kind];
   const limit = kind === 'mp' ? safety.marketplaceLimit : safety.pageLimit;
-  if (left <= 0) return kind === 'mp' ? `Today's ${limit} Marketplace listings are done. More can be posted tomorrow.` : `Today's ${limit} Page posts are done. More can be posted tomorrow.`;
-  if (want > left) return kind === 'mp' ? `${left} Marketplace listing${left === 1 ? '' : 's'} left for today.` : `${left} Page post${left === 1 ? '' : 's'} left for today — untick ${want - left === 1 ? 'a Page' : `${want - left} Pages`}.`;
+  if (left <= 0) {
+    const at = kind === 'mp' ? safety.marketplaceResetAt : safety.pageResetAt;
+    return kind === 'mp'
+      ? `All ${limit} Marketplace listings of the last 24 hours are used — ${freeAgain(at)}.`
+      : `All ${limit} Page posts of the last 24 hours are used — ${freeAgain(at)}.`;
+  }
+  if (want > left) return kind === 'mp' ? `${left} Marketplace listing${left === 1 ? '' : 's'} left in the last 24 hours.` : `${left} Page post${left === 1 ? '' : 's'} left in the last 24 hours — untick ${want - left === 1 ? 'a Page' : `${want - left} Pages`}.`;
   return '';
 }
 
-// ───────────────────────────────────────── VIN guard layer 2: another dealership has this VIN in stock ─────────────────────────────────────────
+// ───────────────────────────────────────── VIN guard layer 2: another dealership has this VIN for sale ─────────────────────────────────────────
 
 export const CROSS_DEALER_ACTIVE_VIN = 'CROSS_DEALER_ACTIVE_VIN';
-/** a vehicle waiting for the "it is at my lot" confirmation */
-export type CrossDealerVin = { id: string; label: string; vin: string };
+/** the dealership that has the VIN for sale: name and contact details from its Business details */
+export type CrossDealerContact = { name: string; phone: string; email: string };
+/** a vehicle that cannot be published: its VIN is for sale at another dealership (hard block, no override) */
+export type CrossDealerVin = { id: string; label: string; vin: string; year?: number | null; make?: string; model?: string; dealer?: CrossDealerContact };
 /** what POST mp/publish answers */
 export type MpPublishResult = {
   queued: number;
   rejected: { id: string; error: string; code?: string }[];
-  /** CROSS_DEALER_ACTIVE_VIN: these vehicles wait for the dealer's "it is at my lot" confirmation */
+  /** CROSS_DEALER_ACTIVE_VIN: these vehicles were NOT queued (the others of the batch were) */
   code?: string;
   crossDealer?: CrossDealerVin[];
 };
-/** the rejections worth showing as errors (the cross-dealer ones get the confirmation dialog instead) */
+/** the rejections worth showing as errors (the cross-dealer ones get their own dialog instead) */
 export const publishErrors = (r: MpPublishResult) => r.rejected.filter((x) => x.code !== CROSS_DEALER_ACTIVE_VIN);
 export const crossDealerOf = (r: MpPublishResult) => (r.code === CROSS_DEALER_ACTIVE_VIN && r.crossDealer?.length ? r.crossDealer : null);
 
+/** an external link is only rendered when it is a real https:// address (never javascript:, data:, …) */
+export function safeHttps(url: string | null | undefined): string {
+  const u = String(url || '').trim();
+  if (!/^https:\/\//i.test(u)) return '';
+  try {
+    return new URL(u).protocol === 'https:' ? u : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
- * "This VIN is currently listed as active by another dealer on the platform": the dealer confirms the car is
- * physically at their lot (publish again with confirmVinOwnership: true) or cancels. The other dealer is not named.
+ * "Vehicle Active at Another Dealership": publishing is blocked (no override) until the other dealership marks the
+ * car as SOLD or removes it. Shows that dealership's name and contact details for each blocked vehicle; one button.
  */
-export function CrossDealerVinModal({
-  items,
-  busy,
-  onCancel,
-  onConfirm,
-}: {
-  items: CrossDealerVin[] | null;
-  busy?: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  const confirmRef = useRef<HTMLButtonElement>(null);
+export function CrossDealerVinModal({ items, onClose }: { items: CrossDealerVin[] | null; onClose: () => void }) {
+  const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!items) return;
-    confirmRef.current?.focus();
-    const esc = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onCancel();
+    closeRef.current?.focus();
+    const esc = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', esc);
     return () => window.removeEventListener('keydown', esc);
-  }, [items, busy, onCancel]);
+  }, [items, onClose]);
   if (!items) return null;
+  const one = items.length === 1 ? items[0] : null;
+  const contactOf = (d?: CrossDealerContact) => (d ? [d.phone, d.email].filter(Boolean).join(' / ') : '');
   return (
     <div
       className="fixed inset-0 z-[70] flex items-center justify-center bg-[rgba(15,23,42,0.6)] px-4"
-      onMouseDown={(e) => e.target === e.currentTarget && !busy && onCancel()}
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div role="alertdialog" aria-modal="true" aria-labelledby="xvin-h" aria-describedby="xvin-d" className="w-full max-w-[520px] overflow-hidden rounded-2xl bg-white shadow-[0_24px_60px_rgba(15,23,42,0.35)]">
-        <div className="flex items-start gap-3 border-b border-[#FDE68A] bg-[#FFFBEB] px-5 py-4">
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
-            <AlertTriangle className="h-5 w-5" aria-hidden />
+      <div role="alertdialog" aria-modal="true" aria-labelledby="xvin-h" aria-describedby="xvin-d" className="w-full max-w-[540px] overflow-hidden rounded-2xl bg-white shadow-[0_24px_60px_rgba(15,23,42,0.35)]">
+        <div className="flex items-start gap-3 border-b border-[#FECACA] bg-[#FEF2F2] px-5 py-4">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#FEE2E2] text-[#B91C1C]">
+            <Ban className="h-5 w-5" aria-hidden />
           </span>
           <div className="min-w-0">
             <h2 id="xvin-h" className="m-0 text-[17px] font-bold text-[#0F172A]">
-              Is this vehicle at your lot?
+              Vehicle Active at Another Dealership
             </h2>
-            <p id="xvin-d" className="m-0 mt-1 text-[14px] leading-snug text-[#78350F]">
-              This VIN is currently listed as active by another dealer on the platform. Confirm it is physically at your lot to continue publishing.
+            <p id="xvin-d" className="m-0 mt-1 text-[14px] leading-snug text-[#7F1D1D]">
+              {one?.dealer ? (
+                <>
+                  This VIN is currently listed as active by <b>{one.dealer.name}</b>
+                  {contactOf(one.dealer) ? ` — ${contactOf(one.dealer)}` : ''}. Please contact them to mark this vehicle as <b>SOLD</b> or remove it before you can
+                  publish it on Facebook Marketplace.
+                </>
+              ) : (
+                <>
+                  {items.length === 1 ? 'This VIN is' : 'These VINs are'} currently listed as active by another dealership. Please contact them to mark{' '}
+                  {items.length === 1 ? 'this vehicle' : 'each vehicle'} as <b>SOLD</b> or remove it before you can publish it on Facebook Marketplace.
+                </>
+              )}
             </p>
           </div>
         </div>
-        <ul className="m-0 max-h-[220px] list-none space-y-2 overflow-y-auto px-5 py-4">
-          {items.map((x) => (
-            <li key={x.id} className="flex flex-col rounded-lg border border-[#E5E9F0] bg-[#F8FAFC] px-3 py-2">
-              <span className="text-sm font-semibold text-[#0F172A]">{x.label || 'Vehicle'}</span>
-              <span className="font-mono text-[12px] text-[#526077]">VIN {x.vin}</span>
-            </li>
-          ))}
+        <ul className="m-0 max-h-[260px] list-none space-y-2 overflow-y-auto px-5 py-4">
+          {items.map((x) => {
+            const name = [x.year, x.make, x.model].filter(Boolean).join(' ') || x.label || 'Vehicle';
+            const contact = contactOf(x.dealer);
+            return (
+              <li key={x.id} className="flex flex-col gap-0.5 rounded-lg border border-[#E5E9F0] bg-[#F8FAFC] px-3 py-2.5">
+                <span className="text-sm font-semibold text-[#0F172A]">{name}</span>
+                <span className="font-mono text-[12px] text-[#526077]">VIN {x.vin}</span>
+                {x.dealer && (
+                  <span className="mt-1 text-[13px] text-[#334155]">
+                    Listed by <b>{x.dealer.name}</b>
+                    {x.dealer.phone && (
+                      <>
+                        {' · '}
+                        <a href={`tel:${x.dealer.phone.replace(/[^\d+]/g, '')}`} className="font-semibold text-[#1D4ED8] hover:underline">
+                          {x.dealer.phone}
+                        </a>
+                      </>
+                    )}
+                    {x.dealer.email && (
+                      <>
+                        {' · '}
+                        <a href={`mailto:${x.dealer.email}`} className="font-semibold text-[#1D4ED8] hover:underline">
+                          {x.dealer.email}
+                        </a>
+                      </>
+                    )}
+                    {!contact && <span className="text-[#64748B]"> · no contact details on file</span>}
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
-        <p className="m-0 px-5 pb-1 text-[12px] text-[#64748B]">Your confirmation is saved in the vehicle&apos;s listing history.</p>
-        <div className="flex flex-wrap justify-end gap-2 border-t border-[#E5E9F0] bg-[#F8FAFC] px-5 py-3.5">
+        <div className="flex justify-end border-t border-[#E5E9F0] bg-[#F8FAFC] px-5 py-3.5">
           <button
+            ref={closeRef}
             type="button"
-            onClick={onCancel}
-            disabled={busy}
-            className="inline-flex min-h-[42px] items-center justify-center rounded-lg border border-[#CBD5E1] bg-white px-4 text-sm font-semibold text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-60"
+            onClick={onClose}
+            className="inline-flex min-h-[42px] items-center justify-center rounded-lg border border-[#CBD5E1] bg-white px-5 text-sm font-semibold text-[#0F172A] hover:bg-[#F1F5F9]"
           >
-            Cancel
-          </button>
-          <button
-            ref={confirmRef}
-            type="button"
-            onClick={onConfirm}
-            disabled={busy}
-            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg bg-[#15803D] px-4 text-sm font-semibold text-white hover:bg-[#166534] disabled:opacity-60"
-          >
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <CheckCircle2 className="h-4 w-4" aria-hidden />} Confirm Vehicle Is At My Lot — Publish
+            Close
           </button>
         </div>
       </div>

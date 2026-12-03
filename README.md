@@ -197,8 +197,12 @@ the same file and route changes are in `peerless-autos-frontend/frontend`).
 Every public page of the dealer websites (`frontend`) carries a small tracker (`frontend/lib/activity-tracker.ts`,
 added to the page `<head>` by `finishHtml` in `app/[[...path]]/route.ts`; portal previews and framed pages are never
 tracked). It keeps an anonymous visitor id (`vis_<uuid>`, localStorage + first-party cookie `pa_vid`, 365 days) and
-sends page views, vehicle page views, scroll depth (25/50/75/100 %), visible time on page, WhatsApp / call clicks and
-form starts to `POST /api/track` (batched every 9 s, `sendBeacon` when the tab is hidden or closed).
+sends page views, vehicle page views, scroll depth (25/50/75/100 %), visible time on page, WhatsApp / call clicks,
+"Get Directions" clicks and form starts to `POST /api/track` (batched every 9 s, `sendBeacon` when the tab is hidden or closed).
+* Get Directions (`GET_DIRECTIONS`): any link to Google / Apple Maps, Waze, Bing, OpenStreetMap or `geo:`, plus any link or
+  button labelled "Directions" / "Get directions" (or marked `data-pa-directions`, optional `data-destination="…"`), on
+  every design — contact page, header, footer, location blocks, vehicle pages. Stored with the vehicle being viewed and
+  `VisitorActivity.detail` = map app + destination when the link carries one. Navigation is never blocked.
 
 * Backend: `POST /public/track` (dealership from the site host or `dealerSlug`; unknown sites ignored; bots skipped;
   rate-limited) → table `VisitorActivity`. `api/lead.php` sends the visitor id with every inquiry; the lead gets
@@ -206,10 +210,16 @@ form starts to `POST /api/track` (batched every 9 s, `sendBeacon` when the tab i
 * Dealership Portal › Leads: intent badges (Hot lead / Repeat visitor / Viewed X cars) and, in the inquiry drawer,
   "Website Activity & Journey" (`GET /dealer/leads/:id/activity`). Intent score: `backend/src/activity/activity.util.ts`.
 * Platform Admin › Visitor Intelligence (`/platform/visitors`): KPIs, per-dealership breakdown, top viewed vehicles and
-  a live activity stream (`GET /platform/visitors/overview`, `GET /platform/visitors/feed`).
+  a live activity stream (`GET /platform/visitors/overview`, `GET /platform/visitors/feed`). The KPI cards are clickable:
+  each sets the matching stream filter (event type / lead filter / time range), scrolls to the stream and shows a
+  "Filtered by …" bar with Reset filters; Conversion rate jumps to the Dealership breakdown. Feed filters:
+  `eventType` = one type, a comma list (`WHATSAPP_CLICK,CALL_CLICK`) or a group (`CONTACT_CLICKS`, `LEAD_FORMS`);
+  `days` = 1 | 7 | 30 | 90.
 * City / region are stored only when a proxy in front already sends them (Cloudflare `cf-ipcity` / `cf-region` with
   "Add visitor location headers", Vercel, or Nginx GeoIP2 as `X-GeoIP-City` / `X-GeoIP-Region`). No IP address is stored.
 * Database: `cd backend && npx prisma db push` (additive: new table + `Lead.visitorId`), or run
   `backend/prisma/sql/2026-11-23_visitor_activity.sql` by hand. Then `npx prisma generate` (part of `npm run build`).
+  Get Directions destinations need the column `VisitorActivity.detail` (`npx prisma db push`, or
+  `backend/prisma/sql/2026-12-03_visitor_directions.sql`); until then the clicks are still stored, without the destination.
 * Optional: `VISITOR_ACTIVITY_DAYS=180` (backend .env, events older than this are deleted nightly),
   `VISITOR_TRACKING=off` (frontend .env.local, switches the tracker off on every website).

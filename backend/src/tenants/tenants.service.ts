@@ -215,6 +215,12 @@ export class TenantsService {
     const s = await this.prisma.tenantSettings.upsert({ where: { tenantId }, create: { tenantId }, update: {} });
     const out: Record<string, unknown> = { ...s };
     for (const k of SECRET_FIELDS) out[k] = { set: !!(s as Record<string, unknown>)[k] };
+    // FB Poster settings: the Marketplace AI key never leaves the server (FB Poster shows its own masked copy)
+    if (s.fbSettings && typeof s.fbSettings === 'object' && !Array.isArray(s.fbSettings)) {
+      const fb = { ...(s.fbSettings as Record<string, unknown>) };
+      if ('aiKey' in fb) fb.aiKey = fb.aiKey ? { set: true } : { set: false };
+      out.fbSettings = fb;
+    }
     return out;
   }
 

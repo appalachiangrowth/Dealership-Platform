@@ -4,7 +4,7 @@
  * Leads › inquiry drawer: "Website Activity & Journey" — what this customer did on the website before (and after)
  * sending the inquiry (backend GET /dealer/leads/:id/activity, filled by the website's activity tracker).
  */
-import { Car, Clock, Eye, FileText, Flame, Laptop, MapPin, MessageCircle, MousePointerClick, Phone, Repeat, ScrollText, Send, Smartphone } from 'lucide-react';
+import { Car, Clock, Eye, FileText, Flame, Laptop, MapPin, MessageCircle, MousePointerClick, Navigation, Phone, Repeat, ScrollText, Send, Smartphone } from 'lucide-react';
 import { useApi } from '@/lib/useApi';
 import { Badge, Spinner, cx } from './ui';
 import { dateTime } from '@/lib/format';
@@ -28,6 +28,8 @@ interface Summary extends LeadActivityBrief {
   whatsappClicks: number;
   callClicks: number;
   formStarts: number;
+  /** "Get directions" clicks (older backends leave it out) */
+  directionsClicks?: number;
   device: string | null;
   city: string | null;
   region: string | null;
@@ -93,6 +95,7 @@ const ICON: Record<string, React.ElementType> = {
   WHATSAPP_CLICK: MessageCircle,
   CALL_CLICK: Phone,
   FORM_START: FileText,
+  GET_DIRECTIONS: Navigation,
   LEAD_SUBMITTED: Send,
 };
 const TONE: Record<string, string> = {
@@ -100,6 +103,7 @@ const TONE: Record<string, string> = {
   WHATSAPP_CLICK: 'bg-emerald-100 text-emerald-700',
   CALL_CLICK: 'bg-emerald-100 text-emerald-700',
   FORM_START: 'bg-amber-100 text-amber-800',
+  GET_DIRECTIONS: 'bg-sky-100 text-sky-700',
   LEAD_SUBMITTED: 'bg-violet-100 text-violet-700',
 };
 
@@ -168,6 +172,12 @@ export function LeadJourney({ leadId }: { leadId: string }) {
               <span>
                 <MousePointerClick className="-mt-0.5 mr-1 inline h-3.5 w-3.5" />
                 {data.summary.whatsappClicks} WhatsApp · {data.summary.callClicks} call click{data.summary.callClicks === 1 ? '' : 's'}
+              </span>
+            )}
+            {!!data.summary.directionsClicks && (
+              <span>
+                <Navigation className="-mt-0.5 mr-1 inline h-3.5 w-3.5" />
+                Got directions{data.summary.directionsClicks > 1 ? ` ×${data.summary.directionsClicks}` : ''}
               </span>
             )}
             {(data.summary.city || data.summary.region) && (

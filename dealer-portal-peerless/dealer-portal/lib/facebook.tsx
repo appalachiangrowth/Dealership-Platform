@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api, API_URL, auth } from './api';
 
 /** FB Poster: one Facebook login per dealer user, running in a browser on the server. */
@@ -30,7 +30,7 @@ export type MpBatch = {
 };
 /**
  * Safety status (GET state → safety, or GET status): the 24 h safety pause, the next start of the safe queue and
- * today's budget (5 Marketplace listings + 5 Page posts per day). Times are ISO strings from the server's clock.
+ * the rolling 24-hour budget (5 Marketplace listings + 5 Page posts). Times are ISO strings from the server's clock.
  */
 export type FbSafety = {
   serverTime: string;
@@ -49,12 +49,15 @@ export type FbSafety = {
   pagePostsUsedToday: number;
   pagePostsQueued: number;
   pageLimit: number;
+  /** limit used up: when the oldest of the last 24 hours leaves the window (one more is free) */
+  marketplaceResetAt?: string | null;
+  pageResetAt?: string | null;
 };
 
 /** the safety pause is on (from the server's clock, corrected for this computer's clock) */
 export const fbPaused = (s: FbSafety | null | undefined) =>
   !!s?.cooldownUntil && new Date(s.cooldownUntil).getTime() - new Date(s.serverTime).getTime() > 0;
-/** what is still allowed today (queued ones already hold a place) */
+/** what is still allowed in the rolling 24 hours (queued ones already hold a place) */
 export const fbLeft = (s: FbSafety | null | undefined) => ({
   mp: s ? Math.max(0, s.marketplaceLimit - s.marketplaceUsedToday - s.marketplaceQueued) : 5,
   page: s ? Math.max(0, s.pageLimit - s.pagePostsUsedToday - s.pagePostsQueued) : 5,
@@ -108,6 +111,135 @@ export function fbState<T = FbState & { logs: FbLog[] }>(query = ''): Promise<T>
 export const fbBusy = (s: Partial<FbState> | null | undefined) =>
   !!s && (!!s.busy || s.job?.status === 'running' || !!s.postQueue?.length || !!s.mp?.active || !!s.mp?.queue?.length || !!s.mp?.running || !!(s.mp?.batch && !s.mp.batch.finishedAt));
 
+/* ───────────────────────── one shared status poll for the whole portal ─────────────────────────
+ * The bar at the top of every page, the "Post to Facebook" popup and the FB Poster pages all need the same status.
+ * One poller serves them all:
+ *   - inside FB Poster the FbProvider already asks for the status with its log lines; it feeds this store, and the
+ *     store does not ask on its own while it does;
+ *   - elsewhere the store asks with ?peek=1 (status only, never keeps an idle Facebook browser awake):
+ *     every 3 s right after something was started (15 s) or while a popup follows a post, 10 s while something runs,
+ *     60 s otherwise; nothing while the tab is hidden;
+ *   - listeners are only called when the status really changed (the server's clock is left out of the comparison).
+ */
+type Listener = (s: FbState) => void;
+const live = {
+  snap: null as FbState | null,
+  sig: '',
+  listeners: new Set<Listener>(),
+  fast: 0, // subscribers that follow a run closely (popup)
+  fastUntil: 0,
+  provider: null as null | (() => Promise<void>),
+  providerAt: 0,
+  timer: null as ReturnType<typeof setTimeout> | null,
+  off: false, // 401 / 403 / 404: FB Poster not available for this login
+  started: false,
+};
+const sigOf = (s: unknown) => JSON.stringify(s, (k, v) => (k === 'serverTime' ? undefined : v));
+
+/** a new status (from the store's own poll or from FbProvider): listeners run only when something changed */
+function publish(s: FbState) {
+  const sig = sigOf(s);
+  if (sig === live.sig) return;
+  live.sig = sig;
+  live.snap = s;
+  for (const fn of [...live.listeners]) {
+    try {
+      fn(s);
+    } catch {
+      /* one bad listener never stops the others */
+    }
+  }
+}
+
+async function pollOnce(): Promise<FbState | null> {
+  if (live.off) return null;
+  // FB Poster is open and its provider asked a moment ago: use that answer
+  if (live.provider && Date.now() - live.providerAt < 2500 && live.snap) return live.snap;
+  if (live.provider) {
+    await live.provider().catch(() => undefined);
+    return live.snap;
+  }
+  try {
+    const s = await fbState<FbState & { logs?: FbLog[] }>('?peek=1');
+    const { logs: _l, ...rest } = s;
+    void _l;
+    publish(rest as FbState);
+    return live.snap;
+  } catch (e) {
+    const st = (e as { status?: number }).status;
+    if (st === 401 || st === 403 || st === 404) live.off = true;
+    return null;
+  }
+}
+
+function schedule() {
+  if (live.timer) clearTimeout(live.timer);
+  live.timer = null;
+  if (!live.listeners.size || live.off || typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+  const s = live.snap;
+  const ms = Date.now() < live.fastUntil || (live.fast > 0 && fbBusy(s)) ? 3000 : fbBusy(s) ? (live.provider ? 3000 : 10000) : live.provider ? 15000 : 60000;
+  live.timer = setTimeout(() => {
+    void pollOnce().finally(schedule);
+  }, ms);
+}
+
+function startLive() {
+  if (live.started || typeof window === 'undefined') return;
+  live.started = true;
+  // the popup / FB Poster announce a new post: follow it closely for a moment
+  window.addEventListener('fb-activity', () => {
+    live.fastUntil = Date.now() + 15000;
+    void pollOnce().finally(schedule);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void pollOnce().finally(schedule);
+    else if (live.timer) {
+      clearTimeout(live.timer);
+      live.timer = null;
+    }
+  });
+}
+
+/** the shared status: ask now (several callers at the same moment share one request) */
+export const fbLive = {
+  refresh: () => pollOnce().finally(schedule),
+  current: () => live.snap,
+  subscribe(fn: Listener): () => void {
+    startLive();
+    live.listeners.add(fn);
+    if (live.snap) fn(live.snap);
+    if (live.listeners.size === 1 || !live.snap) void pollOnce().finally(schedule);
+    return () => {
+      live.listeners.delete(fn);
+      if (!live.listeners.size && live.timer) {
+        clearTimeout(live.timer);
+        live.timer = null;
+      }
+    };
+  },
+  /** follow closely (every 3 s while something runs) until the returned function is called */
+  follow(): () => void {
+    live.fast++;
+    schedule();
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      live.fast = Math.max(0, live.fast - 1);
+    };
+  },
+};
+
+/** the shared status as React state (null until the first answer); enabled=false: not asked at all */
+export function useFbLive(enabled = true): FbState | null {
+  const [s, setS] = useState<FbState | null>(() => (enabled ? live.snap : null));
+  useEffect(() => {
+    if (!enabled) return;
+    return fbLive.subscribe(setS);
+  }, [enabled]);
+  return enabled ? s : null;
+}
+
 const FbCtx = createContext<Ctx>({ state: null, logs: [], error: '', refresh: async () => {}, viewOpen: false, setViewOpen: () => {} });
 export const useFb = () => useContext(FbCtx);
 
@@ -119,6 +251,7 @@ export function FbProvider({ children }: { children: React.ReactNode }) {
   const logSeq = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = useRef(true);
+  const sig = useRef('');
 
   const busyRef = useRef(false);
   const refresh = useCallback(async () => {
@@ -134,8 +267,15 @@ export function FbProvider({ children }: { children: React.ReactNode }) {
       logSeq.current = s.logSeq;
       const { logs: _l, ...rest } = s;
       void _l;
-      setState(rest);
-      setError('');
+      live.providerAt = Date.now();
+      publish(rest); // the bar at the top and an open popup use this answer too (no second request)
+      // unchanged status: no re-render of FB Poster
+      const next = sigOf(rest);
+      if (next !== sig.current) {
+        sig.current = next;
+        setState(rest);
+      }
+      setError((e) => (e ? '' : e));
     } catch (e) {
       if (alive.current) setError((e as Error).message);
     }
@@ -146,6 +286,7 @@ export function FbProvider({ children }: { children: React.ReactNode }) {
   viewRef.current = viewOpen;
   useEffect(() => {
     alive.current = true;
+    live.provider = refresh; // the shared store uses this poll while FB Poster is open
     const schedule = () => {
       if (timer.current) clearTimeout(timer.current);
       timer.current = null;
@@ -163,16 +304,29 @@ export function FbProvider({ children }: { children: React.ReactNode }) {
         timer.current = null;
       }
     };
+    const onActivity = () => void loop();
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('fb-activity', onActivity);
     void loop();
     return () => {
       alive.current = false;
+      if (live.provider === refresh) live.provider = null;
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('fb-activity', onActivity);
       if (timer.current) clearTimeout(timer.current);
     };
   }, [refresh]);
 
-  return <FbCtx.Provider value={{ state, logs, error, refresh, viewOpen, setViewOpen }}>{children}</FbCtx.Provider>;
+  // one object per real change (consumers do not re-render on every poll)
+  const value = useMemo(() => ({ state, logs, error, refresh, viewOpen, setViewOpen }), [state, logs, error, refresh, viewOpen]);
+  return <FbCtx.Provider value={value}>{children}</FbCtx.Provider>;
+}
+
+/** where the portal lives (sub-path builds: /admin) — the part of the address before /dealer */
+function basePath() {
+  if (typeof window === 'undefined') return '';
+  const i = window.location.pathname.indexOf('/dealer');
+  return i > 0 ? window.location.pathname.slice(0, i) : '';
 }
 
 /** fetch with the login token (for pictures: live view frames, problem screenshots) */
@@ -182,7 +336,14 @@ export async function fbFetch(path: string, init: RequestInit = {}) {
   if (token) headers.Authorization = `Bearer ${token}`;
   const tenant = auth.supportTenant();
   if (tenant) headers['X-Tenant-Id'] = tenant;
-  return fetch(API_URL + path, { ...init, headers, cache: 'no-store' });
+  const res = await fetch(API_URL + path, { ...init, headers, cache: 'no-store' });
+  // the login ran out: same as every other call — sign out and go to the login page
+  if (res.status === 401 && typeof window !== 'undefined') {
+    auth.clear(); // removes dp_token (and the support-mode dealership)
+    const login = `${basePath()}/login`;
+    if (!window.location.pathname.startsWith(login)) window.location.href = login;
+  }
+  return res;
 }
 
 /**

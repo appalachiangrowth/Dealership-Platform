@@ -3,10 +3,29 @@
  */
 
 /** events the storefront tracker may send */
-export const CLIENT_EVENTS = ['PAGE_VIEW', 'VIEW_VDP', 'SCROLL_DEPTH', 'TIME_SPENT', 'WHATSAPP_CLICK', 'CALL_CLICK', 'FORM_START'] as const;
+export const CLIENT_EVENTS = ['PAGE_VIEW', 'VIEW_VDP', 'SCROLL_DEPTH', 'TIME_SPENT', 'WHATSAPP_CLICK', 'CALL_CLICK', 'FORM_START', 'GET_DIRECTIONS'] as const;
 /** every event type (LEAD_SUBMITTED is only written by the server, when an inquiry is saved) */
 export const EVENT_TYPES = [...CLIENT_EVENTS, 'LEAD_SUBMITTED'] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
+
+/**
+ * Event-type filter of the Platform Admin stream: one type, a comma-separated list
+ * ("WHATSAPP_CLICK,CALL_CLICK") or a group name. Unknown names are dropped; an empty result = no filter.
+ */
+export const EVENT_GROUPS: Record<string, EventType[]> = {
+  CONTACT_CLICKS: ['WHATSAPP_CLICK', 'CALL_CLICK'],
+  LEAD_FORMS: ['FORM_START', 'LEAD_SUBMITTED'],
+};
+export function parseEventTypes(v: unknown): EventType[] {
+  const out = new Set<EventType>();
+  for (const raw of String(v ?? '').toUpperCase().split(',')) {
+    const k = raw.trim();
+    if (!k) continue;
+    if (EVENT_GROUPS[k]) EVENT_GROUPS[k].forEach((x) => out.add(x));
+    else if ((EVENT_TYPES as readonly string[]).includes(k)) out.add(k as EventType);
+  }
+  return [...out];
+}
 
 /** anonymous browser id made by the tracker: vis_<uuid> (other simple ids are accepted too) */
 export const VISITOR_ID = /^[A-Za-z0-9_-]{8,80}$/;
@@ -56,6 +75,7 @@ export interface ActivitySummary {
   whatsappClicks: number;
   callClicks: number;
   formStarts: number;
+  directionsClicks: number;
   device: string | null;
   city: string | null;
   region: string | null;
@@ -70,6 +90,7 @@ export interface ActivitySummary {
  * Intent score (0–100 points):
  *   vehicle pages viewed      4 each (max 20)       · distinct vehicles      3 each (max 15)
  *   WhatsApp / call clicks   12 each (max 24)       · forms started          4 (once)
+ *   asked for directions      8 (once)
  *   repeat visitor (2+ visits on separate sessions) 15
  *   time on site ≥ 2 min 5 · ≥ 5 min 10              · read a page to 75 %+   5 · to 100 % 7
  *   HOT ≥ 45 · WARM ≥ 20 · otherwise COLD
@@ -80,6 +101,7 @@ export function intentScore(s: Omit<ActivitySummary, 'score' | 'intentScore'>): 
   p += Math.min(15, s.vehiclesViewed * 3);
   p += Math.min(24, (s.whatsappClicks + s.callClicks) * 12);
   if (s.formStarts > 0) p += 4;
+  if (s.directionsClicks > 0) p += 8;
   if (s.isRepeatVisitor) p += 15;
   p += s.totalTimeSec >= 300 ? 10 : s.totalTimeSec >= 120 ? 5 : 0;
   p += s.maxScrollDepth >= 100 ? 7 : s.maxScrollDepth >= 75 ? 5 : 0;
@@ -91,7 +113,7 @@ export function intentScore(s: Omit<ActivitySummary, 'score' | 'intentScore'>): 
 export function summarize(rows: ActivityRow[]): ActivitySummary {
   const list = [...rows].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
   const vehicles = new Set<string>();
-  let totalViews = 0, vdpViews = 0, maxScrollDepth = 0, totalTimeSec = 0, whatsappClicks = 0, callClicks = 0, formStarts = 0, sessions = 0;
+  let totalViews = 0, vdpViews = 0, maxScrollDepth = 0, totalTimeSec = 0, whatsappClicks = 0, callClicks = 0, formStarts = 0, directionsClicks = 0, sessions = 0;
   let last = 0;
   let device: string | null = null, city: string | null = null, region: string | null = null;
   for (const r of list) {
@@ -122,6 +144,9 @@ export function summarize(rows: ActivityRow[]): ActivitySummary {
       case 'FORM_START':
         formStarts++;
         break;
+      case 'GET_DIRECTIONS':
+        directionsClicks++;
+        break;
     }
     if (r.deviceType) device = r.deviceType;
     if (r.city) city = r.city;
@@ -129,7 +154,7 @@ export function summarize(rows: ActivityRow[]): ActivitySummary {
   }
   const base = {
     totalViews, vdpViews, vehiclesViewed: vehicles.size, maxScrollDepth, totalTimeSec, sessions, isRepeatVisitor: sessions >= 2,
-    whatsappClicks, callClicks, formStarts, device, city, region,
+    whatsappClicks, callClicks, formStarts, directionsClicks, device, city, region,
     firstSeen: list.length ? list[0].createdAt.toISOString() : null,
     lastSeen: list.length ? list[list.length - 1].createdAt.toISOString() : null,
   };
@@ -201,6 +226,9 @@ export function timeline(rows: ActivityRow[]): TimelineItem[] {
         break;
       case 'FORM_START':
         out.push(item('Started filling in a form'));
+        break;
+      case 'GET_DIRECTIONS':
+        out.push(item(`Got directions to the dealership${r.vehicleTitle ? ` (while viewing ${r.vehicleTitle})` : ''}`));
         break;
       case 'LEAD_SUBMITTED':
         out.push(item(`Submitted an inquiry${r.vehicleTitle ? ` about ${r.vehicleTitle}` : ''}`));

@@ -3,7 +3,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { TenantsService } from '../tenants/tenants.service.js';
 import { clean, rateLimit } from '../common/util.js';
 import { Prisma } from '../generated/prisma/client.js';
-import { CLIENT_EVENTS, EVENT_TYPES, clampInt, cleanVisitorId, deviceOf, isBot, summarize, timeline, type ActivityRow, type ActivitySummary } from './activity.util.js';
+import { CLIENT_EVENTS, clampInt, parseEventTypes, cleanVisitorId, deviceOf, isBot, summarize, timeline, type ActivityRow, type ActivitySummary } from './activity.util.js';
 
 /** one event as the storefront tracker sends it */
 export interface TrackEventInput {
@@ -15,6 +15,8 @@ export interface TrackEventInput {
   path?: string;
   scrollDepth?: number;
   durationSec?: number;
+  /** GET_DIRECTIONS: map app + destination, e.g. "Google Maps · 123 Main St" */
+  detail?: string;
 }
 
 export interface TrackInput extends TrackEventInput {
@@ -37,6 +39,9 @@ const HOST_TTL = 60_000;
 /** visitor activity older than this is deleted every night (VISITOR_ACTIVITY_DAYS, default 180) */
 const KEEP_DAYS = Math.max(7, Number(process.env.VISITOR_ACTIVITY_DAYS) || 180);
 
+/** stream filter: ?days= → events of the last N days (empty = any time) */
+const FEED_DAYS = [1, 7, 30, 90];
+
 const ROW_SELECT = {
   eventType: true, vehicleId: true, vehicleTitle: true, pagePath: true, scrollDepth: true, durationSec: true, deviceType: true, city: true, region: true, createdAt: true,
 } as const;
@@ -47,6 +52,12 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
   /** host → dealership id (null = unknown site), kept a minute: the tracker calls often */
   private hosts = new Map<string, { at: number; id: string | null }>();
   private timer: NodeJS.Timeout | null = null;
+  /**
+   * VisitorActivity.detail exists (npx prisma db push, or prisma/sql/2026-12-03_visitor_directions.sql)? Until it does,
+   * events are stored and listed without it, so tracking never breaks on a database that has not been updated yet.
+   * A "no" is checked again after 5 minutes.
+   */
+  private detailCol: { at: number; ok: Promise<boolean> } | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -70,6 +81,20 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     } catch (e) {
       this.log.warn(`Prune failed: ${(e as Error).message}`);
     }
+  }
+
+  private hasDetail(): Promise<boolean> {
+    const c = this.detailCol;
+    if (c && Date.now() - c.at < 5 * 60_000) return c.ok;
+    const ok = this.prisma
+      .$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM information_schema.columns WHERE table_name = 'VisitorActivity' AND column_name = 'detail'`
+      .then((r) => (r[0]?.n ?? 0) > 0)
+      .catch(() => false);
+    this.detailCol = { at: Date.now(), ok };
+    void ok.then((yes) => {
+      if (yes) this.detailCol = { at: Infinity, ok };
+    });
+    return ok;
   }
 
   /** the dealership of a website host, or of the dealer slug the tracker sent (null = unknown / suspended: ignored) */
@@ -108,6 +133,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         pagePath: clean(e?.pagePath || e?.path, 300) || null,
         scrollDepth: clampInt(e?.scrollDepth, 0, 100),
         durationSec: clampInt(e?.durationSec, 0, 6 * 3600),
+        detail: clean(e?.detail, 200) || null,
       }))
       .filter((e) => allowed.has(e.eventType));
     if (!events.length) return { ok: true, stored: 0 };
@@ -131,6 +157,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const device = deviceOf(ua);
     const city = clean(m.city, 80) || null;
     const region = clean(m.region, 80) || null;
+    const withDetail = events.some((e) => e.detail) && (await this.hasDetail());
     const data: Prisma.VisitorActivityCreateManyInput[] = events.map((e) => {
       const v = e.vehicleId ? byRef.get(e.vehicleId) : undefined;
       return {
@@ -138,6 +165,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         vehicleId: v?.id ?? e.vehicleId, vehicleTitle: v?.title || e.vehicleTitle,
         pagePath: e.pagePath, scrollDepth: e.scrollDepth, durationSec: e.durationSec,
         city, region, userAgent: ua || null, deviceType: device,
+        ...(withDetail && e.detail ? { detail: e.detail } : {}),
       };
     });
     await this.prisma.visitorActivity.createMany({ data });
@@ -205,23 +233,31 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
 
   /* ───────────────────────── Platform Admin ───────────────────────── */
 
-  private feedWhere(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string }) {
+  /**
+   * Stream filters. eventType: one type, a comma list ("WHATSAPP_CLICK,CALL_CLICK") or a group (CONTACT_CLICKS,
+   * LEAD_FORMS); days: 1 | 7 | 30 | 90 = only the last N days (anything else = any time).
+   */
+  private feedWhere(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string }) {
     const where: Prisma.VisitorActivityWhereInput = {};
     if (q.tenantId) where.tenantId = clean(q.tenantId, 40);
     // one visitor's own stream (an unknown / malformed id matches nothing rather than everything)
     if (q.visitorId !== undefined && q.visitorId !== '') where.visitorId = cleanVisitorId(q.visitorId) || '__none__';
-    const et = clean(q.eventType, 32).toUpperCase();
-    if ((EVENT_TYPES as readonly string[]).includes(et)) where.eventType = et;
+    const types = parseEventTypes(clean(q.eventType, 200));
+    if (types.length === 1) where.eventType = types[0];
+    else if (types.length > 1) where.eventType = { in: types };
+    const days = Number(q.days);
+    if (FEED_DAYS.includes(days)) where.createdAt = { gte: new Date(Date.now() - days * 86400_000) };
     if (q.linked === 'lead') where.leadId = { not: null };
     if (q.linked === 'anonymous') where.leadId = null;
     return where;
   }
 
   /** GET /platform/visitors/feed — live activity stream across all dealerships */
-  async feed(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; page?: string; pageSize?: string }) {
+  async feed(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string; page?: string; pageSize?: string }) {
     const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
     const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '25', 10) || 25));
     const where = this.feedWhere(q);
+    const withDetail = await this.hasDetail();
     const [items, total] = await Promise.all([
       this.prisma.visitorActivity.findMany({
         where,
@@ -231,6 +267,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         select: {
           id: true, tenantId: true, visitorId: true, leadId: true, eventType: true, vehicleId: true, vehicleTitle: true, pagePath: true,
           scrollDepth: true, durationSec: true, city: true, region: true, deviceType: true, createdAt: true,
+          ...(withDetail ? { detail: true } : {}),
           tenant: { select: { name: true } },
           lead: { select: { id: true, name: true } },
         },
@@ -337,7 +374,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         this.prisma.visitorActivity.count({ where: { ...tw, createdAt: { gte: since(7) } } }),
         this.prisma.visitorActivity.count({ where: { ...tw, createdAt: { gte: since(30) } } }),
       ]),
-      this.prisma.$queryRaw<{ h24: number; d7: number; d30: number; in_range: number; vdp: number; whatsapp: number; calls: number }[]>`
+      this.prisma.$queryRaw<{ h24: number; d7: number; d30: number; in_range: number; vdp: number; whatsapp: number; calls: number; directions: number }[]>`
         SELECT
           COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${since(1)})::int AS h24,
           COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${since(7)})::int AS d7,
@@ -345,15 +382,17 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
           COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${range})::int AS in_range,
           COUNT(*) FILTER (WHERE "eventType" = 'VIEW_VDP' AND "createdAt" >= ${range})::int AS vdp,
           COUNT(*) FILTER (WHERE "eventType" = 'WHATSAPP_CLICK' AND "createdAt" >= ${range})::int AS whatsapp,
-          COUNT(*) FILTER (WHERE "eventType" = 'CALL_CLICK' AND "createdAt" >= ${range})::int AS calls
+          COUNT(*) FILTER (WHERE "eventType" = 'CALL_CLICK' AND "createdAt" >= ${range})::int AS calls,
+          COUNT(*) FILTER (WHERE "eventType" = 'GET_DIRECTIONS' AND "createdAt" >= ${range})::int AS directions
         FROM "VisitorActivity"
         WHERE "createdAt" >= ${since(Math.max(30, days))} ${t}`,
-      this.prisma.$queryRaw<{ tenantId: string; visitors: number; views: number; vdp: number; contacts: number; lastActive: Date }[]>`
+      this.prisma.$queryRaw<{ tenantId: string; visitors: number; views: number; vdp: number; contacts: number; directions: number; lastActive: Date }[]>`
         SELECT "tenantId",
           COUNT(DISTINCT "visitorId")::int AS visitors,
           COUNT(*) FILTER (WHERE "eventType" IN ('PAGE_VIEW', 'VIEW_VDP'))::int AS views,
           COUNT(*) FILTER (WHERE "eventType" = 'VIEW_VDP')::int AS vdp,
           COUNT(*) FILTER (WHERE "eventType" IN ('WHATSAPP_CLICK', 'CALL_CLICK'))::int AS contacts,
+          COUNT(*) FILTER (WHERE "eventType" = 'GET_DIRECTIONS')::int AS directions,
           MAX("createdAt") AS "lastActive"
         FROM "VisitorActivity"
         WHERE "createdAt" >= ${range} ${t}
@@ -371,7 +410,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
       this.feed({ tenantId, eventType: q.eventType, page: '1', pageSize: '25' }),
     ]);
 
-    const v = visitors[0] || { h24: 0, d7: 0, d30: 0, in_range: 0, vdp: 0, whatsapp: 0, calls: 0 };
+    const v = visitors[0] || { h24: 0, d7: 0, d30: 0, in_range: 0, vdp: 0, whatsapp: 0, calls: 0, directions: 0 };
     const names = new Map(tenants.map((x) => [x.id, x.name]));
     const leadsOf = new Map(leadsByDealer.map((x) => [x.tenantId, x._count._all]));
     const idOf = new Map(identified.map((x) => [x.tenantId, x._count._all]));
@@ -382,13 +421,13 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const dealers = [
       ...perDealer.map((d) => ({
         tenantId: d.tenantId, dealerSlug: d.tenantId, name: names.get(d.tenantId) || d.tenantId,
-        visitors: d.visitors, views: d.views, vdpViews: d.vdp, contactClicks: d.contacts,
+        visitors: d.visitors, views: d.views, vdpViews: d.vdp, contactClicks: d.contacts, directionsClicks: d.directions,
         leads: leadsOf.get(d.tenantId) || 0, identifiedLeads: idOf.get(d.tenantId) || 0,
         conversion: pct(idOf.get(d.tenantId) || 0, d.visitors), lastActive: d.lastActive,
       })),
       // dealerships with inquiries but no tracked visits in the period (e.g. tracker not live yet)
       ...[...leadsOf.keys()].filter((id) => !seen.has(id)).map((id) => ({
-        tenantId: id, dealerSlug: id, name: names.get(id) || id, visitors: 0, views: 0, vdpViews: 0, contactClicks: 0,
+        tenantId: id, dealerSlug: id, name: names.get(id) || id, visitors: 0, views: 0, vdpViews: 0, contactClicks: 0, directionsClicks: 0,
         leads: leadsOf.get(id) || 0, identifiedLeads: idOf.get(id) || 0, conversion: 0, lastActive: null as Date | null,
       })),
     ].sort((a, b) => b.visitors - a.visitors || b.leads - a.leads);
@@ -402,6 +441,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         vdpViews: v.vdp,
         whatsappClicks: v.whatsapp,
         callClicks: v.calls,
+        directionsClicks: v.directions,
         identifiedLeads,
         conversionRate: pct(identifiedLeads, v.in_range),
       },

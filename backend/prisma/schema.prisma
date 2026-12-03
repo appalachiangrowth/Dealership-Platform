@@ -258,6 +258,7 @@ model Tenant {
   fbPostRuns         FbPostRun[]
   fbVinPosts         FbVinPost[]
   fbQueueJobs        FbQueueJob[]
+  fbPostAttempts     FbPostAttempt[]
   sitePages          SitePage[]
   siteMenu           SiteMenu?
   siteFooter         SiteFooter?
@@ -460,6 +461,8 @@ model Vehicle {
   @@unique([tenantId, slug])
   @@index([tenantId, status])
   @@index([tenantId, vin])
+  /// cross-dealer VIN check (Facebook layer 2): VINs are stored normalised (upper case, no spaces / dashes)
+  @@index([vin])
   @@index([tenantId, featured])
   @@index([tenantId, createdAt]) // inventory list "newest first"
 }
@@ -564,6 +567,8 @@ model VisitorActivity {
   /// 0–100
   scrollDepth  Int?
   durationSec  Int?
+  /// GET_DIRECTIONS: map app + destination ("Google Maps · 123 Main St"), when the link carries one
+  detail       String?
   city         String?
   region       String?
   userAgent    String?
@@ -773,6 +778,8 @@ model FbAccount {
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@unique([tenantId, userKey])
+  /// the queue worker: cooldowns that have ended
+  @@index([cooldownUntil])
 }
 
 /// Saved sets of groups (old collections.json), per Facebook login
@@ -829,6 +836,8 @@ model FbListing {
   vehicle Vehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, status])
+  /// Facebook-flagged cars still locked (retryAfter in the future), read on every Marketplace publish
+  @@index([tenantId, retryAfter])
 }
 
 /**
@@ -863,7 +872,7 @@ model FbQueueJob {
   tenantId   String
   userKey    String
   vehicleId  String
-  /// publish | update | sold | delete | verify
+  /// publish | update | sold | delete | verify | page_post (a Page / profile post: opts holds the post)
   action     String    @default("publish")
   /// { price } for update
   opts       Json      @default("{}")
@@ -873,11 +882,37 @@ model FbQueueJob {
   createdAt  DateTime  @default(now())
   startedAt  DateTime?
   finishedAt DateTime?
+  /// set when the job starts: a job still PROCESSING after this is failed by the watchdog (frees the login's queue)
+  deadlineAt DateTime?
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([status, createdAt])
   @@index([tenantId, userKey, status])
+  @@index([status, deadlineAt])
+  /// "is this vehicle already in the queue?" (also: partial UNIQUE index on (tenantId, vehicleId) for PENDING /
+  /// PROCESSING jobs — in prisma/sql/2026-12-03_fb_strict.sql, Prisma cannot describe partial indexes)
+  @@index([tenantId, vehicleId, status])
+  /// the portal's queue view (last 24 hours of one login)
+  @@index([tenantId, userKey, createdAt])
+}
+
+/// One Marketplace listing / Page post started (counted for the rolling 24-hour safety limit of 5 each).
+/// Written in the same transaction that checks the limit, so two posts can never take the last slot.
+model FbPostAttempt {
+  id        String   @id @default(uuid())
+  tenantId  String
+  userKey   String
+  /// mp | page
+  kind      String
+  /// the queue job (mp) or post run (page) it belongs to
+  ref       String   @default("")
+  createdAt DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, userKey, kind, createdAt])
+  @@index([createdAt])
 }
 
 /// One "Start posting" run to groups / Pages

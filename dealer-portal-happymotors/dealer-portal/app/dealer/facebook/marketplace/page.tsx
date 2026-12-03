@@ -9,7 +9,7 @@ import { fb, fbLeft, useFb, type FbSafety } from '@/lib/facebook';
 import { Badge, Button, Card, Drawer, Empty, Field, Input, Modal, Select, Textarea, Toggle, cx, ErrorBox, Loading } from '@/components/ui';
 import { useToast } from '@/components/toast';
 import { FbActivity } from '@/components/fb/FbChrome';
-import { CrossDealerVinModal, MpListingStatus, crossDealerOf, fbBlockReason, publishErrors, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
+import { CrossDealerVinModal, MpListingStatus, crossDealerOf, fbBlockReason, publishErrors, safeHttps, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type Listing = {
   status: string; url: string; fbId: string; postedPrice: number | null; error: string; publishedAt: string | null; checkedAt: string | null;
@@ -60,25 +60,37 @@ export default function MarketplacePage() {
   const [paste, setPaste] = useState<V | null>(null);
   const [priceFor, setPriceFor] = useState<V | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // VIN in stock at another dealership: waits for "Confirm Vehicle Is At My Lot"
+  // VIN active at another dealership: hard block, the dealer can only close the notice
   const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
 
-  // keep the list fresh while something is happening
+  // keep the list fresh while something is happening — without re-reading the whole inventory every few seconds:
+  // the live status (already polled by the FB Poster bar) says when a car changes state; the list is read again
+  // only then (shortly after), plus once a minute as a safety net, and once when the run is over
   const mpBusy = !!(state?.mp.running || state?.mp.active || state?.mp.queue.length);
+  const batchSig = (state?.mp.batch?.items || []).map((it) => `${it.id}:${it.status}`).join('|') + `#${state?.mp.active ? 1 : 0}`;
   const wasBusy = useRef(false);
+  const lastSig = useRef('');
   useEffect(() => {
     if (!mpBusy) {
       // finished: one last refresh
       if (wasBusy.current) void reload();
       wasBusy.current = false;
+      lastSig.current = '';
       return;
     }
     wasBusy.current = true;
-    // every 5 s while the batch runs; skipped while the tab is hidden
+    if (batchSig === lastSig.current) return;
+    lastSig.current = batchSig;
+    const t = setTimeout(() => {
+      if (document.visibilityState === 'visible') void reload();
+    }, 1200);
+    return () => clearTimeout(t);
+  }, [mpBusy, batchSig, reload]);
+  useEffect(() => {
+    if (!mpBusy) return;
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') void reload();
-    }, 5000);
-    void reload();
+    }, 60_000);
     return () => clearInterval(t);
   }, [mpBusy, reload]);
 
@@ -101,6 +113,11 @@ export default function MarketplacePage() {
       return true;
     });
   }, [data, q, filter]);
+  // large inventories: the table shows 50 rows at a time (filters / search / select-all still cover the whole list)
+  const PAGE = 50;
+  const [shown, setShown] = useState(PAGE);
+  useEffect(() => setShown(PAGE), [q, filter]);
+  const visible = useMemo(() => list.slice(0, shown), [list, shown]);
 
   const act = async (what: string, fn: () => Promise<unknown>, ok?: string) => {
     setBusy(what);
@@ -115,15 +132,15 @@ export default function MarketplacePage() {
     }
   };
 
-  const publish = (ids: string[], confirmVinOwnership = false) =>
+  const publish = (ids: string[]) =>
     act('publish', async () => {
-      const r = await fb.post<MpPublishResult>('mp/publish', { ids, confirmVinOwnership });
+      const r = await fb.post<MpPublishResult>('mp/publish', { ids });
       if (r.queued) {
         toast.ok(`${r.queued} vehicle${r.queued === 1 ? '' : 's'} queued for Marketplace.${data?.autoPublish === 'off' ? ' Open "Show browser" to press Publish.' : ''}`);
         setSel(new Set());
       }
       for (const x of publishErrors(r).slice(0, 4)) toast.error(x.error);
-      // CROSS_DEALER_ACTIVE_VIN: ask before publishing these
+      // CROSS_DEALER_ACTIVE_VIN: these cars were not queued (hard block) — show who has them and how to reach them
       setCross(crossDealerOf(r));
     });
 
@@ -160,7 +177,7 @@ export default function MarketplacePage() {
               </option>
             ))}
           </Select>
-          <span title={blocked || (overSel ? `Only ${mpLeft} listing${mpLeft === 1 ? '' : 's'} left today: the first ${mpLeft} selected are queued.` : '')} className="inline-flex">
+          <span title={blocked || (overSel ? `Only ${mpLeft} listing${mpLeft === 1 ? '' : 's'} left in the last 24 hours: the first ${mpLeft} selected are queued.` : '')} className="inline-flex">
             <Button variant="success" disabled={!sel.size || !!blocked} loading={busy === 'publish'} onClick={() => publish([...sel])}>
               <Store className="h-4 w-4" /> Post to Marketplace{sel.size ? ` (${sel.size})` : ''}
             </Button>
@@ -190,7 +207,7 @@ export default function MarketplacePage() {
             )}
           >
             <Info className="h-4 w-4 shrink-0" />
-            {blocked || `${mpLeft} Marketplace listing${mpLeft === 1 ? '' : 's'} left for today: the first ${mpLeft} selected will be queued, the rest can go tomorrow.`}
+            {blocked || `${mpLeft} Marketplace listing${mpLeft === 1 ? '' : 's'} left in the last 24 hours: the first ${mpLeft} selected will be queued, the rest can go later.`}
           </div>
         )}
         {data?.vehicles.some((v) => v.listing.status === 'awaiting_publish') && (
@@ -225,7 +242,7 @@ export default function MarketplacePage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {list.map((v) => {
+                {visible.map((v) => {
                   const l = v.listing;
                   const working = data?.active?.vehicleId === v.id;
                   const priceDiff = l.status === 'published' && l.postedPrice !== null && v.price !== null && l.postedPrice !== v.price;
@@ -284,8 +301,8 @@ export default function MarketplacePage() {
                       <td className="max-w-[340px] px-3 py-3">
                         <div className="flex flex-wrap items-start gap-2">
                           <MpListingStatus listing={l} queued={v.queued || l.status === 'queued'} queuePosition={v.queuePosition} working={working} />
-                          {l.url && (
-                            <a href={l.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline">
+                          {!!safeHttps(l.url) && (
+                            <a href={safeHttps(l.url)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline">
                               View <ExternalLink className="h-3 w-3" />
                             </a>
                           )}
@@ -343,6 +360,19 @@ export default function MarketplacePage() {
                 })}
               </tbody>
             </table>
+            {list.length > visible.length && (
+              <div className="flex items-center justify-center gap-3 border-t border-slate-100 px-5 py-3 text-sm">
+                <span className="text-slate-500">
+                  Showing {visible.length} of {list.length}
+                </span>
+                <button type="button" onClick={() => setShown((n) => n + PAGE)} className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50">
+                  Show {Math.min(PAGE, list.length - visible.length)} more
+                </button>
+                <button type="button" onClick={() => setShown(list.length)} className="font-semibold text-blue-700 hover:underline">
+                  Show all
+                </button>
+              </div>
+            )}
           </div>
         )}
         <div className="border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
@@ -358,16 +388,7 @@ export default function MarketplacePage() {
       {edit && <EditCopy v={edit} onClose={() => setEdit(null)} onSaved={reload} />}
       {settingsOpen && <SettingsDrawer onClose={() => setSettingsOpen(false)} onSaved={reload} />}
 
-      <CrossDealerVinModal
-        items={cross}
-        busy={busy === 'publish'}
-        onCancel={() => setCross(null)}
-        onConfirm={() => {
-          const ids = (cross || []).map((x) => x.id);
-          setCross(null);
-          void publish(ids, true);
-        }}
-      />
+      <CrossDealerVinModal items={cross} onClose={() => setCross(null)} />
       <PasteLink v={paste} onClose={() => setPaste(null)} onSaved={reload} />
       <PriceModal v={priceFor} onClose={() => setPriceFor(null)} onSaved={reload} />
     </div>

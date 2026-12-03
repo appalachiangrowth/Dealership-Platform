@@ -42,6 +42,8 @@ const PATH = /\/dealer\/facebook\/view\/ws\/?$/;
 const OPEN = 1;
 const PING_MS = 25_000;
 const INPUT_TYPES = new Set(['click', 'move', 'wheel', 'key', 'text']);
+/** input events waiting to be played into Chrome: more than this and new ones are dropped (no memory flooding) */
+const MAX_PENDING_INPUT = 25;
 
 function reject(socket: Duplex, code: number, msg: string) {
   socket.write(`HTTP/1.1 ${code} ${msg}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(msg)}\r\n\r\n${msg}`);
@@ -121,8 +123,18 @@ export function attachFbViewSocket(server: Server, deps: { guard: AuthGuard; fb:
 
     // ---- input, strictly in order ----
     let chain: Promise<unknown> = Promise.resolve();
+    let queued = 0;
+    let warned = 0;
     ws.on('message', (data, isBinary) => {
       if (isBinary) return;
+      if (queued >= MAX_PENDING_INPUT) {
+        // Chrome is behind: a mouse move can be skipped safely; tell the viewer now and then
+        if (Date.now() - warned > 5000 && ws.readyState === OPEN) {
+          warned = Date.now();
+          ws.send(JSON.stringify({ type: 'error', message: 'The browser is busy — some clicks / keys were skipped. Wait a moment, then try again.' }));
+        }
+        return;
+      }
       let ev: Record<string, unknown>;
       try {
         ev = JSON.parse(data.toString('utf8'));
@@ -130,12 +142,15 @@ export function attachFbViewSocket(server: Server, deps: { guard: AuthGuard; fb:
         return;
       }
       if (!ev || typeof ev !== 'object' || !INPUT_TYPES.has(String(ev.type))) return;
+      queued++;
       chain = chain.then(async () => {
-        if (!viewer) return;
         try {
+          if (!viewer) return;
           await viewer.input(ev);
         } catch (e) {
           if (ws.readyState === OPEN) ws.send(JSON.stringify({ type: 'error', message: (e as Error).message }));
+        } finally {
+          queued--;
         }
       });
     });

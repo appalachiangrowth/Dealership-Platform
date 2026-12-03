@@ -3,32 +3,152 @@
 /**
  * Platform Admin › Visitor Intelligence — website visitors and inquiries across every dealership
  * (backend GET /platform/visitors/overview and /platform/visitors/feed; data from the websites' activity tracker).
+ *
+ * The six KPI cards are shortcuts: a click sets the matching Live activity stream filters (or, for the conversion
+ * rate, jumps to the Dealership breakdown), scrolls there and briefly highlights it. Clicking the active card again,
+ * or "Reset filters", restores the default stream.
  */
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
-import { Activity, Car, Check, ChevronDown, Eye, Filter, Link2, MessageCircle, Phone, RefreshCw, Search, Target, UserCheck, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, ArrowDown, Car, Check, ChevronDown, Eye, FileText, Filter, Link2, MapPin, MessageCircle, Phone, RefreshCw, RotateCcw, Search, Send, Target, UserCheck, Users, X } from 'lucide-react';
 import { useApi } from '@/lib/useApi';
-import { Badge, Card, Empty, ErrorBox, Loading, PageHeader, Pagination, Select, Stat, Table, Td, cx } from '@/components/ui';
+import { Card, Empty, ErrorBox, Loading, PageHeader, Pagination, Select, Table, Td, cx } from '@/components/ui';
 import { ago, dateTime, num } from '@/lib/format';
 
-const EVENTS: [string, string, string][] = [
-  ['PAGE_VIEW', 'Page view', 'slate'],
-  ['VIEW_VDP', 'Vehicle view', 'blue'],
-  ['SCROLL_DEPTH', 'Scroll depth', 'slate'],
-  ['TIME_SPENT', 'Time spent', 'slate'],
-  ['WHATSAPP_CLICK', 'WhatsApp click', 'green'],
-  ['CALL_CLICK', 'Call click', 'green'],
-  ['FORM_START', 'Form started', 'amber'],
-  ['LEAD_SUBMITTED', 'Inquiry sent', 'violet'],
+/** every event type: label, badge tone, icon */
+const EVENTS: Record<string, { label: string; tone: string; icon?: React.ElementType }> = {
+  PAGE_VIEW: { label: 'Page view', tone: 'slate', icon: Eye },
+  VIEW_VDP: { label: 'Vehicle view', tone: 'blue', icon: Car },
+  SCROLL_DEPTH: { label: 'Scroll depth', tone: 'slate' },
+  TIME_SPENT: { label: 'Time spent', tone: 'slate' },
+  WHATSAPP_CLICK: { label: 'WhatsApp click', tone: 'green', icon: MessageCircle },
+  CALL_CLICK: { label: 'Call click', tone: 'green', icon: Phone },
+  GET_DIRECTIONS: { label: 'Get Directions', tone: 'sky', icon: MapPin },
+  FORM_START: { label: 'Form started', tone: 'amber', icon: FileText },
+  LEAD_SUBMITTED: { label: 'Inquiry sent', tone: 'violet', icon: Send },
+};
+const TONE: Record<string, string> = {
+  slate: 'bg-slate-100 text-slate-700 ring-slate-500/20',
+  blue: 'bg-blue-50 text-blue-700 ring-blue-600/20',
+  green: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
+  sky: 'bg-sky-50 text-sky-700 ring-sky-600/25',
+  amber: 'bg-amber-50 text-amber-800 ring-amber-600/20',
+  violet: 'bg-violet-50 text-violet-700 ring-violet-600/20',
+};
+
+function EventBadge({ type }: { type: string }) {
+  const e = EVENTS[type] || { label: type, tone: 'slate' };
+  const Icon = e.icon;
+  return (
+    <span className={cx('inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset', TONE[e.tone] || TONE.slate)}>
+      {Icon && <Icon className="h-3 w-3" />}
+      {e.label}
+    </span>
+  );
+}
+
+/** Event Type filter: grouped choices first (value = one type or a comma list the backend understands), then single events */
+const EVENT_FILTERS: [string, string][] = [
+  ['PAGE_VIEW', 'Page views'],
+  ['VIEW_VDP', 'Vehicle page views'],
+  ['WHATSAPP_CLICK,CALL_CLICK', 'WhatsApp / Call clicks'],
+  ['GET_DIRECTIONS', 'Get Directions'],
+  ['FORM_START,LEAD_SUBMITTED', 'Lead / Form submissions'],
+  ['SCROLL_DEPTH', 'Scroll depth'],
+  ['TIME_SPENT', 'Time spent'],
 ];
-const EVENT = Object.fromEntries(EVENTS.map(([k, l, c]) => [k, { label: l, color: c }]));
+const EVENT_SINGLE: [string, string][] = [
+  ['WHATSAPP_CLICK', 'WhatsApp clicks only'],
+  ['CALL_CLICK', 'Call clicks only'],
+  ['FORM_START', 'Forms started only'],
+  ['LEAD_SUBMITTED', 'Inquiries sent only'],
+];
+const EVENT_FILTER_LABEL = Object.fromEntries([...EVENT_FILTERS, ...EVENT_SINGLE]);
+const LINKED_LABEL: Record<string, string> = { lead: 'Linked to lead', anonymous: 'Anonymous only' };
+const RANGE_LABEL: Record<string, string> = { '1': 'Last 24 hours', '7': 'Last 7 days', '30': 'Last 30 days', '90': 'Last 90 days' };
 
 const duration = (sec: number) => (sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`);
 
-function detailOf(e: any) {
-  if (e.eventType === 'SCROLL_DEPTH') return `${e.scrollDepth ?? 0}%`;
-  if (e.eventType === 'TIME_SPENT') return duration(e.durationSec || 0);
-  return e.vehicleTitle || e.pagePath || '';
+function Detail({ e }: { e: any }) {
+  if (e.eventType === 'SCROLL_DEPTH') return <>{e.scrollDepth ?? 0}%</>;
+  if (e.eventType === 'TIME_SPENT') return <>{duration(e.durationSec || 0)}</>;
+  if (e.eventType === 'GET_DIRECTIONS')
+    return (
+      <>
+        <div className="truncate font-medium text-slate-700" title={e.detail || undefined}>
+          {e.detail || 'Directions to the dealership'}
+        </div>
+        {e.vehicleTitle && (
+          <div className="truncate text-[11px] text-slate-500">
+            <Car className="-mt-0.5 mr-1 inline h-3 w-3" />
+            while viewing {e.vehicleTitle}
+          </div>
+        )}
+        {!e.vehicleTitle && e.pagePath && <div className="truncate text-[11px] text-slate-400">from {e.pagePath}</div>}
+      </>
+    );
+  return <>{e.vehicleTitle || e.pagePath || ''}</>;
+}
+
+/** stream filters the KPI cards control */
+type StreamFilters = { eventType: string; linked: string; range: string };
+const NO_FILTERS: StreamFilters = { eventType: '', linked: '', range: '' };
+type KpiKey = 'visitors24' | 'visitors7' | 'vdp' | 'contacts' | 'leads' | 'conversion';
+
+/** a KPI card that filters the stream: hover lift + hint, active ring */
+function KpiCard({
+  label,
+  value,
+  sub,
+  icon,
+  active,
+  hint,
+  onClick,
+}: {
+  label: string;
+  value: React.ReactNode;
+  sub?: React.ReactNode;
+  icon: React.ReactNode;
+  active: boolean;
+  hint: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      title={active ? 'Active filter — click again to clear' : hint}
+      className={cx(
+        'group flex h-full w-full cursor-pointer flex-col rounded-2xl border bg-white p-5 text-left shadow-sm transition duration-200',
+        'hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/40',
+        active ? 'border-blue-600 bg-blue-50/40 ring-2 ring-blue-600/15' : 'border-slate-200 hover:border-slate-300',
+      )}
+    >
+      <div className="flex w-full items-center justify-between">
+        <span className={cx('text-xs font-semibold uppercase tracking-wide', active ? 'text-blue-700' : 'text-slate-500')}>{label}</span>
+        <span className={cx('transition', active ? 'text-blue-600' : 'text-slate-400 group-hover:text-slate-500')}>{icon}</span>
+      </div>
+      <div className="mt-2 text-2xl font-extrabold text-slate-900">{value}</div>
+      {sub && <div className="mt-1 text-xs text-slate-500">{sub}</div>}
+      <div
+        className={cx(
+          'mt-auto flex items-center gap-1 pt-3 text-[11px] font-semibold transition',
+          active ? 'text-blue-700' : 'text-slate-400 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100',
+        )}
+      >
+        {active ? (
+          <>
+            <Check className="h-3 w-3" /> Filter applied · click to clear
+          </>
+        ) : (
+          <>
+            {hint} <ArrowDown className="h-3 w-3" />
+          </>
+        )}
+      </div>
+    </button>
+  );
 }
 
 /** one website visitor (GET /platform/visitors/list) */
@@ -99,7 +219,7 @@ function VisitorPicker({ dealer, value, onChange }: { dealer: string; value: Vis
           title={value ? `${visitorLabel(value)} · ${value.visitorId}` : 'Filter the stream by visitor'}
         >
           <Users className="h-4 w-4 shrink-0 text-slate-400" />
-          <span className="min-w-0 flex-1 truncate">{value ? visitorLabel(value) : 'All visitors'}</span>
+          <span className="min-w-0 flex-1 truncate">{value ? visitorLabel(value) : 'Any visitor'}</span>
           <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
         </button>
         {value && (
@@ -132,7 +252,7 @@ function VisitorPicker({ dealer, value, onChange }: { dealer: string; value: Vis
           <ul role="listbox" className="max-h-80 overflow-y-auto py-1">
             <li>
               <button type="button" role="option" aria-selected={!value} onClick={() => pick(null)} className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-slate-50">
-                <span className="flex-1 font-semibold text-slate-800">All visitors</span>
+                <span className="flex-1 font-semibold text-slate-800">Any visitor</span>
                 {!value && <Check className="h-4 w-4 text-blue-600" />}
               </button>
             </li>
@@ -184,32 +304,54 @@ function VisitorPicker({ dealer, value, onChange }: { dealer: string; value: Vis
   );
 }
 
-function LiveStream({ tenantId, dealerships }: { tenantId: string; dealerships: { id: string; name: string }[] }) {
+function LiveStream({
+  tenantId,
+  dealerships,
+  filters,
+  onFilters,
+  onReset,
+  resetKey,
+}: {
+  tenantId: string;
+  dealerships: { id: string; name: string }[];
+  filters: StreamFilters;
+  /** a filter changed by hand (the KPI card highlight is dropped) */
+  onFilters: (f: StreamFilters) => void;
+  onReset: () => void;
+  /** changes when a KPI card or "Reset filters" sets the stream: the visitor filter and page start over */
+  resetKey: number;
+}) {
   const [dealer, setDealer] = useState(tenantId);
   const [visitor, setVisitor] = useState<VisitorOpt | null>(null);
-  const [eventType, setEventType] = useState('');
-  const [linked, setLinked] = useState('');
   const [page, setPage] = useState(1);
   const [live, setLive] = useState(true);
+  const { eventType, linked, range } = filters;
   useEffect(() => {
     setDealer(tenantId);
     setVisitor(null);
     setPage(1);
-  }, [tenantId]);
+  }, [tenantId, resetKey]);
   const chooseVisitor = (v: VisitorOpt | null) => {
     setVisitor(v);
+    setPage(1);
+  };
+  const set = (patch: Partial<StreamFilters>) => {
+    onFilters({ ...filters, ...patch });
     setPage(1);
   };
   // a chosen visitor belongs to one dealership — filter on both, also when "All dealers" is selected
   const feedTenant = dealer || visitor?.tenantId || '';
   const { data, loading, error, reload } = useApi(
-    `/platform/visitors/feed?tenantId=${encodeURIComponent(feedTenant)}&visitorId=${encodeURIComponent(visitor?.visitorId || '')}&eventType=${eventType}&linked=${linked}&page=${page}&pageSize=25`,
+    `/platform/visitors/feed?tenantId=${encodeURIComponent(feedTenant)}&visitorId=${encodeURIComponent(visitor?.visitorId || '')}&eventType=${encodeURIComponent(eventType)}&linked=${linked}&days=${range}&page=${page}&pageSize=25`,
   );
   useEffect(() => {
     if (!live || page !== 1) return;
     const t = setInterval(() => void reload(), 15000);
     return () => clearInterval(t);
   }, [live, page, reload]);
+
+  const filtered = !!(eventType || linked || range);
+  const what = [eventType && (EVENT_FILTER_LABEL[eventType] || eventType), LINKED_LABEL[linked]].filter(Boolean).join(' · ') || 'All events';
 
   return (
     <Card
@@ -222,23 +364,49 @@ function LiveStream({ tenantId, dealerships }: { tenantId: string; dealerships: 
       }
       actions={
         <>
-          <Select value={dealer} onChange={(e) => { setDealer(e.target.value); setVisitor(null); setPage(1); }} className="w-48">
+          <Select value={dealer} onChange={(e) => { setDealer(e.target.value); setVisitor(null); setPage(1); }} className="w-44!">
             <option value="">All dealers</option>
             {dealerships.map((d) => (
               <option key={d.id} value={d.id}>{d.name}</option>
             ))}
           </Select>
           <VisitorPicker dealer={dealer} value={visitor} onChange={chooseVisitor} />
-          <Select value={eventType} onChange={(e) => { setEventType(e.target.value); setPage(1); }} className="w-44">
+          <Select
+            value={eventType}
+            onChange={(e) => set({ eventType: e.target.value })}
+            className={cx('w-56!', eventType && 'border-blue-300 text-blue-800 ring-1 ring-inset ring-blue-200')}
+            aria-label="Event type"
+          >
             <option value="">All event types</option>
-            {EVENTS.map(([k, l]) => (
+            {EVENT_FILTERS.map(([k, l]) => (
               <option key={k} value={k}>{l}</option>
             ))}
+            <optgroup label="Single events">
+              {EVENT_SINGLE.map(([k, l]) => (
+                <option key={k} value={k}>{l}</option>
+              ))}
+            </optgroup>
           </Select>
-          <Select value={linked} onChange={(e) => { setLinked(e.target.value); setPage(1); }} className="w-40">
-            <option value="">Anonymous + leads</option>
+          <Select
+            value={linked}
+            onChange={(e) => set({ linked: e.target.value })}
+            className={cx('w-40!', linked && 'border-blue-300 text-blue-800 ring-1 ring-inset ring-blue-200')}
+            aria-label="Visitors"
+          >
+            <option value="">All visitors</option>
             <option value="lead">Linked to lead</option>
             <option value="anonymous">Anonymous only</option>
+          </Select>
+          <Select
+            value={range}
+            onChange={(e) => set({ range: e.target.value })}
+            className={cx('w-36!', range && 'border-blue-300 text-blue-800 ring-1 ring-inset ring-blue-200')}
+            aria-label="Time range"
+          >
+            <option value="">Any time</option>
+            {Object.entries(RANGE_LABEL).map(([k, l]) => (
+              <option key={k} value={k}>{l}</option>
+            ))}
           </Select>
           <button
             type="button"
@@ -250,6 +418,24 @@ function LiveStream({ tenantId, dealerships }: { tenantId: string; dealerships: 
         </>
       }
     >
+      {filtered && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-2.5 text-sm">
+          <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs text-slate-600 ring-1 ring-inset ring-blue-200">
+            <Filter className="h-3.5 w-3.5 text-blue-600" />
+            <span>Filtered by:</span>
+            <b className="truncate font-semibold text-slate-900">{what}</b>
+            <span className="text-slate-500">({RANGE_LABEL[range] || 'Any time'})</span>
+          </span>
+          {data && <span className="text-xs text-slate-500">{num(data.total)} event{data.total === 1 ? '' : 's'}</span>}
+          <button
+            type="button"
+            onClick={onReset}
+            className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-white hover:text-slate-900 hover:ring-1 hover:ring-inset hover:ring-slate-200"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Reset filters
+          </button>
+        </div>
+      )}
       {loading && !data ? (
         <Loading />
       ) : error ? (
@@ -258,7 +444,7 @@ function LiveStream({ tenantId, dealerships }: { tenantId: string; dealerships: 
         <>
           {visitor && (
             <div className="flex flex-wrap items-center gap-2 border-b border-violet-100 bg-violet-50 px-5 py-2 text-sm text-violet-900">
-              <Filter className="h-4 w-4" />
+              <Users className="h-4 w-4" />
               <span className="min-w-0 flex-1">
                 Only <b>{visitorLabel(visitor)}</b>
                 <span className="text-violet-700"> · {visitor.dealerName}</span>
@@ -270,22 +456,34 @@ function LiveStream({ tenantId, dealerships }: { tenantId: string; dealerships: 
               </button>
             </div>
           )}
-          <Table head={['When', 'Dealership', 'Event', 'Detail', 'Visitor', 'Device / place']} empty={!data?.items.length && <Empty title="No activity yet" desc="Events appear here as soon as visitors browse the dealer websites." />}>
+          <Table
+            head={['When', 'Dealership', 'Event', 'Detail', 'Visitor', 'Device / place']}
+            empty={
+              !data?.items.length &&
+              (filtered || visitor ? (
+                <Empty title="No matching activity" desc="Nothing matches these filters yet — try a longer time range or reset the filters." />
+              ) : (
+                <Empty title="No activity yet" desc="Events appear here as soon as visitors browse the dealer websites." />
+              ))
+            }
+          >
             {data?.items.map((e: any) => (
               <tr key={e.id} className="hover:bg-slate-50">
-                <Td className="whitespace-nowrap text-xs text-slate-500" >
+                <Td className="whitespace-nowrap text-xs text-slate-500">
                   <span title={dateTime(e.createdAt)}>{ago(e.createdAt)}</span>
                 </Td>
                 <Td>
                   <Link className="text-sm hover:underline" href={`/platform/dealers/${e.tenantId}`}>{e.tenant?.name || e.tenantId}</Link>
                 </Td>
-                <Td><Badge color={EVENT[e.eventType]?.color || 'slate'}>{EVENT[e.eventType]?.label || e.eventType}</Badge></Td>
-                <Td className="max-w-[260px] truncate text-xs text-slate-600">{detailOf(e)}</Td>
+                <Td><EventBadge type={e.eventType} /></Td>
+                <Td className="max-w-[280px] truncate text-xs text-slate-600"><Detail e={e} /></Td>
                 <Td>
                   {e.lead ? (
-                    <Badge color="violet"><Link2 className="h-3 w-3" /> Linked to lead · {e.lead.name}</Badge>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-inset ring-violet-600/20">
+                      <Link2 className="h-3 w-3" /> Linked to lead · {e.lead.name}
+                    </span>
                   ) : (
-                    <Badge color="slate">Anonymous</Badge>
+                    <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 ring-1 ring-inset ring-slate-500/20">Anonymous</span>
                   )}
                   {visitor ? (
                     <div className="mt-0.5 font-mono text-[10px] text-slate-400">{String(e.visitorId).slice(0, 16)}…</div>
@@ -319,7 +517,57 @@ export default function VisitorIntelligence() {
   const [tenantId, setTenantId] = useState('');
   const { data, loading, error, reload } = useApi(`/platform/visitors/overview?days=${days}&tenantId=${tenantId}`);
   const k = data?.kpis;
-  const period = { '1': '24 h', '7': '7 days', '30': '30 days', '90': '90 days' }[days] || `${days} days`;
+  const period = RANGE_LABEL[days]?.replace('Last ', '') || `${days} days`;
+
+  const [filters, setFilters] = useState<StreamFilters>(NO_FILTERS);
+  const [activeKpi, setActiveKpi] = useState<KpiKey | null>(null);
+  const [resetKey, setResetKey] = useState(0);
+  const [pulse, setPulse] = useState<'stream' | 'breakdown' | null>(null);
+  const streamRef = useRef<HTMLDivElement>(null);
+  const breakdownRef = useRef<HTMLDivElement>(null);
+  const pulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => void (pulseTimer.current && clearTimeout(pulseTimer.current)), []);
+
+  /** smooth-scroll to a section and give it a short highlight pulse */
+  const reveal = useCallback((target: 'stream' | 'breakdown') => {
+    const el = (target === 'stream' ? streamRef : breakdownRef).current;
+    requestAnimationFrame(() => el?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    setPulse(target);
+    if (pulseTimer.current) clearTimeout(pulseTimer.current);
+    pulseTimer.current = setTimeout(() => setPulse(null), 1600);
+  }, []);
+
+  const resetStream = useCallback(() => {
+    setFilters(NO_FILTERS);
+    setActiveKpi(null);
+    setResetKey((n) => n + 1);
+  }, []);
+
+  /** KPI card → the matching stream filters (the stream's range follows the card's own period) */
+  const pick = (key: KpiKey) => {
+    if (activeKpi === key) {
+      resetStream();
+      return;
+    }
+    setActiveKpi(key);
+    if (key === 'conversion') {
+      reveal('breakdown');
+      return;
+    }
+    const map: Record<Exclude<KpiKey, 'conversion'>, StreamFilters> = {
+      visitors24: { eventType: '', linked: '', range: '1' },
+      visitors7: { eventType: '', linked: '', range: '7' },
+      vdp: { eventType: 'VIEW_VDP', linked: '', range: days },
+      contacts: { eventType: 'WHATSAPP_CLICK,CALL_CLICK', linked: '', range: days },
+      leads: { eventType: '', linked: 'lead', range: days },
+    };
+    setFilters(map[key]);
+    setResetKey((n) => n + 1);
+    reveal('stream');
+  };
+
+  const pulseCls = (t: 'stream' | 'breakdown') =>
+    cx('scroll-mt-20 rounded-2xl transition-shadow duration-700', pulse === t ? 'shadow-[0_0_0_4px_rgba(37,99,235,0.18)]' : 'shadow-[0_0_0_0_rgba(37,99,235,0)]');
 
   return (
     <>
@@ -328,17 +576,16 @@ export default function VisitorIntelligence() {
         desc="Website visitors, vehicle views and inquiries across every dealership."
         actions={
           <>
-            <Select value={tenantId} onChange={(e) => setTenantId(e.target.value)} className="w-56">
+            <Select value={tenantId} onChange={(e) => setTenantId(e.target.value)} className="w-56!">
               <option value="">All dealerships</option>
               {data?.dealerships.map((d: any) => (
                 <option key={d.id} value={d.id}>{d.name}</option>
               ))}
             </Select>
-            <Select value={days} onChange={(e) => setDays(e.target.value)} className="w-36">
-              <option value="1">Last 24 hours</option>
-              <option value="7">Last 7 days</option>
-              <option value="30">Last 30 days</option>
-              <option value="90">Last 90 days</option>
+            <Select value={days} onChange={(e) => setDays(e.target.value)} className="w-36!">
+              {Object.entries(RANGE_LABEL).map(([v, l]) => (
+                <option key={v} value={v}>{l}</option>
+              ))}
             </Select>
           </>
         }
@@ -350,10 +597,34 @@ export default function VisitorIntelligence() {
       ) : !data ? null : (
         <>
           <div className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-            <Stat label="Visitors (24 h)" value={num(k.visitors.h24)} sub={`${num(k.events.today)} events today`} icon={<Users className="h-5 w-5" />} />
-            <Stat label="Visitors (7 days)" value={num(k.visitors.d7)} sub={`${num(k.visitors.d30)} in 30 days`} icon={<Users className="h-5 w-5" />} />
-            <Stat label="Vehicle page views" value={num(k.vdpViews)} sub={period} icon={<Eye className="h-5 w-5" />} />
-            <Stat
+            <KpiCard
+              label="Visitors (24 h)"
+              value={num(k.visitors.h24)}
+              sub={`${num(k.events.today)} events today`}
+              icon={<Users className="h-5 w-5" />}
+              active={activeKpi === 'visitors24'}
+              hint="Click to filter stream"
+              onClick={() => pick('visitors24')}
+            />
+            <KpiCard
+              label="Visitors (7 days)"
+              value={num(k.visitors.d7)}
+              sub={`${num(k.visitors.d30)} in 30 days`}
+              icon={<Users className="h-5 w-5" />}
+              active={activeKpi === 'visitors7'}
+              hint="Click to filter stream"
+              onClick={() => pick('visitors7')}
+            />
+            <KpiCard
+              label="Vehicle page views"
+              value={num(k.vdpViews)}
+              sub={period}
+              icon={<Eye className="h-5 w-5" />}
+              active={activeKpi === 'vdp'}
+              hint="Click to filter stream"
+              onClick={() => pick('vdp')}
+            />
+            <KpiCard
               label="WhatsApp / call clicks"
               value={num(k.whatsappClicks + k.callClicks)}
               sub={
@@ -362,42 +633,73 @@ export default function VisitorIntelligence() {
                 </>
               }
               icon={<Phone className="h-5 w-5" />}
+              active={activeKpi === 'contacts'}
+              hint="Click to filter stream"
+              onClick={() => pick('contacts')}
             />
-            <Stat label="Identified leads" value={num(k.identifiedLeads)} sub={`inquiries linked to a visit · ${period}`} icon={<UserCheck className="h-5 w-5" />} />
-            <Stat label="Conversion rate" value={`${k.conversionRate}%`} sub={`identified leads ÷ ${num(k.visitors.range)} visitors`} icon={<Target className="h-5 w-5" />} />
+            <KpiCard
+              label="Identified leads"
+              value={num(k.identifiedLeads)}
+              sub={`inquiries linked to a visit · ${period}`}
+              icon={<UserCheck className="h-5 w-5" />}
+              active={activeKpi === 'leads'}
+              hint="Click to filter stream"
+              onClick={() => pick('leads')}
+            />
+            <KpiCard
+              label="Conversion rate"
+              value={`${k.conversionRate}%`}
+              sub={`identified leads ÷ ${num(k.visitors.range)} visitors`}
+              icon={<Target className="h-5 w-5" />}
+              active={activeKpi === 'conversion'}
+              hint="Click to compare dealerships"
+              onClick={() => pick('conversion')}
+            />
           </div>
 
           <div className="mb-6 grid gap-6 xl:grid-cols-3">
-            <Card title={`Dealership breakdown — ${period}`} pad={false} className="xl:col-span-2">
-              <Table
-                head={['Dealership', 'Visitors', 'VDP views', 'Leads captured', 'Conversion %', 'Last active']}
-                empty={!data.dealers.length && <Empty title="No visitor activity yet" desc="Numbers appear once the websites with the new tracker get visits." />}
+            <div ref={breakdownRef} className={cx(pulseCls('breakdown'), 'xl:col-span-2')}>
+              <Card
+                title={`Dealership breakdown — ${period}`}
+                pad={false}
+                className={cx('h-full transition-colors duration-500', activeKpi === 'conversion' && 'border-blue-300')}
               >
-                {data.dealers.map((d: any) => (
-                  <tr key={d.tenantId} className="hover:bg-slate-50">
-                    <Td>
-                      <Link href={`/platform/dealers/${d.tenantId}`} className="font-semibold text-slate-900 hover:underline">{d.name}</Link>
-                      <div className="text-xs text-slate-400">{d.dealerSlug}</div>
-                    </Td>
-                    <Td>{num(d.visitors)}</Td>
-                    <Td>{num(d.vdpViews)}</Td>
-                    <Td>
-                      {num(d.leads)}
-                      {d.identifiedLeads > 0 && <span className="text-xs text-slate-500"> ({num(d.identifiedLeads)} linked)</span>}
-                    </Td>
-                    <Td>
-                      <div className="flex items-center gap-2">
-                        <span className="w-12 text-right font-semibold">{d.conversion}%</span>
-                        <span className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-100">
-                          <span className="block h-full rounded-full bg-blue-600" style={{ width: `${Math.min(100, d.conversion * 10)}%` }} />
+                <Table
+                  head={['Dealership', 'Visitors', 'VDP views', 'Directions', 'Leads captured', 'Conversion %', 'Last active']}
+                  empty={!data.dealers.length && <Empty title="No visitor activity yet" desc="Numbers appear once the websites with the new tracker get visits." />}
+                >
+                  {data.dealers.map((d: any) => (
+                    <tr key={d.tenantId} className="hover:bg-slate-50">
+                      <Td>
+                        <Link href={`/platform/dealers/${d.tenantId}`} className="font-semibold text-slate-900 hover:underline">{d.name}</Link>
+                        <div className="text-xs text-slate-400">{d.dealerSlug}</div>
+                      </Td>
+                      <Td>{num(d.visitors)}</Td>
+                      <Td>{num(d.vdpViews)}</Td>
+                      <Td>
+                        <span className="inline-flex items-center gap-1">
+                          <MapPin className="h-3 w-3 text-sky-600" />
+                          {num(d.directionsClicks ?? 0)}
                         </span>
-                      </div>
-                    </Td>
-                    <Td className="text-xs text-slate-500">{d.lastActive ? ago(d.lastActive) : '—'}</Td>
-                  </tr>
-                ))}
-              </Table>
-            </Card>
+                      </Td>
+                      <Td>
+                        {num(d.leads)}
+                        {d.identifiedLeads > 0 && <span className="text-xs text-slate-500"> ({num(d.identifiedLeads)} linked)</span>}
+                      </Td>
+                      <Td>
+                        <div className="flex items-center gap-2">
+                          <span className={cx('w-12 text-right font-semibold', activeKpi === 'conversion' && 'text-blue-700')}>{d.conversion}%</span>
+                          <span className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-100">
+                            <span className="block h-full rounded-full bg-blue-600" style={{ width: `${Math.min(100, d.conversion * 10)}%` }} />
+                          </span>
+                        </div>
+                      </Td>
+                      <Td className="text-xs text-slate-500">{d.lastActive ? ago(d.lastActive) : '—'}</Td>
+                    </tr>
+                  ))}
+                </Table>
+              </Card>
+            </div>
             <Card title={<span className="inline-flex items-center gap-2"><Car className="h-4 w-4" /> Top viewed vehicles</span>}>
               {!data.topVehicles.length ? (
                 <p className="text-sm text-slate-500">No vehicle page views in this period.</p>
@@ -421,7 +723,19 @@ export default function VisitorIntelligence() {
             </Card>
           </div>
 
-          <LiveStream tenantId={tenantId} dealerships={data.dealerships} />
+          <div ref={streamRef} className={pulseCls('stream')}>
+            <LiveStream
+              tenantId={tenantId}
+              dealerships={data.dealerships}
+              filters={filters}
+              onFilters={(f) => {
+                setFilters(f);
+                setActiveKpi(null);
+              }}
+              onReset={resetStream}
+              resetKey={resetKey}
+            />
+          </div>
         </>
       )}
     </>

@@ -35,15 +35,19 @@ function friendly(r: FbResult): string {
 export default function FbHistoryPage() {
   const { state } = useFb();
   const history = useApi<{ runs: Run[] }>('/dealer/facebook/history');
+  // reload is stable (useCallback in useApi); the whole `history` object is new on every render
+  const { reload: reloadHistory } = history;
   const [sel, setSel] = useState<string | null>(null);
+  // long histories: 15 runs at a time
+  const [shown, setShown] = useState(15);
 
   // a run that just finished shows its final result
   const job = state?.job;
   const lastStatus = useRef(job?.status);
   useEffect(() => {
-    if (lastStatus.current === 'running' && job?.status === 'finished') void history.reload();
+    if (lastStatus.current === 'running' && job?.status === 'finished') void reloadHistory();
     lastStatus.current = job?.status;
-  }, [job?.status, history]);
+  }, [job?.status, reloadHistory]);
 
   // the running run shows its live progress
   const runs: (Run & { running?: boolean })[] = useMemo(() => {
@@ -108,7 +112,7 @@ export default function FbHistoryPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {runs.map((r) => {
+                  {runs.slice(0, shown).map((r) => {
                     const on = run?.id === r.id;
                     return (
                       <tr
@@ -137,6 +141,16 @@ export default function FbHistoryPage() {
                   })}
                 </tbody>
               </table>
+              {runs.length > shown && (
+                <div className="flex items-center justify-center gap-3 border-t border-[#EEF1F6] px-4 py-3 text-[13px]">
+                  <span className="text-[#64748B]">
+                    Showing {shown} of {runs.length}
+                  </span>
+                  <button type="button" onClick={() => setShown((n) => n + 15)} className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 font-semibold text-[#0F172A] hover:bg-[#F8FAFC]">
+                    Show more
+                  </button>
+                </div>
+              )}
             </div>
 
             {run && (
