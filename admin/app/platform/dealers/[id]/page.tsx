@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine } from 'lucide-react';
+import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine, LifeBuoy } from 'lucide-react';
+import { SupportMessages } from '@/components/SupportMessages';
 import { api, auth, siteUrl, DEALER_PORTAL_URL } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
@@ -21,6 +22,16 @@ export default function DealerInspector() {
   const [busy, setBusy] = useState(false);
   const [del, setDel] = useState('');
   const [delOpen, setDelOpen] = useState(false);
+  // the unread-messages badge follows changes made on the Messages tab (kept apart from `data`, which would reset the forms)
+  const [unreadLive, setUnread] = useState<number | null>(null);
+  useEffect(() => {
+    const on = () =>
+      api<{ byDealer: Record<string, number> }>('/platform/support-messages/count')
+        .then((r) => setUnread(r.byDealer[id] || 0))
+        .catch(() => {});
+    window.addEventListener('pa:support-messages', on);
+    return () => window.removeEventListener('pa:support-messages', on);
+  }, [id]);
 
   useEffect(() => {
     if (data)
@@ -61,6 +72,7 @@ export default function DealerInspector() {
     window.open(`${DEALER_PORTAL_URL}/support#${hash}`, '_blank', 'noopener');
   };
 
+  const supportUnread: number = unreadLive ?? data.supportUnread ?? 0;
   return (
     <>
       <PageHeader
@@ -68,6 +80,15 @@ export default function DealerInspector() {
         title={
           <span className="flex items-center gap-3">
             {data.settings.name || t.name} <StatusBadge status={t.status} />
+            {supportUnread > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab('messages')}
+                className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2.5 py-1 font-sans text-xs font-bold tracking-normal text-white hover:bg-red-700"
+              >
+                <LifeBuoy className="h-3.5 w-3.5" /> {supportUnread} new {supportUnread === 1 ? 'message' : 'messages'}
+              </button>
+            )}
           </span>
         }
         desc={
@@ -101,6 +122,15 @@ export default function DealerInspector() {
         onChange={setTab}
         tabs={[
           { id: 'overview', label: 'Overview' },
+          {
+            id: 'messages',
+            label: (
+              <span className="inline-flex items-center gap-1.5">
+                Messages
+                {supportUnread > 0 && <span className="rounded-full bg-red-600 px-1.5 text-[10px] font-bold text-white">{supportUnread}</span>}
+              </span>
+            ),
+          },
           { id: 'business', label: 'Business details' },
           { id: 'team', label: `Team (${data.users.length})` },
           { id: 'settings', label: 'Settings' },
@@ -129,6 +159,12 @@ export default function DealerInspector() {
             <p className="mt-2 text-xs text-slate-400">Created {dateTime(t.createdAt)}</p>
           </Card>
         </div>
+      )}
+
+      {tab === 'messages' && (
+        <Card pad={false} title="Support messages from this dealership">
+          <SupportMessages dealerId={t.id} initialStatus="all" showDealer={false} />
+        </Card>
       )}
 
       {tab === 'business' && (

@@ -4,13 +4,13 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  Gauge, Building2, Car, Inbox, Activity, Users, Palette, ToggleRight, Settings, ShieldCheck, ScrollText, Server, LogOut, Menu, Plus, Search, KeyRound, Rss, X, FileText, Globe, MessageSquarePlus, FileSignature,
+  Gauge, Building2, Car, Inbox, Activity, Users, Palette, ToggleRight, Settings, ShieldCheck, ScrollText, Server, LogOut, Menu, Plus, Search, KeyRound, Rss, X, FileText, Globe, MessageSquarePlus, FileSignature, LifeBuoy,
 } from 'lucide-react';
 import { api, auth, DEALER_PORTAL_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
 import { Loading, cx } from './ui';
 
-const NAV: { title: string; items: { href: string; label: string; icon: React.ElementType; badge?: 'designRequests' }[] }[] = [
+const NAV: { title: string; items: { href: string; label: string; icon: React.ElementType; badge?: 'designRequests' | 'supportMessages' }[] }[] = [
   {
     title: 'Monitor',
     items: [
@@ -20,6 +20,7 @@ const NAV: { title: string; items: { href: string; label: string; icon: React.El
       { href: '/platform/inventory', label: 'Inventory', icon: Car },
       { href: '/platform/leads', label: 'Leads & inquiries', icon: Inbox },
       { href: '/platform/visitors', label: 'Visitor Intelligence', icon: Activity },
+      { href: '/platform/support-messages', label: 'Support messages', icon: LifeBuoy, badge: 'supportMessages' },
       { href: '/platform/design-requests', label: 'Design requests', icon: MessageSquarePlus, badge: 'designRequests' },
       { href: '/platform/cargurus', label: 'CarGurus audit', icon: Rss },
     ],
@@ -84,8 +85,11 @@ function Jump() {
   );
 }
 
-/** NEW design requests for the sidebar badge: refreshed on navigation, every minute, when the tab regains focus and after an update. */
-function useDesignRequestBadge(enabled: boolean) {
+/**
+ * A sidebar count (NEW design requests, unread support messages): refreshed every minute, when the tab regains focus
+ * and at once after an update (the page fires `event`).
+ */
+function useCountBadge(enabled: boolean, path: string, event: string, pick: (r: Record<string, unknown>) => number) {
   const [n, setN] = useState(0);
   useEffect(() => {
     if (!enabled) return;
@@ -99,8 +103,8 @@ function useDesignRequestBadge(enabled: boolean) {
       if (!force && Date.now() - last < 15_000) return;
       busy = true;
       last = Date.now();
-      api<{ new: number }>('/platform/design-requests/count')
-        .then((r) => alive && setN(r.new || 0))
+      api<Record<string, unknown>>(path)
+        .then((r) => alive && setN(pick(r) || 0))
         .catch(() => {})
         .finally(() => {
           busy = false;
@@ -112,15 +116,16 @@ function useDesignRequestBadge(enabled: boolean) {
     const t = setInterval(() => load(), 60_000);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
-    window.addEventListener('pa:design-requests', onUpdate);
+    window.addEventListener(event, onUpdate);
     return () => {
       alive = false;
       clearInterval(t);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
-      window.removeEventListener('pa:design-requests', onUpdate);
+      window.removeEventListener(event, onUpdate);
     };
-  }, [enabled]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, path, event]);
   return n;
 }
 
@@ -129,7 +134,9 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
-  const newDesignRequests = useDesignRequestBadge(!loading && me?.user.kind === 'owner');
+  const isOwner = !loading && me?.user.kind === 'owner';
+  const newDesignRequests = useCountBadge(isOwner, '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
+  const unreadSupport = useCountBadge(isOwner, '/platform/support-messages/count', 'pa:support-messages', (r) => Number(r.unread) || 0);
 
   useEffect(() => {
     if (loading) return;
@@ -166,6 +173,11 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
                 className={cx('flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium', isActive(i.href) ? 'bg-slate-800 text-white' : 'hover:bg-slate-900 hover:text-white')}
               >
                 <i.icon className="h-4 w-4" /> <span className="flex-1">{i.label}</span>
+                {i.badge === 'supportMessages' && unreadSupport > 0 && (
+                  <span title={`${unreadSupport} unread`} className="min-w-[1.25rem] rounded-full bg-red-600 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                    {unreadSupport > 99 ? '99+' : unreadSupport}
+                  </span>
+                )}
                 {i.badge === 'designRequests' && newDesignRequests > 0 && (
                   <span title={`${newDesignRequests} new`} className="min-w-[1.25rem] rounded-full bg-blue-600 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white">
                     {newDesignRequests > 99 ? '99+' : newDesignRequests}

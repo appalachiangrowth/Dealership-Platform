@@ -152,6 +152,34 @@ export class TenantsService {
     return t;
   }
 
+  /**
+   * CarGurus was just turned on for a dealership (Platform Admin › dealership › Feature flags, or the platform default):
+   * its CarGurus feed starts switched ON. Business details › "Where We List Your Vehicles" keeps the choice in
+   * feedOperation ("cargurus,marketplace"; "" = not chosen yet = both on; "website" = neither). A dealer who turns
+   * CarGurus off afterwards keeps it off until the feature is turned off and on again.
+   */
+  async activateCargurusFeed(tenantId: string): Promise<boolean> {
+    const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { feedOperation: true } });
+    const op = String(s?.feedOperation || '').trim().toLowerCase();
+    if (!s || !op) return false; // nothing chosen yet: on by default
+    const list = op.split(',').map((x) => x.trim()).filter((x) => x && x !== 'website');
+    if (list.includes('cargurus')) return false;
+    await this.prisma.tenantSettings.update({ where: { tenantId }, data: { feedOperation: ['cargurus', ...list].join(',') } });
+    return true;
+  }
+
+  /** the platform default for CarGurus went from off to on: dealerships without their own setting start with the feed on */
+  async activateCargurusForInheriting(): Promise<number> {
+    const rows = await this.prisma.tenant.findMany({ select: { id: true, features: true } });
+    let n = 0;
+    for (const t of rows) {
+      const own = (t.features && typeof t.features === 'object' ? t.features : {}) as Record<string, unknown>;
+      if (typeof own.cargurus === 'boolean') continue; // has its own switch: not affected by the default
+      if (await this.activateCargurusFeed(t.id)) n++;
+    }
+    return n;
+  }
+
   /** Feature flags: per-dealer override, otherwise the platform default. */
   async features(tenant: { features: unknown }): Promise<Record<string, boolean>> {
     const defaults = (await this.platform.all()).features as Record<string, boolean>;

@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { Plus, Search } from 'lucide-react';
+import { LifeBuoy, Plus, Search } from 'lucide-react';
 import { useApi } from '@/lib/useApi';
 import { Card, Empty, ErrorBox, Input, LinkButton, Loading, PageHeader, Select, StatusBadge, Table, Td } from '@/components/ui';
 import { date } from '@/lib/format';
@@ -55,6 +55,15 @@ export default function DealersPage() {
                     {t.name}
                   </Link>
                   <div className="text-xs text-slate-500">{t.id}</div>
+                  {t.supportUnread > 0 && (
+                    <Link
+                      href={`/platform/support-messages?dealerId=${encodeURIComponent(t.id)}`}
+                      title="Unread messages from this dealership"
+                      className="mt-1 inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-red-700"
+                    >
+                      <LifeBuoy className="h-3 w-3" /> {t.supportUnread} new {t.supportUnread === 1 ? 'message' : 'messages'}
+                    </Link>
+                  )}
                 </Td>
                 <Td className="font-mono text-xs">{t.dealerCode}</Td>
                 <Td className="text-xs">{t.domains.map((d: any) => d.domain).join(', ') || '—'}</Td>

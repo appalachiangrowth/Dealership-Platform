@@ -268,6 +268,7 @@ model Tenant {
   stateFormTemplates StateFormTemplate[]
   seoSettings        SeoSettings?
   designRequests     DesignRequest[]
+  supportMessages    SupportMessage[]
   visitorActivities  VisitorActivity[]
 
   @@index([status])
@@ -1144,6 +1145,41 @@ model DesignRequest {
   @@index([tenantId, createdAt])
   @@index([requestCategory, createdAt])
   @@index([status, createdAt])
+}
+
+// ───────── Support messages (dealer portal › Contact Us → Platform Admin › Support messages) ─────────
+
+/// A message a dealership sends to the platform team from the dealer portal (e.g. "Request to Enable CarGurus Feed
+/// Integration"). The dealership name / Dealer ID are copied at send time so the message still reads right after a rename.
+model SupportMessage {
+  id             String    @id @default(uuid())
+  tenantId       String
+  /// dealership name and Dealer ID when it was sent
+  dealershipName String    @default("")
+  dealerCode     String    @default("")
+  /// what it is about, e.g. "cargurus" (from /dealer/support?topic=cargurus); "" = general
+  topic          String    @default("")
+  subject        String
+  body           String
+  /// the dealer login who sent it ("" for a platform owner in support mode)
+  senderLogin    String    @default("")
+  senderName     String    @default("")
+  senderEmail    String    @default("")
+  /// unread until a platform owner opens / marks it read
+  isRead         Boolean   @default(false)
+  readAt         DateTime?
+  readBy         String    @default("")
+  /// done (handled) — also counts as read
+  resolvedAt     DateTime?
+  resolvedBy     String    @default("")
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, isRead])
+  @@index([isRead, createdAt])
+  @@index([createdAt])
 }
 
 // ───────── Deals / Bill of Sale (dealer portal › Deals) ─────────

@@ -123,7 +123,10 @@ export class PlatformController {
 
   @Put('settings')
   async saveSettings(@Body() b: Record<string, Record<string, unknown>>, @CurrentUser() u: AuthUser) {
+    const cargurusBefore = !!(await this.settings.all(true)).features.cargurus;
     const out = await this.settings.save(b);
+    // the CarGurus default went from off to on: dealerships that follow the default start with their CarGurus feed ON
+    if (!cargurusBefore && (await this.settings.all(true)).features.cargurus) await this.platform.activateCargurusForInheriting();
     await this.audit.record('platform.settings', { actor: u.login, detail: { groups: Object.keys(b || {}) } });
     return out;
   }

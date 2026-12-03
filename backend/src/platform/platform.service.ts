@@ -110,7 +110,10 @@ export class PlatformService {
       orderBy: { createdAt: 'desc' },
       include: { domains: true, _count: { select: { vehicles: true, leads: true, users: true } } },
     });
-    return tenants;
+    // unread support messages per dealership (badge on the row)
+    const unread = await this.prisma.supportMessage.groupBy({ by: ['tenantId'], where: { isRead: false, tenantId: { in: tenants.map((t) => t.id) } }, _count: true });
+    const byId = new Map(unread.map((u) => [u.tenantId, u._count]));
+    return tenants.map((t) => ({ ...t, supportUnread: byId.get(t.id) || 0 }));
   }
 
   async createTenant(b: Record<string, unknown>, user: AuthUser) {
@@ -142,7 +145,9 @@ export class PlatformService {
       this.tenants.features(t),
       this.prisma.cargurusSubmission.count({ where: { tenantId: id, status: 'PENDING' } }),
     ]);
+    const supportUnread = await this.prisma.supportMessage.count({ where: { tenantId: id, isRead: false } });
     return {
+      supportUnread,
       tenant: t,
       settings,
       users: users.map(publicUser),
@@ -216,10 +221,18 @@ export class PlatformService {
         this.prisma.tenantDomain.createMany({ data: uniq.map((domain, i) => ({ tenantId: id, domain, isPrimary: i === 0 })) }),
       ]);
     }
-    await this.prisma.tenant.update({ where: { id }, data });
+    const cargurusBefore = data.features ? (await this.tenants.features(t)).cargurus : true;
+    const updated = await this.prisma.tenant.update({ where: { id }, data });
+    // CarGurus feature turned on → the dealership's CarGurus feed starts ON (Business details toggle checked)
+    if (data.features && !cargurusBefore && (await this.tenants.features(updated)).cargurus) await this.tenants.activateCargurusFeed(id);
     forgetAuthCache(); // e.g. a suspended dealership is locked out at once
     await this.audit.record('tenant.update', { tenantId: id, actor: user.login, detail: { fields: Object.keys(b) } });
     return this.inspect(id);
+  }
+
+  /** Platform settings › Feature flags: CarGurus default turned on → see TenantsService.activateCargurusForInheriting */
+  activateCargurusForInheriting() {
+    return this.tenants.activateCargurusForInheriting();
   }
 
   async deleteTenant(id: string, confirm: string, user: AuthUser) {
