@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   AlertTriangle,
   Check,
@@ -323,6 +324,8 @@ export default function BusinessPage() {
   const { form, set, save, saving, dirty, error, reset } = useSettings(KEYS);
   const { tenant, refreshTenant } = useTenant();
   const toast = useToast();
+  // Platform Admin › Feature flags: with CarGurus turned off for this dealership the card only offers "Contact Us"
+  const cargurusOn = tenant?.features?.cargurus !== false;
 
   const [addrMode, setAddrMode] = useState<'manual' | 'google'>('manual');
   const [osmQuery, setOsmQuery] = useState('');
@@ -853,6 +856,23 @@ export default function BusinessPage() {
                   ['marketplace', 'Facebook Marketplace', 'List your vehicles on Facebook Marketplace using FB Poster.'],
                 ] as const
               ).map(([id, label, desc]) => {
+                if (id === 'cargurus' && !cargurusOn)
+                  // feature off: no toggle (the saved choice is left as it is), only how to get it turned on
+                  return (
+                    <div key={id} className="flex items-start gap-3 rounded-[10px] border border-[#E5E9F0] bg-[#F8FAFC] px-3.5 py-3">
+                      <Info className="mt-0.5 h-[18px] w-[18px] flex-none text-[#64748B]" aria-hidden="true" />
+                      <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <span className="text-sm font-semibold text-[#0F172A]">{label}</span>
+                        <span className="text-[12.5px] text-[#526077]">If you want CarGurus feed integration enabled for your dealership, please contact us.</span>
+                        <Link
+                          href="/dealer/support?topic=cargurus"
+                          className="inline-flex w-fit items-center gap-1 rounded-lg bg-[#2563EB] px-3 py-1.5 text-[13px] font-semibold text-white transition hover:bg-[#1D4ED8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB]"
+                        >
+                          Contact Us <span aria-hidden="true">→</span>
+                        </Link>
+                      </span>
+                    </div>
+                  );
                 const on = platforms.includes(id);
                 return (
                   <label
