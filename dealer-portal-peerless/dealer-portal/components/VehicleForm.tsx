@@ -17,6 +17,7 @@ import { PriceInput, rawPrice } from './PriceInput';
 import { useToast } from './toast';
 import { useTenant } from './DealerShell';
 import { ImageUploader } from './ImageUploader';
+import { ChoiceSelect } from './ChoiceSelect';
 import { Button, Modal, cx } from './ui';
 import { vehicleName } from '@/lib/format';
 import {
@@ -404,7 +405,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     // …and once more after "More options" has finished opening (300 ms)
     if (MORE_KEYS.includes(name)) setTimeout(() => box.scrollIntoView({ behavior: 'smooth', block: 'center' }), 360);
     setTimeout(() => setHot(''), 2600);
-    const el = box.querySelector<HTMLElement>('input,textarea,select');
+    const el = box.querySelector<HTMLElement>('input:not([type=hidden]),textarea,select,button.cs-trig');
     if (el && name !== 'images') setTimeout(() => el.focus({ preventScroll: true }), 250);
   }, []);
 
@@ -640,14 +641,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     <input id={`in-${k}`} name={k} value={v[k] ?? ''} onChange={(e) => set(k, e.target.value)} className={CTRL} {...props} />
   );
   const sel = (k: string, opts: string[], placeholder: string) => (
-    <select id={`in-${k}`} name={k} value={v[k] ?? ''} onChange={(e) => set(k, e.target.value)} className={cx(CTRL, 'cursor-pointer')}>
-      <option value="">{placeholder}</option>
-      {withOptions(opts, v[k]).map((x) => (
-        <option key={x} value={x}>
-          {x}
-        </option>
-      ))}
-    </select>
+    <ChoiceSelect id={`in-${k}`} name={k} value={String(v[k] ?? '')} options={withOptions(opts, v[k])} placeholder={placeholder} onChange={(x) => set(k, x)} className={CTRL} />
   );
   /** type or pick from a long list */
   const dl = (k: string, listId: string, opts: string[], props: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
@@ -879,7 +873,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
               {field('processingFee', 'Processing fee', inp('processingFee', { type: 'number', min: 0, placeholder: 'e.g. 499', inputMode: 'decimal' }), { prefix: '$' })}
               {field('msrp', 'MSRP', inp('msrp', { type: 'number', min: 0, placeholder: 'Optional', inputMode: 'decimal' }), { prefix: '$' })}
               {field('mileage', 'Mileage', inp('mileage', { type: 'number', min: 0, placeholder: 'e.g. 42500', inputMode: 'numeric' }), { suffix: 'mi' })}
-              {field('vin', 'VIN', inp('vin', { placeholder: '17 characters', maxLength: 17, className: cx(CTRL, 'font-mono uppercase tracking-[0.06em]') }), {
+              {field('vin', 'VIN', inp('vin', { placeholder: '17 characters', maxLength: 17, className: cx(CTRL, 'px-2.5 font-mono text-sm uppercase tracking-normal sm:px-3.5 sm:tracking-[0.06em]') }), {
                 wide: true,
                 counter: <span className={cx('text-xs font-semibold tabular-nums', vinLen === 17 ? 'text-[#15803D]' : 'text-[#526077]')}>{vinLen} / 17</span>,
               })}

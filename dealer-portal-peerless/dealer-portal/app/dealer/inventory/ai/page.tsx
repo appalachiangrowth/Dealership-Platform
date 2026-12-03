@@ -23,6 +23,7 @@ import { UploadProgress } from '@/components/UploadProgress';
 import { UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { FbPostModal } from '@/components/fb/FbPostModal';
 import { AQ_CSS } from '@/components/ai/aqStyles';
+import { ChoiceSelect } from '@/components/ChoiceSelect';
 import { PhotoGrid, type PendingPhoto } from '@/components/PhotoGrid';
 import { api, mediaUrl } from '@/lib/api';
 import { BODY_STYLES, DRIVETRAINS, checkStock, checkVin, normBodyStyle, normDrive, normVin, StockDup, STOCK_TAKEN_RE, VinDup } from '@/lib/vin-check';
@@ -192,6 +193,9 @@ const ENTRY_CSS = `
 .aq .fld.vinfld input{padding-right:4px}
 .aq .inscan{display:flex;align-items:center;justify-content:center;flex:0 0 44px;width:44px;border:0;border-left:1px solid #E2E8F0;background:transparent;color:#1D4ED8;cursor:pointer}
 .aq .inscan:hover{background:#EFF6FF}
+/* the compact dropdown (ChoiceSelect) sits in .fld like the old <select> */
+.aq .fld .cs-trig{padding:0 10px 0 12px;min-height:40px}
+.aq .fld .cs-trig:focus-visible{background:#F8FAFC}
 .aq .inscan:focus-visible{outline:2px solid #2563EB;outline-offset:-2px}
 .aq .inscan svg{width:20px;height:20px}
 /* phones: two fields per row (AQ_CSS), wide controls on their own row; labels, (i) and badges kept compact */
@@ -202,9 +206,15 @@ const ENTRY_CSS = `
 .aq .lr{column-gap:3px;row-gap:2px}
 .aq .lr .lbl{font-size:12px;line-height:1.25}
 .aq .fld input,.aq .fld select{padding:0 10px}
-.aq .fld.vinfld input{padding:0 4px 0 10px;font-size:15px;letter-spacing:.02em}
-.aq .vinrow{gap:8px}
-.aq .vinrow .btn{padding:0 12px;font-size:14px}
+.aq .fld .cs-trig{padding:0 8px 0 10px}
+/* VIN: the box takes the full card width with Decode VIN under it, so all 17 characters always show (320 px and up).
+   16 px keeps iOS from zooming in when the box is tapped; no letter-spacing, slim padding and a 40 px Scan icon. */
+.aq .vinrow{flex-direction:column;gap:8px}
+.aq .vinrow .fld{flex:0 0 auto;width:100%}
+.aq .vinrow .btn{width:100%;padding:0 12px;font-size:15px}
+.aq .fld.vinfld input{padding:0 2px 0 10px;font-size:16px;letter-spacing:0}
+.aq .inscan{flex-basis:40px;width:40px}
+.aq .inscan svg{width:18px;height:18px}
 }
 @media (max-width:767px){
 .aq .top{padding:12px 16px;gap:10px}
@@ -1286,13 +1296,7 @@ export default function AiAddVehiclePage() {
     let input: React.ReactNode;
     if (OPT[k])
       input = (
-        <select id={`r-${k}`} value={val} onChange={(e) => setField(k, e.target.value)}>
-          <option value="">Choose…</option>
-          {val && !OPT[k].includes(val) && <option>{val}</option>}
-          {OPT[k].map((o) => (
-            <option key={o}>{o}</option>
-          ))}
-        </select>
+        <ChoiceSelect id={`r-${k}`} value={val} options={OPT[k]} onChange={(x) => setField(k, x)} />
       );
     else if (k === 'price') input = <PriceInput id="r-price" value={val} onChange={(raw) => setField('price', raw)} placeholder="" />;
     else if (k === 'trim')

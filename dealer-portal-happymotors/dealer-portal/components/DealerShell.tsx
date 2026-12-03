@@ -251,7 +251,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
   };
 
   const sidebar = (
-    <aside className="flex h-full w-64 flex-col gap-5 border-r border-[#1E293B] bg-[#0F172A] px-3.5 py-5 text-[#CBD5E1]">
+    <aside className="flex h-full w-full flex-col gap-5 border-r border-[#1E293B] bg-[#0F172A] px-3.5 py-5 text-[#CBD5E1]">
       <div className="flex items-center gap-3 px-1.5">
         {tenant.logo ? (
           // eslint-disable-next-line @next/next/no-img-element
@@ -300,18 +300,18 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
               // a closed dropdown holding the current page is highlighted itself; an open one highlights the sub-item
               const active = cur ? !isOpen : i.group ? false : isActive(i.href);
               const rowCls = cx(
-                'flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-[9px] text-left text-sm transition',
+                'flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-[9px] text-left text-sm transition',
                 active ? 'bg-[#1E3A8A] font-semibold text-white' : 'font-medium text-[#CBD5E1] hover:bg-[#1E293B]',
               );
               const inner = (
                 <>
                   <i.icon className="h-[18px] w-[18px] shrink-0" strokeWidth={1.8} />
-                  <span className="flex-1 truncate" title={i.label}>
+                  <span className="min-w-0 flex-1 truncate" title={i.label}>
                     {i.label}
                   </span>
                   {/* the "done" tick (set-up checklist); left out on dropdown rows, where the chevron needs the room */}
-                  {i.done && !(i.group && subs.length) && <Check className="h-4 w-4 text-[#22C55E]" strokeWidth={2.4} aria-label="Complete" />}
-                  {!!i.badge && <span className="rounded-full bg-[#1E293B] px-2 py-px text-xs font-semibold text-[#CBD5E1]">{i.badge}</span>}
+                  {i.done && !(i.group && subs.length) && <Check className="h-4 w-4 shrink-0 text-[#22C55E]" strokeWidth={2.4} aria-label="Complete" />}
+                  {!!i.badge && <span className="shrink-0 rounded-full bg-[#1E293B] px-2 py-px text-xs font-semibold text-[#CBD5E1]">{i.badge}</span>}
                 </>
               );
               const chevron = <ChevronDown className={cx('h-4 w-4 shrink-0 text-[#94A3B8] transition-transform duration-200', isOpen && 'rotate-180')} aria-hidden />;
@@ -337,7 +337,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                           aria-controls={menuId}
                           aria-label={`${isOpen ? 'Hide' : 'Show'} more ${i.label} options`}
                           title={`${isOpen ? 'Hide' : 'Show'} more ${i.label} options`}
-                          className="flex h-9 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[#1E293B]"
+                          className="flex h-9 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-[#1E293B]"
                         >
                           {chevron}
                         </button>
@@ -361,7 +361,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                                 aria-disabled="true"
                                 aria-hidden={isOpen ? undefined : true}
                                 title="More platforms are coming soon"
-                                className="ml-[30px] flex cursor-default items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] italic text-[#64748B]"
+                                className="ml-[26px] flex cursor-default items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] italic text-[#64748B]"
                               >
                                 <span className="truncate">{s.label}</span>
                               </span>
@@ -376,7 +376,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                               aria-current={on ? 'page' : undefined}
                               title={s.label}
                               className={cx(
-                                'ml-[30px] flex items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] transition',
+                                'ml-[26px] flex items-center gap-2 rounded-lg border-l border-[#334155] py-1.5 pl-3 pr-2 text-[13px] transition',
                                 on ? 'border-l-[#93C5FD] bg-[#1E293B] font-semibold text-white' : 'text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#E2E8F0]',
                               )}
                             >
@@ -473,12 +473,13 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
     <TenantCtx.Provider value={{ tenant, support, refreshTenant: () => void loadTenant() }}>
       <AddVehicleChooser />
       <div className="flex min-h-screen">
-        <div className="fixed inset-y-0 left-0 z-30 hidden lg:block">{sidebar}</div>
+        <div className="fixed inset-y-0 left-0 z-30 hidden w-64 lg:block">{sidebar}</div>
         {open && (
           <div className="fixed inset-0 z-40 lg:hidden">
             <div className="absolute inset-0 bg-black/40" onClick={() => setOpen(false)} />
-            <div className="relative h-full w-64">{sidebar}</div>
-            <button className="absolute left-[16.5rem] top-4 text-white" onClick={() => setOpen(false)}>
+            {/* phones: a little wider than the desktop sidebar so every label shows in full */}
+            <div className="relative h-full w-72 max-w-[82vw]">{sidebar}</div>
+            <button aria-label="Close menu" className="absolute left-[min(18.5rem,calc(82vw+0.5rem))] top-4 text-white" onClick={() => setOpen(false)}>
               <X />
             </button>
           </div>
