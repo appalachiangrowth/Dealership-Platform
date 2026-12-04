@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
 import { DesignRequestsService } from './design-requests.service.js';
-import { CurrentUser, Perms, PlatformOnly, TenantId } from '../common/decorators.js';
+import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Dealer Portal › Design & colours › "Request extra page or section" (permission "design"). */
@@ -25,6 +25,7 @@ export class DealerDesignRequestsController {
 /** Platform Admin › Design requests (platform owners only). */
 @Controller('platform/design-requests')
 @PlatformOnly()
+@RequirePlatformPermission('themes_feeds')
 export class PlatformDesignRequestsController {
   constructor(private readonly requests: DesignRequestsService) {}
 

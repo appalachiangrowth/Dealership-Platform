@@ -3,12 +3,13 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { CargurusService } from './cargurus.service.js';
 import { FeedsService } from '../feeds/feeds.service.js';
-import { CurrentUser, Perms, PlatformOnly, TenantId } from '../common/decorators.js';
+import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin tools (also platform-only by the global guard's default; stated here so it can never be opened by accident) */
 @Controller('api/cargurus')
 @PlatformOnly()
+@RequirePlatformPermission('themes_feeds')
 export class ApiCargurusController {
   constructor(private readonly cg: CargurusService) {}
 
@@ -92,6 +93,7 @@ export class DealerFeedsController {
 /** Platform Admin › CarGurus Feeds & Ingestion Audit */
 @Controller('platform/cargurus')
 @PlatformOnly()
+@RequirePlatformPermission('themes_feeds')
 export class PlatformCargurusController {
   constructor(private readonly cg: CargurusService) {}
 

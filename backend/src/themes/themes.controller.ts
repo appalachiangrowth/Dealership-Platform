@@ -3,12 +3,14 @@ import { FileFieldsInterceptor, FileInterceptor } from '@nestjs/platform-express
 import { memoryStorage } from 'multer';
 import { ThemeInstallerService } from './theme-installer.service.js';
 import { ThemesService } from './themes.service.js';
-import { CurrentUser, PlatformOnly } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin › Themes & releases, pricing and unlock requests */
 @Controller('platform')
 @PlatformOnly()
+// Teams & Permissions: "Themes, Feeds & Integrations"; paid licences and purchase requests also "Billing & Plans"
+@RequirePlatformPermission('themes_feeds')
 export class ThemesController {
   constructor(
     private readonly themes: ThemesService,
@@ -67,6 +69,8 @@ export class ThemesController {
     return this.installer.removeTheme(id, u);
   }
 
+  // the design list: also read by Platform settings (sign-ups) and a dealership's Theme licences tab
+  @RequirePlatformPermission('themes_feeds', 'billing_manage', 'tenants_manage')
   @Get('themes')
   list() {
     return this.themes.platformList();
@@ -82,26 +86,31 @@ export class ThemesController {
     return this.themes.addVersion(id, b, u);
   }
 
+  @RequirePlatformPermission('themes_feeds', 'billing_manage')
   @Get('theme-requests')
   requests(@Query('status') status?: string) {
     return this.themes.listRequests(status);
   }
 
+  @RequirePlatformPermission('themes_feeds', 'billing_manage')
   @Post('theme-requests/:id/approve')
   approve(@Param('id') id: string, @Body() b: { amount?: unknown; note?: string }, @CurrentUser() u: AuthUser) {
     return this.themes.reviewRequest(id, 'approve', b, u);
   }
 
+  @RequirePlatformPermission('themes_feeds', 'billing_manage')
   @Post('theme-requests/:id/decline')
   decline(@Param('id') id: string, @Body() b: { note?: string }, @CurrentUser() u: AuthUser) {
     return this.themes.reviewRequest(id, 'decline', b, u);
   }
 
+  @RequirePlatformPermission('themes_feeds', 'billing_manage', 'tenants_manage')
   @Post('tenants/:tenantId/licenses/:themeId')
   grant(@Param('tenantId') t: string, @Param('themeId') th: string, @CurrentUser() u: AuthUser) {
     return this.themes.grant(t, th, u);
   }
 
+  @RequirePlatformPermission('themes_feeds', 'billing_manage', 'tenants_manage')
   @Delete('tenants/:tenantId/licenses/:themeId')
   revoke(@Param('tenantId') t: string, @Param('themeId') th: string, @CurrentUser() u: AuthUser) {
     return this.themes.revoke(t, th, u);

@@ -1,12 +1,17 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import { PlatformService } from './platform.service.js';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service.js';
 import { AuditService } from '../audit/audit.service.js';
-import { CurrentUser, PlatformOnly } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, RequirePlatformPermission } from '../common/decorators.js';
+import { hasPlatform } from '../common/auth.guard.js';
+import { SETTINGS_GROUP_PERMISSION } from '../common/platform-permissions.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { FacebookService } from '../facebook/facebook.service.js';
 
-/** Platform Admin (platform owners only). Dealer-level actions use the /dealer/* endpoints with X-Tenant-Id. */
+/**
+ * Platform Admin (platform owners only). Dealer-level actions use the /dealer/* endpoints with X-Tenant-Id.
+ * Teams & Permissions: each endpoint names the modules a restricted team member needs (none = Super Admin only).
+ */
 @Controller('platform')
 @PlatformOnly()
 export class PlatformController {
@@ -17,43 +22,52 @@ export class PlatformController {
     private readonly fb: FacebookService,
   ) {}
 
+  @RequirePlatformPermission('tenants_manage')
   @Get('overview')
   overview() {
     return this.platform.overview();
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Get('jump')
   jump(@Query('q') q: string) {
     return this.platform.jump(q);
   }
 
+  /** the dealership list (also the dealership picker of the Leads, Visitors, SEO … pages): any team member */
+  @RequirePlatformPermission()
   @Get('tenants')
   tenants(@Query() q: { q?: string; status?: string }) {
     return this.platform.listTenants(q);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Post('tenants')
   createTenant(@Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.platform.createTenant(b, u);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Get('tenants/:id')
   inspect(@Param('id') id: string) {
     return this.platform.inspect(id);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Patch('tenants/:id')
   updateTenant(@Param('id') id: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.platform.updateTenant(id, b, u);
   }
 
   /** Facebook description style of a dealership: the 10 styles with a sample each, and the current choice */
+  @RequirePlatformPermission('facebook_admin', 'tenants_manage')
   @Get('tenants/:id/fb-copy-template')
   fbCopyTemplates(@Param('id') id: string) {
     return this.fb.copyTemplates(id);
   }
 
   /** { template: auto_rotate | template_1 … template_10 } */
+  @RequirePlatformPermission('facebook_admin', 'tenants_manage')
   @Put('tenants/:id/fb-copy-template')
   async setFbCopyTemplate(@Param('id') id: string, @Body() b: { template?: string }, @CurrentUser() u: AuthUser) {
     const out = await this.fb.setCopyTemplate(id, String(b.template || ''));
@@ -61,76 +75,80 @@ export class PlatformController {
     return out;
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Delete('tenants/:id')
   deleteTenant(@Param('id') id: string, @Query('confirm') confirm: string, @CurrentUser() u: AuthUser) {
     return this.platform.deleteTenant(id, confirm, u);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Get('inventory')
   inventory(@Query() q: { q?: string; tenantId?: string; status?: string; page?: string }) {
     return this.platform.inventory(q);
   }
 
+  @RequirePlatformPermission('leads_messages')
   @Get('leads')
   leads(@Query() q: { q?: string; tenantId?: string; status?: string; page?: string }) {
     return this.platform.leads(q);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Get('accounts')
   accounts(@Query() q: { filter?: string; q?: string }) {
     return this.platform.accounts(q);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Get('accounts/:id')
   account(@Param('id') id: string) {
     return this.platform.account(id);
   }
 
+  @RequirePlatformPermission('tenants_manage')
   @Patch('accounts/:id')
   updateAccount(@Param('id') id: string, @Body() b: { disabled?: boolean; password?: string }, @CurrentUser() u: AuthUser) {
     return this.platform.updateAccount(id, b, u);
   }
 
-  @Get('owners')
-  owners() {
-    return this.platform.owners();
-  }
+  // Platform owners: replaced by Teams & Permissions (/platform-admin/team, platform-team module)
 
-  @Post('owners')
-  createOwner(@Body() b: { login?: string; name?: string; email?: string; password?: string }, @CurrentUser() u: AuthUser) {
-    return this.platform.createOwner(b, u);
-  }
-
-  @Patch('owners/:id')
-  updateOwner(@Param('id') id: string, @Body() b: { name?: string; email?: string; password?: string; disabled?: boolean }, @CurrentUser() u: AuthUser) {
-    return this.platform.updateOwner(id, b, u);
-  }
-
-  @Delete('owners/:id')
-  deleteOwner(@Param('id') id: string, @CurrentUser() u: AuthUser) {
-    return this.platform.deleteOwner(id, u);
-  }
-
+  /** the whole log: "Team & Roles"; one dealership's history (its Activity tab): also "Dealerships & Tenants" */
   @Get('activity')
-  activity(@Query() q: { tenantId?: string; action?: string; page?: string }) {
+  @RequirePlatformPermission('team_manage', 'tenants_manage')
+  activity(@Query() q: { tenantId?: string; action?: string; page?: string }, @CurrentUser() u: AuthUser) {
+    if (!hasPlatform(u, ['team_manage']) && (!q.tenantId || q.tenantId === 'platform')) {
+      throw new ForbiddenException('Your Platform Admin account does not have access to this section');
+    }
     return this.platform.activity(q);
   }
 
+  /** a team member sees only the settings groups of their modules (SETTINGS_GROUP_PERMISSION) */
   @Get('settings')
-  getSettings() {
-    return this.settings.publicView();
+  @RequirePlatformPermission('themes_feeds', 'billing_manage', 'support_messages')
+  async getSettings(@CurrentUser() u: AuthUser) {
+    return this.visibleSettings(u, await this.settings.publicView());
   }
 
   @Put('settings')
+  @RequirePlatformPermission('themes_feeds', 'billing_manage', 'support_messages')
   async saveSettings(@Body() b: Record<string, Record<string, unknown>>, @CurrentUser() u: AuthUser) {
+    const denied = Object.keys(b || {}).filter((g) => !SETTINGS_GROUP_PERMISSION[g] || !hasPlatform(u, [SETTINGS_GROUP_PERMISSION[g]]));
+    if (denied.length && u.platformRole === 'MEMBER') throw new ForbiddenException(`Your Platform Admin account cannot change these settings: ${denied.join(', ')}`);
     const cargurusBefore = !!(await this.settings.all(true)).features.cargurus;
-    const out = await this.settings.save(b);
+    const out = this.visibleSettings(u, await this.settings.save(b));
     // the CarGurus default went from off to on: dealerships that follow the default start with their CarGurus feed ON
     if (!cargurusBefore && (await this.settings.all(true)).features.cargurus) await this.platform.activateCargurusForInheriting();
     await this.audit.record('platform.settings', { actor: u.login, detail: { groups: Object.keys(b || {}) } });
     return out;
   }
 
+  private visibleSettings<T extends object>(u: AuthUser, view: T): Partial<T> {
+    if (u.platformRole !== 'MEMBER') return view;
+    return Object.fromEntries(Object.entries(view).filter(([g]) => SETTINGS_GROUP_PERMISSION[g] && hasPlatform(u, [SETTINGS_GROUP_PERMISSION[g]]))) as Partial<T>;
+  }
+
+  @RequirePlatformPermission('facebook_admin')
   @Get('system')
   system() {
     return this.platform.system();

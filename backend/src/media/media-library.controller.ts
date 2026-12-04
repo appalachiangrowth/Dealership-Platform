@@ -2,12 +2,13 @@ import { Body, Controller, Get, Param, Patch, Post, Query, UploadedFiles, UseInt
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { MediaLibraryService } from './media-library.service.js';
-import { CurrentUser, PlatformOnly } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin › SEO & URLs › Images (platform owners only): one dealership's media library. */
 @Controller(['platform/media', 'admin/media'])
 @PlatformOnly()
+@RequirePlatformPermission('pages_seo', 'tenants_manage')
 export class MediaLibraryController {
   constructor(private readonly library: MediaLibraryService) {}
 

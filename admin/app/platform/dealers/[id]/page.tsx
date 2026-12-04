@@ -6,6 +6,7 @@ import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine,
 import { SupportMessages } from '@/components/SupportMessages';
 import { api, auth, siteUrl, DEALER_PORTAL_URL } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
+import { useSession } from '@/lib/session';
 import { useToast } from '@/components/toast';
 import { Badge, Button, Card, ErrorBox, Field, Input, LinkButton, Loading, Modal, PageHeader, Select, Stat, StatusBadge, Table, Tabs, Td, Toggle } from '@/components/ui';
 import { ago, dateTime } from '@/lib/format';
@@ -24,14 +25,18 @@ export default function DealerInspector() {
   const [delOpen, setDelOpen] = useState(false);
   // the unread-messages badge follows changes made on the Messages tab (kept apart from `data`, which would reset the forms)
   const [unreadLive, setUnread] = useState<number | null>(null);
+  // Teams & Permissions: the Messages tab needs "Support & Tickets"
+  const { canPlatform } = useSession();
+  const canSupport = canPlatform('support_messages');
   useEffect(() => {
+    if (!canSupport) return;
     const on = () =>
       api<{ byDealer: Record<string, number> }>('/platform/support-messages/count')
         .then((r) => setUnread(r.byDealer[id] || 0))
         .catch(() => {});
     window.addEventListener('pa:support-messages', on);
     return () => window.removeEventListener('pa:support-messages', on);
-  }, [id]);
+  }, [id, canSupport]);
 
   useEffect(() => {
     if (data)
@@ -72,7 +77,7 @@ export default function DealerInspector() {
     window.open(`${DEALER_PORTAL_URL}/support#${hash}`, '_blank', 'noopener');
   };
 
-  const supportUnread: number = unreadLive ?? data.supportUnread ?? 0;
+  const supportUnread: number = canSupport ? (unreadLive ?? data.supportUnread ?? 0) : 0;
   return (
     <>
       <PageHeader
@@ -122,7 +127,7 @@ export default function DealerInspector() {
         onChange={setTab}
         tabs={[
           { id: 'overview', label: 'Overview' },
-          {
+          ...(!canSupport ? [] : [{
             id: 'messages',
             label: (
               <span className="inline-flex items-center gap-1.5">
@@ -130,7 +135,7 @@ export default function DealerInspector() {
                 {supportUnread > 0 && <span className="rounded-full bg-red-600 px-1.5 text-[10px] font-bold text-white">{supportUnread}</span>}
               </span>
             ),
-          },
+          }]),
           { id: 'business', label: 'Business details' },
           { id: 'team', label: `Team (${data.users.length})` },
           { id: 'settings', label: 'Settings' },
@@ -161,7 +166,7 @@ export default function DealerInspector() {
         </div>
       )}
 
-      {tab === 'messages' && (
+      {tab === 'messages' && canSupport && (
         <Card pad={false} title="Support messages from this dealership">
           <SupportMessages dealerId={t.id} initialStatus="all" showDealer={false} />
         </Card>

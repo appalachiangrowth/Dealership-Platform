@@ -14,6 +14,7 @@ import { TenantsService, checkPassword, hashPassword } from '../tenants/tenants.
 import { signToken } from '../common/jwt.js';
 import { clean, primarySitesDomain, rateLimit } from '../common/util.js';
 import { PERMISSIONS, ROLES, CUSTOM_ALLOWED } from '../common/permissions.js';
+import { PLATFORM_PERMISSIONS, PLATFORM_PRESETS, PLATFORM_ROLES, effectivePlatformPerms, normRole } from '../common/platform-permissions.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { ChangePasswordDto, LoginDto, SetupDto, SignupDto } from './auth.dto.js';
 import { forgetAuthCache } from '../common/auth.guard.js';
@@ -44,7 +45,8 @@ export class AuthService {
       await this.prisma.platformOwner.update({ where: { id: o.id }, data: { lastLoginAt: new Date() } });
       await this.prisma.loginEvent.create({ data: { login, success: true, ip, ownerId: o.id } });
       await this.audit.record('login', { actor: login, ip });
-      return { token: signToken({ sub: o.id, kind: 'owner' }), kind: 'owner' as const };
+      const role = normRole(o.role);
+      return { token: signToken({ sub: o.id, kind: 'owner', role, perms: role === 'SUPER_ADMIN' ? ['*'] : effectivePlatformPerms(role, o.permissions) }), kind: 'owner' as const };
     }
 
     const candidates = await this.prisma.dealerUser.findMany({
@@ -83,7 +85,15 @@ export class AuthService {
       support: support.support,
       catalog: { permissions: PERMISSIONS, roles: ROLES, customAllowed: CUSTOM_ALLOWED },
     };
-    if (user.kind === 'owner') return { ...base, tenant: null };
+    if (user.kind === 'owner') {
+      return {
+        ...base,
+        // Platform Admin Teams & Permissions: what this login may open (Super Admin: every module)
+        user: { ...base.user, platformRole: user.platformRole, platformPerms: user.platformPerms || [] },
+        platformCatalog: { permissions: PLATFORM_PERMISSIONS, roles: PLATFORM_ROLES, presets: PLATFORM_PRESETS },
+        tenant: null,
+      };
+    }
     const t = await this.tenants.get(user.tenantId!);
     const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId: t.id }, select: { logo: true, name: true, siteUrl: true } });
     return {
@@ -118,9 +128,10 @@ export class AuthService {
   /** Self-serve account deactivation / deletion for the authenticated user */
   async deleteAccount(user: AuthUser) {
     if (user.kind === 'owner') {
-      const remainingOwners = await this.prisma.platformOwner.count({ where: { disabled: false, NOT: { id: user.id } } });
-      if (remainingOwners === 0) {
-        throw new BadRequestException('Cannot delete the only active platform administrator account.');
+      // at least one active Super Admin must remain (a team member can always leave)
+      if (user.platformRole !== 'MEMBER') {
+        const remainingSupers = await this.prisma.platformOwner.count({ where: { disabled: false, role: 'SUPER_ADMIN', NOT: { id: user.id } } });
+        if (remainingSupers === 0) throw new BadRequestException('Cannot delete the only active Super Admin account.');
       }
       await this.prisma.platformOwner.update({
         where: { id: user.id },
@@ -159,10 +170,10 @@ export class AuthService {
     if (process.env.SETUP_KEY && dto.setupKey !== process.env.SETUP_KEY) throw new ForbiddenException('Wrong setup key');
     const login = clean(dto.login, 120).toLowerCase();
     const o = await this.prisma.platformOwner.create({
-      data: { login, name: clean(dto.name, 120), email: login.includes('@') ? login : '', passwordHash: await hashPassword(dto.password) },
+      data: { login, name: clean(dto.name, 120), email: login.includes('@') ? login : '', passwordHash: await hashPassword(dto.password), role: 'SUPER_ADMIN' },
     });
     await this.audit.record('setup.owner', { actor: login, ip });
-    return { token: signToken({ sub: o.id, kind: 'owner' }), kind: 'owner' as const };
+    return { token: signToken({ sub: o.id, kind: 'owner', role: 'SUPER_ADMIN', perms: ['*'] }), kind: 'owner' as const };
   }
 
   /** "New dealer? Create your dealership account" */

@@ -29,6 +29,7 @@ import { SeoModule } from './seo/seo.module.js';
 import { DesignRequestsModule } from './design-requests/design-requests.module.js';
 import { ActivityModule } from './activity/activity.module.js';
 import { SupportModule } from './support/support.module.js';
+import { PlatformTeamModule } from './platform-team/platform-team.module.js';
 import { AuthGuard } from './common/auth.guard.js';
 
 @Module({
@@ -63,6 +64,7 @@ import { AuthGuard } from './common/auth.guard.js';
     DealsModule,
     ActivityModule,
     SupportModule,
+    PlatformTeamModule,
   ],
   controllers: [AppController],
   providers: [{ provide: APP_GUARD, useClass: AuthGuard }],

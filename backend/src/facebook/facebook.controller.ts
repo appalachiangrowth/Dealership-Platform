@@ -3,7 +3,7 @@ import { AnyFilesInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { FacebookService, FB_TMP, fbUploadName } from './facebook.service.js';
-import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
+import { CurrentUser, Perms, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { FbRateLimit, FbRateLimitGuard } from './fb-rate-limit.js';
 import {
@@ -26,6 +26,8 @@ export const FB_UPLOAD_MAX_FILES = 20;
  */
 @Controller('dealer/facebook')
 @Perms('inventory')
+// Platform Admin team members in support mode: "Facebook & Proxies" or "Dealerships & Tenants"
+@RequirePlatformPermission('facebook_admin', 'tenants_manage')
 @UseGuards(FbRateLimitGuard)
 export class FacebookController {
   constructor(private readonly fb: FacebookService) {}

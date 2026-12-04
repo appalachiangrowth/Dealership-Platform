@@ -3,12 +3,13 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { DealsService } from './deals.service.js';
 import { pdfFile } from './deals.controller.js';
-import { CurrentUser, PlatformOnly } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin › Deal forms: the official fillable VSA 17A used by every dealership (a dealer's own upload wins). */
 @Controller('platform/state-forms')
 @PlatformOnly()
+@RequirePlatformPermission('tenants_manage')
 export class StateFormsController {
   constructor(private readonly deals: DealsService) {}
 

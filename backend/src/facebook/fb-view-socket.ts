@@ -71,7 +71,7 @@ export function attachFbViewSocket(server: Server, deps: { guard: AuthGuard; fb:
     const token = (protos.find((p) => p.startsWith('bearer.')) || '').slice(7);
     const tenant = (protos.find((p) => p.startsWith('tenant.')) || '').slice(7);
     void deps.guard
-      .checkSocket(token, tenant, ['inventory'])
+      .checkSocket(token, tenant, ['inventory'], ['facebook_admin', 'tenants_manage'])
       .then(({ user, tenantId }) => {
         wss.handleUpgrade(req, socket, head, (ws) => void serve(ws, user, tenantId));
       })

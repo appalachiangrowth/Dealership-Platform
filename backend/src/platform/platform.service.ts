@@ -1,8 +1,8 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { TenantsService, hashPassword, FEATURES } from '../tenants/tenants.service.js';
-import { clean, isEmail, normDomain, VALID_TENANT_ID } from '../common/util.js';
+import { clean, normDomain, VALID_TENANT_ID } from '../common/util.js';
 import { publicUser } from '../team/team.service.js';
 import type { Prisma, ReleaseChannel, TenantStatus } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
@@ -335,52 +335,7 @@ export class PlatformService {
 
   // ───────── Platform owners ─────────
 
-  async owners() {
-    const list = await this.prisma.platformOwner.findMany({ orderBy: { createdAt: 'asc' } });
-    return list.map(({ passwordHash: _p, ...o }) => o);
-  }
-
-  async createOwner(b: { login?: string; name?: string; email?: string; password?: string }, user: AuthUser) {
-    const login = clean(b.login, 120).toLowerCase();
-    if (!/^[a-z0-9._@+-]{3,120}$/.test(login)) throw new BadRequestException('Login: 3-120 characters');
-    if ((b.password || '').length < 8) throw new BadRequestException('Password must be at least 8 characters');
-    if (await this.prisma.platformOwner.findUnique({ where: { login } })) throw new ConflictException('That login exists');
-    const email = clean(b.email, 160).toLowerCase();
-    await this.prisma.platformOwner.create({
-      data: { login, name: clean(b.name, 120), email: isEmail(email) ? email : '', passwordHash: await hashPassword(b.password!) },
-    });
-    await this.audit.record('owner.create', { actor: user.login, detail: { login } });
-    return this.owners();
-  }
-
-  async updateOwner(id: string, b: { name?: string; email?: string; password?: string; disabled?: boolean }, user: AuthUser) {
-    const o = await this.prisma.platformOwner.findUnique({ where: { id } });
-    if (!o) throw new NotFoundException('Owner not found');
-    const data: Prisma.PlatformOwnerUpdateInput = {};
-    if (b.name !== undefined) data.name = clean(b.name, 120);
-    if (b.email !== undefined) data.email = clean(b.email, 160).toLowerCase();
-    if (b.password) {
-      if (b.password.length < 8) throw new BadRequestException('Password must be at least 8 characters');
-      data.passwordHash = await hashPassword(b.password);
-    }
-    if (typeof b.disabled === 'boolean') {
-      if (id === user.id) throw new ForbiddenException('You cannot disable yourself');
-      data.disabled = b.disabled;
-    }
-    await this.prisma.platformOwner.update({ where: { id }, data });
-    forgetAuthCache();
-    await this.audit.record('owner.update', { actor: user.login, detail: { login: o.login } });
-    return this.owners();
-  }
-
-  async deleteOwner(id: string, user: AuthUser) {
-    if (id === user.id) throw new ForbiddenException('You cannot delete yourself');
-    if ((await this.prisma.platformOwner.count({ where: { disabled: false } })) <= 1) throw new BadRequestException('At least one owner must remain');
-    await this.prisma.platformOwner.delete({ where: { id } });
-    forgetAuthCache();
-    await this.audit.record('owner.delete', { actor: user.login, detail: { id } });
-    return this.owners();
-  }
+  // Platform owners: see the platform-team module (Teams & Permissions)
 
   // ───────── Activity / system ─────────
 

@@ -3,7 +3,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { TenantsService } from '../tenants/tenants.service.js';
 import { CargurusService } from '../cargurus/cargurus.service.js';
-import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
+import { CurrentUser, Perms, RequirePlatformPermission, TenantId } from '../common/decorators.js';
 import { cleanSettingsPatch } from '../tenants/settings.fields.js';
 import type { AuthUser } from '../common/auth.types.js';
 
@@ -21,6 +21,8 @@ export class SettingsController {
     private readonly cargurus: CargurusService,
   ) {}
 
+  /** Platform Admin team members in support mode: also read by the CarGurus audit page ("Themes, Feeds & Integrations") */
+  @RequirePlatformPermission('tenants_manage', 'themes_feeds')
   @Get()
   async get(@TenantId() tenantId: string) {
     const t = await this.tenants.get(tenantId);

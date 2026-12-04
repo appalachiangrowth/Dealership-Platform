@@ -106,12 +106,17 @@ enum SmtpSecurity {
 
 // ───────────────────────── platform ─────────────────────────
 
+/// Platform Admin logins (Teams & Permissions). Existing rows are SUPER_ADMIN (full access) by default.
 model PlatformOwner {
   id           String    @id @default(uuid())
   login        String    @unique
   name         String    @default("")
   email        String    @default("")
   passwordHash String
+  /// SUPER_ADMIN: everything (wildcard) · MEMBER: only the modules in `permissions`
+  role         String    @default("SUPER_ADMIN")
+  /// MEMBER only: enabled module keys (pages_seo, visitor_intelligence, … see common/platform-permissions.ts)
+  permissions  String[]  @default([])
   disabled     Boolean   @default(false)
   lastLoginAt  DateTime?
   createdAt    DateTime  @default(now())

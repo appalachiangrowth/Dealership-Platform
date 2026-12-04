@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import { SupportService } from './support.service.js';
-import { CurrentUser, Perms, PlatformOnly, TenantId } from '../common/decorators.js';
+import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Dealer Portal › Contact Us (/dealer/support): every login of the dealership may write to the platform team. */
@@ -25,6 +25,7 @@ export class DealerSupportController {
 /** Platform Admin › Support messages (platform owners only). */
 @Controller('platform/support-messages')
 @PlatformOnly()
+@RequirePlatformPermission('support_messages')
 export class PlatformSupportController {
   constructor(private readonly support: SupportService) {}
 

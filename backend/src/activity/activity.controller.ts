@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
 import { ActivityService, type TrackInput } from './activity.service.js';
-import { ClientIp, Perms, PlatformOnly, Public, TenantId } from '../common/decorators.js';
+import { ClientIp, Perms, PlatformOnly, Public, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 
 /** first value of a header that may be URL-encoded (Vercel) */
 const hv = (v?: string) => {
@@ -55,6 +55,7 @@ export class ActivityDealerController {
 /** Platform Admin › Visitor Intelligence (platform owners only). */
 @Controller('platform/visitors')
 @PlatformOnly()
+@RequirePlatformPermission('visitor_intelligence')
 export class ActivityPlatformController {
   constructor(private readonly activity: ActivityService) {}
 

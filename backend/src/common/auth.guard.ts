@@ -1,8 +1,9 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { ANY_USER, IS_PUBLIC, PERMS, PLATFORM_ONLY } from './decorators.js';
+import { ANY_USER, IS_PUBLIC, PERMS, PLATFORM_ONLY, PLATFORM_PERMS } from './decorators.js';
 import { ALL_PERMISSIONS, Permission, permsFor, DealerRoleId } from './permissions.js';
+import { effectivePlatformPerms, normRole, type PlatformPermission } from './platform-permissions.js';
 import type { AuthUser, AuthedRequest } from './auth.types.js';
 import { verifyToken } from './jwt.js';
 
@@ -14,6 +15,12 @@ import { verifyToken } from './jwt.js';
  *                       platform owners pick one with the X-Tenant-Id header ("support mode").
  *  - @AnyUser()       → any login
  * Endpoints without any of these default to platform-only, so nothing is accidentally open.
+ *
+ * Platform Admin Teams & Permissions (common/platform-permissions.ts): a Super Admin passes every platform check.
+ * A restricted team member (MEMBER) needs @RequirePlatformPermission(...) on the endpoint and one of its modules;
+ * a platform endpoint without that decorator is Super Admin only. In support mode (a dealership endpoint with
+ * X-Tenant-Id) a member needs "Dealerships & Tenants" — or one of the modules the endpoint names with
+ * @RequirePlatformPermission.
  */
 /** token → user, dealership id → status: kept for a few seconds so most requests need no database trip at all */
 const USER_TTL = 20_000;
@@ -36,6 +43,15 @@ export function forgetAuthCache() {
   userCache.clear();
   tenantCache.clear();
 }
+
+const NO_ACCESS = 'Your Platform Admin account does not have access to this section';
+/** a restricted Platform Admin team member (not a Super Admin) */
+const isMember = (u: AuthUser) => u.kind === 'owner' && u.platformRole === 'MEMBER';
+/** Super Admin, or a member with ANY of the modules */
+export const hasPlatform = (u: AuthUser, need: PlatformPermission[]) =>
+  u.kind === 'owner' && (u.platformRole !== 'MEMBER' || need.some((p) => (u.platformPerms || []).includes(p)));
+/** a copy: the request adds tenantId / support to it */
+const copyUser = (u: AuthUser): AuthUser => ({ ...u, perms: [...u.perms], ...(u.platformPerms ? { platformPerms: [...u.platformPerms] } : {}) });
 
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -63,18 +79,30 @@ export class AuthGuard implements CanActivate {
 
     if (anyUser && !perms) return true;
 
+    const platformPerms = this.meta<PlatformPermission[]>(PLATFORM_PERMS, ctx);
+
     if (perms) {
       const tenantId = await this.resolveTenant(req);
       req.tenantId = tenantId;
       req.auth.tenantId = tenantId;
+      // a restricted Platform Admin member in support mode: the modules this endpoint names decide
+      if (isMember(req.auth) && platformPerms?.length) {
+        if (!hasPlatform(req.auth, platformPerms)) throw new ForbiddenException(NO_ACCESS);
+        return true;
+      }
       if (perms.length && !perms.some((p) => req.auth!.perms.includes(p))) {
-        throw new ForbiddenException('You do not have permission for this');
+        throw new ForbiddenException(isMember(req.auth) ? NO_ACCESS : 'You do not have permission for this');
       }
       return true;
     }
 
     if (platformOnly || !anyUser) {
       if (req.auth.kind !== 'owner') throw new ForbiddenException('Platform Admin only');
+      if (isMember(req.auth)) {
+        // no decorator: Super Admin only · empty list: any Platform Admin login · otherwise any of the modules
+        if (!platformPerms) throw new ForbiddenException('Only a Super Admin can do this');
+        if (platformPerms.length && !hasPlatform(req.auth, platformPerms)) throw new ForbiddenException(NO_ACCESS);
+      }
       return true;
     }
     return true;
@@ -84,13 +112,15 @@ export class AuthGuard implements CanActivate {
    * The same login / dealership / permission checks as an HTTP request, for a WebSocket (FB Poster live view).
    * tenantHeader: the dealership a platform owner picked (support mode), like the X-Tenant-Id header.
    */
-  async checkSocket(token: string, tenantHeader: string, perms: Permission[]): Promise<{ user: AuthUser; tenantId: string }> {
+  async checkSocket(token: string, tenantHeader: string, perms: Permission[], platformPerms: PlatformPermission[] = []): Promise<{ user: AuthUser; tenantId: string }> {
     const user = token ? await this.loadUser(token) : null;
     if (!user) throw new UnauthorizedException('Please log in');
     const req: AuthedRequest = { auth: user, headers: { 'x-tenant-id': tenantHeader || undefined } };
     const tenantId = await this.resolveTenant(req);
     user.tenantId = tenantId;
-    if (perms.length && !perms.some((p) => user.perms.includes(p))) throw new ForbiddenException('You do not have permission for this');
+    if (isMember(user) && platformPerms.length) {
+      if (!hasPlatform(user, platformPerms)) throw new ForbiddenException(NO_ACCESS);
+    } else if (perms.length && !perms.some((p) => user.perms.includes(p))) throw new ForbiddenException('You do not have permission for this');
     return { user, tenantId };
   }
 
@@ -123,17 +153,30 @@ export class AuthGuard implements CanActivate {
     if (!p) return null;
     const hit = fresh(userCache, token, USER_TTL);
     // a copy: the request adds tenantId / support to it
-    if (hit) return hit.user ? { ...hit.user, perms: [...hit.user.perms] } : null;
+    if (hit) return hit.user ? copyUser(hit.user) : null;
     const user = await this.lookupUser(p);
     userCache.set(token, { at: Date.now(), user });
-    return user ? { ...user, perms: [...user.perms] } : null;
+    return user ? copyUser(user) : null;
   }
 
   private async lookupUser(p: NonNullable<ReturnType<typeof verifyToken>>): Promise<AuthUser | null> {
     if (p.kind === 'owner') {
       const o = await this.prisma.platformOwner.findUnique({ where: { id: p.sub } });
       if (!o || o.disabled) return null;
-      return { kind: 'owner', id: o.id, login: o.login, name: o.name, email: o.email, role: 'OWNER', perms: [...ALL_PERMISSIONS] };
+      const platformRole = normRole(o.role);
+      const platformPerms = effectivePlatformPerms(platformRole, o.permissions);
+      return {
+        kind: 'owner',
+        id: o.id,
+        login: o.login,
+        name: o.name,
+        email: o.email,
+        role: platformRole,
+        platformRole,
+        platformPerms,
+        // support mode (working inside a dealership): Super Admins and "Dealerships & Tenants" get the full portal
+        perms: platformRole === 'SUPER_ADMIN' || platformPerms.includes('tenants_manage') ? [...ALL_PERMISSIONS] : [],
+      };
     }
     // the user and the dealership status in ONE database trip
     const u = await this.prisma.dealerUser.findUnique({ where: { id: p.sub }, include: { tenant: { select: { status: true } } } });

@@ -2,12 +2,13 @@ import { BadRequestException, Body, Controller, Delete, Get, Headers, Param, Pat
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { SitePagesService } from './site-pages.service.js';
-import { CurrentUser, PlatformOnly, Public } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, Public, RequirePlatformPermission } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin › Pages & SEO */
 @Controller('platform/pages')
 @PlatformOnly()
+@RequirePlatformPermission('pages_seo')
 export class SitePagesController {
   constructor(private readonly pages: SitePagesService) {}
 

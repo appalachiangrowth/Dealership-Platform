@@ -3,12 +3,15 @@
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
+import { useSession } from '@/lib/session';
 import { useToast } from '@/components/toast';
 import { Badge, Button, Card, Field, Input, Loading, PageHeader, Select, Tabs, Textarea, Toggle } from '@/components/ui';
 
 export default function PlatformSettings() {
   const { data, setData, loading } = useApi('/platform/settings');
-  const themes = useApi('/platform/themes');
+  const { canPlatform } = useSession();
+  // the sign-up tab lists the designs; a team member without access to them simply gets no list
+  const themes = useApi(canPlatform('themes_feeds', 'billing_manage', 'tenants_manage') ? '/platform/themes' : null);
   const [f, setF] = useState<any>(null);
   const [tab, setTab] = useState('mail');
   const [busy, setBusy] = useState(false);
@@ -16,6 +19,20 @@ export default function PlatformSettings() {
   useEffect(() => {
     if (data) setF(JSON.parse(JSON.stringify(data)));
   }, [data]);
+  // Teams & Permissions: the server only sends the groups this login may see — one tab per group present
+  const allTabs = [
+    { id: 'mail', group: 'smtp', label: 'Mail server' },
+    { id: 'signup', group: 'signup', label: 'Sign-ups' },
+    { id: 'feeds', group: 'feeds', label: 'Feeds' },
+    { id: 'keys', group: 'keys', label: 'Integrations' },
+    { id: 'support', group: 'support', label: 'Support' },
+  ];
+  const tabs = f ? allTabs.filter((t) => f[t.group]) : [];
+  const tabIds = tabs.map((t) => t.id).join();
+  useEffect(() => {
+    const ids = tabIds ? tabIds.split(',') : [];
+    if (ids.length && !ids.includes(tab)) setTab(ids[0]);
+  }, [tabIds, tab]);
   if (loading || !f) return <Loading />;
 
   const set = (g: string, k: string, v: unknown) => setF({ ...f, [g]: { ...f[g], [k]: v } });
@@ -59,18 +76,8 @@ export default function PlatformSettings() {
   return (
     <>
       <PageHeader title="Platform settings" />
-      <Tabs
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          { id: 'mail', label: 'Mail server' },
-          { id: 'signup', label: 'Sign-ups' },
-          { id: 'feeds', label: 'Feeds' },
-          { id: 'keys', label: 'Integrations' },
-          { id: 'support', label: 'Support' },
-        ]}
-      />
-      {tab === 'mail' && (
+      <Tabs value={tab} onChange={setTab} tabs={tabs.map(({ id, label }) => ({ id, label }))} />
+      {tab === 'mail' && f.smtp && (
         <Card title="Mail server (SMTP)" actions={<SaveBtn g="smtp" />} className="max-w-3xl">
           <p className="mb-4 text-sm text-slate-500">Used for every dealership’s inquiries and replies, unless a dealer sets their own server.</p>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -90,7 +97,7 @@ export default function PlatformSettings() {
           </div>
         </Card>
       )}
-      {tab === 'signup' && (
+      {tab === 'signup' && f.signup && (
         <Card title="New dealer sign-ups" actions={<SaveBtn g="signup" />} className="max-w-3xl">
           <div className="space-y-4">
             <Toggle checked={!!f.signup.enabled} onChange={(v) => set('signup', 'enabled', v)} label="Allow new dealers to create an account" />
@@ -107,7 +114,7 @@ export default function PlatformSettings() {
           </div>
         </Card>
       )}
-      {tab === 'feeds' && (
+      {tab === 'feeds' && f.feeds && (
         <Card title="Feeds" actions={<SaveBtn g="feeds" />} className="max-w-3xl">
           <div className="space-y-4">
             <Toggle checked={!!f.feeds.inventoryXml} onChange={(v) => set('feeds', 'inventoryXml', v)} label="Public inventory.xml on every dealer website" />
@@ -116,7 +123,7 @@ export default function PlatformSettings() {
           </div>
         </Card>
       )}
-      {tab === 'keys' && (
+      {tab === 'keys' && f.keys && (
         <Card title="Integrations" actions={<SaveBtn g="keys" />} className="max-w-3xl">
           <div className="grid gap-4 sm:grid-cols-2">
             {secret('keys', 'googleMaps', 'Google Maps API key')}
@@ -127,7 +134,7 @@ export default function PlatformSettings() {
           </div>
         </Card>
       )}
-      {tab === 'support' && (
+      {tab === 'support' && f.support && (
         <Card title="Support contact shown to dealers" actions={<SaveBtn g="support" />} className="max-w-3xl">
           <div className="grid gap-4 sm:grid-cols-2">
             {text('support', 'email', 'Email', undefined, 'email')}

@@ -4,10 +4,11 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  Gauge, Building2, Car, Inbox, Activity, Users, Palette, ToggleRight, Settings, ShieldCheck, ScrollText, Server, LogOut, Menu, Plus, Search, KeyRound, Rss, X, FileText, Globe, MessageSquarePlus, FileSignature, LifeBuoy,
+  Gauge, Building2, Car, Inbox, Activity, Users, Palette, ToggleRight, Settings, ShieldCheck, ScrollText, Server, LogOut, Menu, Plus, Search, KeyRound, Rss, X, FileText, Globe, MessageSquarePlus, FileSignature, LifeBuoy, Lock,
 } from 'lucide-react';
 import { api, auth, DEALER_PORTAL_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
+import { canOpen } from '@/lib/platform-access';
 import { Loading, cx } from './ui';
 
 const NAV: { title: string; items: { href: string; label: string; icon: React.ElementType; badge?: 'designRequests' | 'supportMessages' }[] }[] = [
@@ -39,7 +40,7 @@ const NAV: { title: string; items: { href: string; label: string; icon: React.El
   {
     title: 'Access',
     items: [
-      { href: '/platform/owners', label: 'Platform owners', icon: ShieldCheck },
+      { href: '/platform/team', label: 'Team & permissions', icon: ShieldCheck },
       { href: '/platform/activity', label: 'Activity log', icon: ScrollText },
       { href: '/platform/system', label: 'System', icon: Server },
     ],
@@ -129,14 +130,38 @@ function useCountBadge(enabled: boolean, path: string, event: string, pick: (r: 
   return n;
 }
 
+/** a restricted team member opened a page their account has no access to (e.g. a typed or bookmarked address) */
+function AccessRestricted({ home }: { home: string }) {
+  return (
+    <div className="mx-auto mt-10 max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-amber-50 text-amber-600">
+        <Lock className="h-6 w-6" />
+      </div>
+      <h1 className="mt-4 text-lg font-bold text-slate-900">Access restricted</h1>
+      <p className="mt-1.5 text-sm text-slate-500">Your Platform Admin account does not include this section. Ask a Super Admin if you need access.</p>
+      <Link href={home} className="mt-5 inline-flex items-center justify-center rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+        Go to my first section
+      </Link>
+    </div>
+  );
+}
+
 export function PlatformShell({ children }: { children: React.ReactNode }) {
-  const { me, loading, logout } = useSession();
+  const { me, loading, logout, canPlatform } = useSession();
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const isOwner = !loading && me?.user.kind === 'owner';
-  const newDesignRequests = useCountBadge(isOwner, '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
-  const unreadSupport = useCountBadge(isOwner, '/platform/support-messages/count', 'pa:support-messages', (r) => Number(r.unread) || 0);
+  // Teams & Permissions: only the counts this login may read
+  const newDesignRequests = useCountBadge(isOwner && canPlatform('themes_feeds'), '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
+  const unreadSupport = useCountBadge(isOwner && canPlatform('support_messages'), '/platform/support-messages/count', 'pa:support-messages', (r) => Number(r.unread) || 0);
+  // the sidebar without the sections this login has no access to
+  const nav = isOwner
+    ? NAV.map((g) => ({ ...g, items: g.items.filter((i) => canOpen(me!.user, i.href)) })).filter((g) => g.items.length)
+    : [];
+  const home = nav[0]?.items[0]?.href || '/platform/account';
+  const routeOk = isOwner && canOpen(me!.user, pathname);
+  const isSuper = me?.user.platformRole !== 'MEMBER';
 
   useEffect(() => {
     if (loading) return;
@@ -148,6 +173,10 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
     }
     else auth.setSupportTenant('');
   }, [me, loading, router]);
+  // a member without the Overview lands on their first section
+  useEffect(() => {
+    if (isOwner && pathname === '/platform' && !routeOk) router.replace(home);
+  }, [isOwner, pathname, routeOk, home, router]);
   useEffect(() => setOpen(false), [pathname]);
 
   if (loading || !me || me.user.kind !== 'owner') return <Loading />;
@@ -163,7 +192,7 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
         </div>
       </div>
       <nav className="flex-1 space-y-5 overflow-y-auto px-3 pb-4">
-        {NAV.map((g) => (
+        {nav.map((g) => (
           <div key={g.title}>
             <div className="px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-600">{g.title}</div>
             {g.items.map((i) => (
@@ -189,10 +218,17 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
         ))}
       </nav>
       <div className="flex items-center gap-2 border-t border-slate-800 p-4">
-        <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-700 text-xs font-bold text-white">PO</div>
+        <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-700 text-xs font-bold text-white">
+          {(me.user.name || me.user.login || '?')
+            .split(/[\s@.]+/)
+            .filter(Boolean)
+            .slice(0, 2)
+            .map((w) => w.charAt(0).toUpperCase())
+            .join('')}
+        </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-xs font-semibold text-white">{me.user.name || me.user.login}</div>
-          <div className="text-[10px] text-slate-500">Platform owner</div>
+          <div className="text-[10px] text-slate-500">{isSuper ? 'Super Admin' : 'Team member'}</div>
         </div>
         <Link href="/platform/account" title="Password" className="p-1 text-slate-500 hover:text-white">
           <KeyRound className="h-4 w-4" />
@@ -222,14 +258,18 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
             <Menu className="h-5 w-5" />
           </button>
           <div className="text-sm text-slate-400">{pathname.replace('/platform', 'Platform') || 'Platform'}</div>
-          <div className="flex items-center gap-3">
-            <Jump />
-            <Link href="/platform/dealers/new" className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700">
-              <Plus className="h-4 w-4" /> Add dealership
-            </Link>
-          </div>
+          {canPlatform('tenants_manage') && (
+            <div className="flex items-center gap-3">
+              <Jump />
+              <Link href="/platform/dealers/new" className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+                <Plus className="h-4 w-4" /> Add dealership
+              </Link>
+            </div>
+          )}
         </header>
-        <main className={cx('mx-auto w-full flex-1', /^\/platform\/pages\/[^/]+$/.test(pathname) ? 'max-w-none' : 'max-w-7xl px-4 py-6 sm:px-8 sm:py-8')}>{children}</main>
+        <main className={cx('mx-auto w-full flex-1', /^\/platform\/pages\/[^/]+$/.test(pathname) ? 'max-w-none' : 'max-w-7xl px-4 py-6 sm:px-8 sm:py-8')}>
+          {routeOk ? children : pathname === '/platform' ? <Loading /> : <AccessRestricted home={home} />}
+        </main>
       </div>
     </div>
   );
