@@ -3,7 +3,7 @@
 /**
  * Every "+ Add vehicle" link in the portal asks first:
  *  · Add Manually → /dealer/inventory/ai?mode=manual: VIN + Decode VIN, photos and the full form (no mode cards)
- *  · Add with AI  → /dealer/inventory/ai: Photos & VIN or Walkaround Video
+ *  · Add with AI  → /dealer/inventory/ai: Photos & VIN or Walk-around video
  * (Clicks on links to /dealer/inventory/new are caught here; openAddVehicleChooser() opens it from code.)
  */
 import { useEffect, useState } from 'react';
@@ -81,7 +81,7 @@ export function AddVehicleChooser() {
             </span>
             <span className="text-base font-bold text-[#0F172A]">Add Manually</span>
             <span className="text-[13px] leading-relaxed text-[#475569]">
-              Enter the VIN and click Decode VIN: year, make, model, trim, engine and more fill in the full form. Check it, add price, mileage and photos, and save.
+              Enter the VIN and click Decode VIN to automatically populate the vehicle details. Verify the information, then enter the price, mileage, stock number, color, and upload photos.
             </span>
             <span className="mt-auto flex items-center text-xs font-semibold text-[#1D4ED8]">
               Decode VIN &amp; fill in the form
@@ -101,7 +101,7 @@ export function AddVehicleChooser() {
             </span>
             <span className="text-base font-bold text-[#0F172A]">Add with AI</span>
             <span className="text-[13px] leading-relaxed text-[#475569]">
-              Upload vehicle photos or one walkaround video. AI reads the VIN, colors, mileage and features and fills in the form for you to check.
+              Upload vehicle photos or a walkaround video. AI detects the VIN, color, mileage, and features, then automatically fills in the form for you to review.
             </span>
             <span className="mt-auto flex items-center gap-3 text-xs font-semibold text-[#5B3FD6]">
               <span className="inline-flex items-center gap-1">

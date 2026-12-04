@@ -7,7 +7,7 @@
  *  · Add with AI (default) — two cards at the top:
  *     · Photos & VIN — type or scan the VIN (looks itself up), upload photos (AI reads them when it is on).
  *       The full vehicle form is always open below, so a dealer can also simply fill it in by hand.
- *     · Walkaround Video — one video; AI takes the photos, VIN, mileage and spoken notes from it.
+ *     · Walk-around video — one video; AI takes the photos, VIN, mileage and spoken notes from it.
  * "Only you can answer these" (price, mileage, stock number, history) stays at the top. Every form value is tagged
  * VIN / AI / You / Needs you and can be changed; values the dealer changed are kept when AI finishes later. A VIN
  * decode, the photo reading and the video reading fill the form in place (no popups). Publishing uploads the
@@ -125,10 +125,11 @@ type You = { price: string; condition: string; owners: string; accidents: string
 type Res = { v: Record<string, string>; src: Record<string, string>; ev: Record<string, string>; ok: Record<string, boolean> };
 type Note = { kind: 'ok' | 'bad' | 'warn' | 'info'; icon: string; html: React.ReactNode };
 type AiState = 'idle' | 'waiting' | 'running' | 'done' | 'error';
-/** manual = Add Manually (VIN + Decode VIN, photos, full form) · photos = Photos & VIN · video = Walkaround Video */
+/** manual = Add Manually (VIN + Decode VIN, photos, full form) · photos = Photos & VIN · video = Walk-around video */
 type Mode = 'manual' | 'photos' | 'video';
 const MANUAL_HINT = 'Enter VIN and click Decode VIN to continue.';
-const AUTO_HINT = 'Looks up automatically when all 17 characters are entered.';
+// no standing hint under the VIN box (it still looks up by itself at 17 characters; decoding / error messages still show)
+const AUTO_HINT = '';
 /** the VIN box with its Scan icon and phone layout (on top of AQ_CSS) */
 const ENTRY_CSS = `
 /* VIN box and Photos box: a soft animated outline around the card only (inside, layout and inputs are unchanged) */
@@ -1356,7 +1357,7 @@ export default function AiAddVehiclePage() {
                 '✨ Rewrite with the final details'
               )}
             </button>
-            <span className="hint">Uses the details above, including your notes.</span>
+            <span className="hint">It uses the details above, including your notes.</span>
           </div>
         )}
       </div>
@@ -1373,7 +1374,7 @@ export default function AiAddVehiclePage() {
                     {numMark(n, photos.length > 0)}
                     <div style={{ flex: 1 }}>
                       <h2>{mode === 'video' ? 'Photos From Your Video' : 'Photos'}</h2>
-                      <p>AI reads colors, interior, features and the mileage from these.</p>
+                      <p>AI detects mileage, colors, interior, and features from your uploads.</p>
                     </div>
                   </div>
                   )}
@@ -1460,7 +1461,7 @@ export default function AiAddVehiclePage() {
               <p>
                 {mode === 'manual'
                   ? 'Decode the VIN to fill in the details, then check and complete the form below.'
-                  : 'Choose how: Photos & VIN, or one Walkaround Video. The VIN and AI fill in the details; check and complete the form below.'}
+                  : 'Choose how: Photos & VIN, or one walk-around video. The VIN and AI fill in the details; check and complete the form below.'}
               </p>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
@@ -1500,7 +1501,7 @@ export default function AiAddVehiclePage() {
                   <span>
                     <b style={{ fontSize: 15 }}>Photos &amp; VIN</b>
                     <br />
-                    <span className="hint">Type or scan the VIN, add your photos, check the form below.</span>
+                    <span className="hint">Type or scan the VIN, upload photos, and review the form below.</span>
                   </span>
                 </button>
                 <button
@@ -1512,9 +1513,9 @@ export default function AiAddVehiclePage() {
                 >
                   <span className="ic">🎥</span>
                   <span>
-                    <b style={{ fontSize: 15 }}>Walkaround Video</b> <span className="chip s-ai">Fastest</span>
+                    <b style={{ fontSize: 15 }}>Walk-around video</b> <span className="chip s-ai">Fastest</span>
                     <br />
-                    <span className="hint">Step 1: upload one video. AI finds the VIN, photos, mileage and your notes.</span>
+                    <span className="hint">Step 1: Upload one video. AI captures the VIN, photos, mileage, and spoken details.</span>
                   </span>
                 </button>
               </div>
@@ -1526,7 +1527,7 @@ export default function AiAddVehiclePage() {
                   <div className="hd">
                     {numMark(1, vDone)}
                     <div style={{ flex: 1 }}>
-                      <h2>Walkaround Video</h2>
+                      <h2>Walk-around video</h2>
                       <p>One short video around and inside the car. We take the photos, VIN and mileage from it.</p>
                     </div>
                   </div>
@@ -1579,7 +1580,7 @@ export default function AiAddVehiclePage() {
                           Upload a video
                         </label>
                       </div>
-                      <span className="hint">On a phone, “Record video” opens the camera. The video stays on your device; only small still pictures and the sound are sent.</span>
+                      <span className="hint">Video recording uses your phone’s camera. Your video stays on your device. Only still photos and voice notes are uploaded.</span>
                     </div>
                     {Object.keys(vsteps).length > 0 && (
                       <div className="steps">
@@ -1610,8 +1611,8 @@ export default function AiAddVehiclePage() {
                     <h2>{mode === 'video' ? 'VIN (Found in Your Video)' : 'VIN'}</h2>
                     <p>
                       {mode === 'video'
-                        ? 'Filled in from the sticker in your video. Check it, or type it if it couldn’t be read.'
-                        : 'Type or scan it: we look it up in the official US vehicle database and most details fill in from this.'}
+                        ? 'Found on the VIN sticker in your video. Double-check it here, or enter it manually if needed.'
+                        : 'Type or scan your VIN, and we’ll fill in most of your car’s details from the official US vehicle database.'}
                     </p>
                   </div>
                 </div>
@@ -1699,7 +1700,7 @@ export default function AiAddVehiclePage() {
                   {numMark(mode === 'video' ? (photos.length ? 4 : 3) : 3, Number(rawPrice(you.price)) > 0 && !!String(res.v.mileage || '').trim() && !!String(res.v.stock || '').trim())}
                   <div style={{ flex: 1 }}>
                     <h2>Only You Can Answer These</h2>
-                    <p>Price, stock number and history are never filled in by AI. If AI reads the mileage, check it here.</p>
+                    <p>AI won’t fill in the price, stock number, or history. If AI pulls the mileage from your photos, double-check it here.</p>
                   </div>
                 </div>
                 <div className="bd">
@@ -1713,7 +1714,7 @@ export default function AiAddVehiclePage() {
                       </div>
                       <div className="fld">
                         <span className="pre">$</span>
-                        <PriceInput id="aq-price" placeholder="e.g. 17,900" value={you.price} onChange={(raw) => setYou({ ...you, price: raw })} />
+                        <PriceInput id="aq-price" placeholder="" value={you.price} onChange={(raw) => setYou({ ...you, price: raw })} />
                       </div>
                     </div>
                     <div className="f">
@@ -1724,7 +1725,7 @@ export default function AiAddVehiclePage() {
                         <Tip label="Mileage">The odometer reading in miles (total miles, not the trip meter).</Tip>
                       </div>
                       <div className="fld">
-                        <PriceInput id="aq-mileage" inputMode="numeric" placeholder="e.g. 42,500" value={res.v.mileage || ''} onChange={(raw) => setOwn('mileage', raw.replace(/[^0-9]/g, ''))} />
+                        <PriceInput id="aq-mileage" inputMode="numeric" placeholder="" value={res.v.mileage || ''} onChange={(raw) => setOwn('mileage', raw.replace(/[^0-9]/g, ''))} />
                         <span className="suf">mi</span>
                       </div>
                       {(res.src.mileage === 'ai' || res.src.mileage === 'unsure') && !!res.v.mileage && (
@@ -1741,7 +1742,7 @@ export default function AiAddVehiclePage() {
                         <Tip label="Stock number">Your own stock number for this vehicle. It is never created automatically.</Tip>
                       </div>
                       <div className="fld">
-                        <input id="aq-stock" autoComplete="off" placeholder="e.g. BM-1042" value={res.v.stock || ''} onChange={(e) => setOwn('stock', e.target.value)} />
+                        <input id="aq-stock" autoComplete="off" placeholder="" value={res.v.stock || ''} onChange={(e) => setOwn('stock', e.target.value)} />
                       </div>
                       {stockDup && (
                         <span className="ev" style={{ color: '#B91C1C', fontWeight: 600 }} role="alert">
@@ -1770,7 +1771,7 @@ export default function AiAddVehiclePage() {
                         <Tip label="Previous owners">How many people owned the vehicle before. Check the vehicle history report.</Tip>
                       </div>
                       <div className="fld">
-                        <input id="aq-owners" inputMode="numeric" placeholder="e.g. 1" value={you.owners} onChange={(e) => setYou({ ...you, owners: e.target.value.replace(/[^0-9]/g, '') })} />
+                        <input id="aq-owners" inputMode="numeric" placeholder="" value={you.owners} onChange={(e) => setYou({ ...you, owners: e.target.value.replace(/[^0-9]/g, '') })} />
                       </div>
                     </div>
                     <div className="f">
@@ -1781,21 +1782,21 @@ export default function AiAddVehiclePage() {
                         <Tip label="Accidents reported">The number of accidents on the vehicle history report. Being honest here builds buyer trust.</Tip>
                       </div>
                       <div className="fld">
-                        <input id="aq-acc" inputMode="numeric" placeholder="e.g. 0" value={you.accidents} onChange={(e) => setYou({ ...you, accidents: e.target.value.replace(/[^0-9]/g, '') })} />
+                        <input id="aq-acc" inputMode="numeric" placeholder="" value={you.accidents} onChange={(e) => setYou({ ...you, accidents: e.target.value.replace(/[^0-9]/g, '') })} />
                       </div>
                     </div>
                   </div>
                   <div className="f">
                     <div className="lr">
                       <label className="lbl" htmlFor="aq-notes">
-                        Anything else you want buyers to know
+                        Anything else you want buyers to know?
                       </label>
                       <span className="hint">(optional)</span>
                     </div>
                     <div className="fld">
                       <textarea id="aq-notes" style={{ minHeight: 70 }} placeholder="e.g. Clean title, full service records, new tyres" value={you.notes} onChange={(e) => setYou({ ...you, notes: e.target.value })} />
                     </div>
-                    <span className="hint">Only what you write here is shared. AI never adds history details.</span>
+                    <span className="hint">Only what you write here is shared—AI won’t add history details.</span>
                   </div>
                 </div>
               </div>
@@ -1804,9 +1805,11 @@ export default function AiAddVehiclePage() {
               {!formOpen && (
                 <div className="card" style={{ padding: '16px 20px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14 }}>
                   <div style={{ flex: '1 1 260px', display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <b>{mode === 'video' ? 'Upload the walkaround video to start' : 'Enter the VIN to start'}</b>
+                    <b>{mode === 'video' ? 'Upload the walk-around video to start' : 'Enter the VIN to start'}</b>
                     <span className="hint">
-                      The full vehicle form opens here by itself as soon as {mode === 'video' ? 'AI has read the video' : 'the VIN is decoded'}, already filled in. Nothing to click.
+                      {mode === 'video'
+                        ? 'Once AI processes your video, your completed vehicle form opens here automatically.'
+                        : 'The full vehicle form opens here by itself as soon as the VIN is decoded, already filled in. Nothing to click.'}
                     </span>
                   </div>
                   <button type="button" className="link" style={{ fontSize: 13 }} onClick={() => setFormOpen(true)}>
