@@ -7,6 +7,7 @@ import { publicUser } from '../team/team.service.js';
 import type { Prisma, ReleaseChannel, TenantStatus } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { forgetAuthCache } from '../common/auth.guard.js';
+import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 import { COPY_TEMPLATE_IDS } from '../facebook/fb-copy.js';
 
 const page = (p?: string, size = 50) => {
@@ -24,22 +25,25 @@ export class PlatformService {
 
   // ───────── Overview ─────────
 
-  async overview() {
+  /** scope: the dealerships a limited Platform Admin login may see (null = every dealership) */
+  async overview(scope: DealerScopeList = null) {
+    const sw = scopeWhere(scope);
+    const tw: Prisma.TenantWhereInput = scope === null ? {} : { id: { in: scope } };
     const since7 = new Date(Date.now() - 7 * 86400_000);
     const since14 = new Date(Date.now() - 13 * 86400_000);
     since14.setHours(0, 0, 0, 0);
     const [tenants, vehicleStats, value, leads7, unread, users, recentLeads, leads14, pendingCg, pendingThemes, activity] = await Promise.all([
-      this.prisma.tenant.findMany({ include: { domains: true, settings: { select: { name: true, phone: true, street: true, city: true, logo: true } } }, orderBy: { createdAt: 'desc' } }),
-      this.prisma.vehicle.groupBy({ by: ['tenantId', 'status'], _count: true }),
-      this.prisma.vehicle.aggregate({ where: { status: 'PUBLISHED' }, _sum: { price: true } }),
-      this.prisma.lead.groupBy({ by: ['tenantId'], where: { createdAt: { gte: since7 } }, _count: true }),
-      this.prisma.lead.groupBy({ by: ['tenantId'], where: { status: 'UNREAD' }, _count: true }),
-      this.prisma.dealerUser.count({ where: { disabled: false } }),
-      this.prisma.lead.findMany({ orderBy: { createdAt: 'desc' }, take: 8, include: { tenant: { select: { id: true, name: true } } } }),
-      this.prisma.lead.findMany({ where: { createdAt: { gte: since14 } }, select: { createdAt: true } }),
-      this.prisma.cargurusSubmission.count({ where: { status: 'PENDING' } }),
-      this.prisma.themeLicenseRequest.count({ where: { status: 'PENDING' } }),
-      this.prisma.auditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 12, include: { tenant: { select: { name: true } } } }),
+      this.prisma.tenant.findMany({ where: tw, include: { domains: true, settings: { select: { name: true, phone: true, street: true, city: true, logo: true } } }, orderBy: { createdAt: 'desc' } }),
+      this.prisma.vehicle.groupBy({ by: ['tenantId', 'status'], where: sw, _count: true }),
+      this.prisma.vehicle.aggregate({ where: { ...sw, status: 'PUBLISHED' }, _sum: { price: true } }),
+      this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...sw, createdAt: { gte: since7 } }, _count: true }),
+      this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...sw, status: 'UNREAD' }, _count: true }),
+      this.prisma.dealerUser.count({ where: { ...sw, disabled: false } }),
+      this.prisma.lead.findMany({ where: sw, orderBy: { createdAt: 'desc' }, take: 8, include: { tenant: { select: { id: true, name: true } } } }),
+      this.prisma.lead.findMany({ where: { ...sw, createdAt: { gte: since14 } }, select: { createdAt: true } }),
+      this.prisma.cargurusSubmission.count({ where: { ...sw, status: 'PENDING' } }),
+      this.prisma.themeLicenseRequest.count({ where: { ...sw, status: 'PENDING' } }),
+      this.prisma.auditLog.findMany({ where: sw, orderBy: { createdAt: 'desc' }, take: 12, include: { tenant: { select: { name: true } } } }),
     ]);
     const vc = (tid: string, st: string) => vehicleStats.find((v) => v.tenantId === tid && v.status === st)?._count ?? 0;
     const l7 = Object.fromEntries(leads7.map((l) => [l.tenantId, l._count]));
@@ -94,9 +98,9 @@ export class PlatformService {
 
   // ───────── Dealerships ─────────
 
-  async listTenants(q: { q?: string; status?: string }) {
+  async listTenants(q: { q?: string; status?: string }, scope: DealerScopeList = null) {
     const term = clean(q.q, 80);
-    const where: Prisma.TenantWhereInput = {};
+    const where: Prisma.TenantWhereInput = scope === null ? {} : { id: { in: scope } };
     if (q.status === 'ACTIVE' || q.status === 'SUSPENDED') where.status = q.status;
     if (term)
       where.OR = [
@@ -245,9 +249,9 @@ export class PlatformService {
 
   // ───────── Cross-dealer data (read-only) ─────────
 
-  async inventory(q: { q?: string; tenantId?: string; status?: string; page?: string }) {
+  async inventory(q: { q?: string; tenantId?: string; status?: string; page?: string }, scope: DealerScopeList = null) {
     const p = page(q.page, 50);
-    const where: Prisma.VehicleWhereInput = {};
+    const where: Prisma.VehicleWhereInput = { ...scopeWhere(scope) };
     if (q.tenantId) where.tenantId = q.tenantId;
     if (q.status && ['PUBLISHED', 'DRAFT', 'SOLD'].includes(q.status)) where.status = q.status as never;
     const term = clean(q.q, 80);
@@ -265,9 +269,9 @@ export class PlatformService {
     return { items, total, page: p.page, pageSize: p.pageSize };
   }
 
-  async leads(q: { q?: string; tenantId?: string; status?: string; page?: string }) {
+  async leads(q: { q?: string; tenantId?: string; status?: string; page?: string }, scope: DealerScopeList = null) {
     const p = page(q.page, 50);
-    const where: Prisma.LeadWhereInput = {};
+    const where: Prisma.LeadWhereInput = { ...scopeWhere(scope) };
     if (q.tenantId) where.tenantId = q.tenantId;
     if (q.status && ['UNREAD', 'READ', 'REPLIED', 'CLOSED'].includes(q.status)) where.status = q.status as never;
     const term = clean(q.q, 80);
@@ -287,10 +291,10 @@ export class PlatformService {
 
   // ───────── Dealer accounts ─────────
 
-  async accounts(q: { filter?: string; q?: string }) {
+  async accounts(q: { filter?: string; q?: string }, scope: DealerScopeList = null) {
     const since30 = new Date(Date.now() - 30 * 86400_000);
     const since7 = new Date(Date.now() - 7 * 86400_000);
-    const where: Prisma.DealerUserWhereInput = {};
+    const where: Prisma.DealerUserWhereInput = { ...scopeWhere(scope) };
     const term = clean(q.q, 80);
     if (term)
       where.OR = [
@@ -339,9 +343,9 @@ export class PlatformService {
 
   // ───────── Activity / system ─────────
 
-  async activity(q: { tenantId?: string; action?: string; page?: string }) {
+  async activity(q: { tenantId?: string; action?: string; page?: string }, scope: DealerScopeList = null) {
     const p = page(q.page, 100);
-    const where: Prisma.AuditLogWhereInput = {};
+    const where: Prisma.AuditLogWhereInput = { ...scopeWhere(scope) };
     if (q.tenantId) where.tenantId = q.tenantId === 'platform' ? null : q.tenantId;
     if (q.action) where.action = { startsWith: clean(q.action, 60) };
     const [items, total] = await Promise.all([
@@ -372,10 +376,10 @@ export class PlatformService {
   }
 
   /** Quick dealership picker for the Platform Admin top bar. */
-  async jump(q: string) {
+  async jump(q: string, scope: DealerScopeList = null) {
     const term = clean(q, 60);
     if (!term) return [];
-    const list = await this.listTenants({ q: term });
+    const list = await this.listTenants({ q: term }, scope);
     return list.slice(0, 10).map((t) => ({ id: t.id, name: t.name, domain: t.domains[0]?.domain ?? '' }));
   }
 

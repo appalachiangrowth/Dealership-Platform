@@ -2,7 +2,7 @@ import { Body, Controller, Delete, Get, Header, Headers, Param, Patch, Post, Put
 import { SeoService } from './seo.service.js';
 import { SeoRedirectsService } from './seo-redirects.service.js';
 import { PublicService } from '../public/public.service.js';
-import { CurrentUser, PlatformOnly, Public, RequirePlatformPermission } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, Public, RequirePlatformPermission, DealerScope } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /**
@@ -11,7 +11,8 @@ import type { AuthUser } from '../common/auth.types.js';
  */
 @Controller(['platform/seo', 'admin/seo'])
 @PlatformOnly()
-@RequirePlatformPermission('pages_seo')
+@RequirePlatformPermission('seo_urls')
+@DealerScope({ from: 'param', key: 'dealerId' })
 export class SeoAdminController {
   constructor(
     private readonly seo: SeoService,

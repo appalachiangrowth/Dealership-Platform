@@ -19,6 +19,9 @@ interface Member {
   email: string;
   role: Role;
   permissions: string[];
+  /** every dealership, or only allowedTenantIds */
+  dealerAccessMode: 'ALL' | 'SELECTED';
+  allowedTenantIds: string[];
   isActive: boolean;
   lastLoginAt: string | null;
   createdAt: string;
@@ -26,12 +29,16 @@ interface Member {
 interface TeamData {
   members: Member[];
   catalog: {
-    permissions: Record<string, { label: string; desc: string }>;
+    permissions: Record<string, { label: string; desc: string; pages?: string[] }>;
     roles: Record<Role, { label: string; desc: string }>;
     presets: Record<string, { label: string; desc: string; perms: string[] }>;
   };
   grantable: string[];
   canManageSuperAdmins: boolean;
+  /** the caller has every dealership, so may give "All dealerships" */
+  canGrantAllDealerships: boolean;
+  /** the dealerships the caller may hand out */
+  dealerships: { id: string; name: string; status: string }[];
   activeSuperAdmins: number;
 }
 interface Form {
@@ -41,6 +48,8 @@ interface Form {
   password: string;
   role: Role;
   permissions: string[];
+  dealerAccessMode: 'ALL' | 'SELECTED';
+  allowedTenantIds: string[];
   isActive: boolean;
 }
 
@@ -103,8 +112,35 @@ export default function PlatformTeamPage() {
   const presets = data.catalog.presets;
   const label = (k: string) => perms[k]?.label || k;
 
-  const startAdd = () => setForm({ name: '', email: '', password: makePassword(), role: 'MEMBER', permissions: [...(presets.MARKETING_SUPPORT?.perms || [])], isActive: true });
-  const startEdit = (m: Member) => setForm({ id: m.id, name: m.name, email: m.email || m.login, password: '', role: m.role, permissions: [...m.permissions], isActive: m.isActive });
+  const startAdd = () =>
+    setForm({
+      name: '',
+      email: '',
+      password: makePassword(),
+      role: 'MEMBER',
+      permissions: [...(presets.MARKETING_SUPPORT?.perms || [])],
+      // a manager limited to some dealerships starts the new person on those same dealerships
+      dealerAccessMode: data.canGrantAllDealerships ? 'ALL' : 'SELECTED',
+      allowedTenantIds: data.canGrantAllDealerships ? [] : data.dealerships.map((d) => d.id),
+      isActive: true,
+    });
+  const startEdit = (m: Member) => setForm(toForm(m));
+  const dealerName = (id: string) => data.dealerships.find((d) => d.id === id)?.name || id;
+  /** "All dealerships" / "Peerless Auto Sales" / "Peerless Auto Sales +2" */
+  const DealerBadges = ({ m }: { m: Member }) =>
+    m.role === 'SUPER_ADMIN' || m.dealerAccessMode !== 'SELECTED' ? (
+      <span className="whitespace-nowrap rounded-md bg-[#EAF1FF] px-2 py-0.5 text-[12px] font-semibold text-[#1D4ED8]">All dealerships</span>
+    ) : (
+      <div className="flex flex-wrap gap-1.5" title={m.allowedTenantIds.map(dealerName).join(', ')}>
+        {m.allowedTenantIds.slice(0, 2).map((id) => (
+          <span key={id} className="whitespace-nowrap rounded-md bg-[#FEF3C7] px-2 py-0.5 text-[12px] font-semibold text-[#92400E]">
+            {dealerName(id)}
+          </span>
+        ))}
+        {m.allowedTenantIds.length > 2 && <span className="whitespace-nowrap rounded-md bg-[#F1F5F9] px-2 py-0.5 text-[12px] font-semibold text-[#334155]">+{m.allowedTenantIds.length - 2}</span>}
+        {!m.allowedTenantIds.length && <span className="text-[12px] text-[#B45309]">No dealership</span>}
+      </div>
+    );
 
   async function save() {
     if (!form) return;
@@ -115,7 +151,11 @@ export default function PlatformTeamPage() {
       if (form.password) body.password = form.password;
       if (!self) {
         body.role = form.role;
-        if (form.role === 'MEMBER') body.permissions = form.permissions;
+        if (form.role === 'MEMBER') {
+          body.permissions = form.permissions;
+          body.dealerAccessMode = form.dealerAccessMode;
+          body.allowedTenantIds = form.dealerAccessMode === 'SELECTED' ? form.allowedTenantIds : [];
+        }
         body.isActive = form.isActive;
       }
       if (form.id) await api(`/platform-admin/team/${form.id}`, { method: 'PATCH', body });
@@ -220,6 +260,7 @@ export default function PlatformTeamPage() {
                   <th className={TH}>Team member</th>
                   <th className={TH}>Role</th>
                   <th className={TH}>Can open</th>
+                  <th className={TH}>Dealerships</th>
                   <th className={TH}>Last active</th>
                   <th className={TH}>Status</th>
                   <th className={cx(TH, 'text-right')}>Actions</th>
@@ -255,7 +296,7 @@ export default function PlatformTeamPage() {
                           </span>
                         )}
                       </td>
-                      <td className={cx(TD, 'max-w-[360px]')}>
+                      <td className={cx(TD, 'max-w-[300px]')}>
                         {m.role === 'SUPER_ADMIN' ? (
                           <span className="text-[13px] text-[#334155]">Everything, including the team</span>
                         ) : m.permissions.length ? (
@@ -269,6 +310,9 @@ export default function PlatformTeamPage() {
                         ) : (
                           <span className="text-[13px] text-[#B45309]">Nothing yet</span>
                         )}
+                      </td>
+                      <td className={cx(TD, 'max-w-[200px]')}>
+                        <DealerBadges m={m} />
                       </td>
                       <td className={cx(TD, 'whitespace-nowrap text-[13px] text-[#334155]')}>{m.lastLoginAt ? ago(m.lastLoginAt) : 'Never'}</td>
                       <td className={TD}>
@@ -288,7 +332,7 @@ export default function PlatformTeamPage() {
                         {touch ? (
                           <div className="relative inline-flex gap-1.5">
                             <button type="button" className={BTN_S} onClick={() => startEdit(m)}>
-                              <Pencil className="h-3.5 w-3.5" /> {self ? 'Edit profile' : 'Edit permissions'}
+                              <Pencil className="h-3.5 w-3.5" /> {self ? 'Profile' : 'Edit'}
                             </button>
                             {!self && (
                               <button
@@ -328,7 +372,7 @@ export default function PlatformTeamPage() {
                 })}
                 {!shown.length && (
                   <tr>
-                    <td colSpan={6} className={cx(TD, 'py-8 text-center text-sm text-[#526077]')}>
+                    <td colSpan={7} className={cx(TD, 'py-8 text-center text-sm text-[#526077]')}>
                       Nobody matches your search.
                     </td>
                   </tr>
@@ -339,8 +383,9 @@ export default function PlatformTeamPage() {
           <div className="flex items-start gap-2.5 rounded-[10px] border border-[#DBE7FE] bg-[#EFF6FF] px-3.5 py-3 text-[13px] text-[#1E3A8A]">
             <Info className="mt-px h-4 w-4 shrink-0" />
             <span>
-              A <b>Super Admin</b> can open everything. A <b>team member</b> only sees the sections switched on for them — the rest is hidden from the menu and refused by the server, even
-              when someone types the address. Changes apply immediately. At least one active Super Admin always remains.
+              A <b>Super Admin</b> can open everything. A <b>team member</b> only sees the sections switched on for them, and — if you limit them — only the dealerships you pick.
+              Everything else is hidden from the menu and refused by the server, even when someone types the address. Changes apply immediately. At least one active Super Admin
+              always remains.
             </span>
           </div>
         </div>
@@ -363,6 +408,7 @@ export default function PlatformTeamPage() {
                   <td className={TD}>
                     <div className="text-sm font-semibold text-[#0F172A]">{perms[k].label}</div>
                     <div className="max-w-[380px] text-[12.5px] text-[#526077]">{perms[k].desc}</div>
+                    {!!perms[k].pages?.length && <div className="mt-0.5 max-w-[380px] text-[11.5px] text-[#7A8599]">Opens: {perms[k].pages!.join(' · ')}</div>}
                   </td>
                   {members.map((m) => (
                     <td key={m.id} className={cx(TD, 'text-center')}>
@@ -371,6 +417,19 @@ export default function PlatformTeamPage() {
                   ))}
                 </tr>
               ))}
+              <tr className="bg-[#F8FAFC]">
+                <td className={TD}>
+                  <div className="text-sm font-semibold text-[#0F172A]">Dealerships</div>
+                  <div className="max-w-[380px] text-[12.5px] text-[#526077]">Which dealerships the person can see and work on.</div>
+                </td>
+                {members.map((m) => (
+                  <td key={m.id} className={cx(TD, 'text-center')}>
+                    <div className="flex justify-center">
+                      <DealerBadges m={m} />
+                    </div>
+                  </td>
+                ))}
+              </tr>
             </tbody>
           </table>
         </div>
@@ -391,7 +450,15 @@ export default function PlatformTeamPage() {
               <Button variant="secondary" onClick={() => setForm(null)}>
                 Cancel
               </Button>
-              <Button onClick={save} loading={busy} disabled={!form.email || (!form.id && form.password.length < 8)}>
+              <Button
+                onClick={save}
+                loading={busy}
+                disabled={
+                  !form.email ||
+                  (!form.id && form.password.length < 8) ||
+                  (form.id !== me.user.id && form.role === 'MEMBER' && form.dealerAccessMode === 'SELECTED' && !form.allowedTenantIds.length)
+                }
+              >
                 {form.id ? 'Save changes' : 'Add team member'}
               </Button>
             </>
@@ -404,7 +471,17 @@ export default function PlatformTeamPage() {
   );
 }
 
-const toForm = (m: Member): Form => ({ id: m.id, name: m.name, email: m.email || m.login, password: '', role: m.role, permissions: [...m.permissions], isActive: m.isActive });
+const toForm = (m: Member): Form => ({
+  id: m.id,
+  name: m.name,
+  email: m.email || m.login,
+  password: '',
+  role: m.role,
+  permissions: [...m.permissions],
+  dealerAccessMode: m.role === 'SUPER_ADMIN' ? 'ALL' : m.dealerAccessMode,
+  allowedTenantIds: [...(m.allowedTenantIds || [])],
+  isActive: m.isActive,
+});
 
 function MemberForm({ form, setForm, data, self }: { form: Form; setForm: (f: Form) => void; data: TeamData; self: boolean }) {
   const perms = data.catalog.permissions;
@@ -505,6 +582,8 @@ function MemberForm({ form, setForm, data, self }: { form: Form; setForm: (f: Fo
             <p className="mt-1.5 text-xs text-slate-500">A preset only fills in the switches below — change any of them afterwards.</p>
           </div>
 
+          <DealerAccess form={form} set={set} data={data} locked={locked} />
+
           <div>
             <div className="mb-2 flex items-center justify-between">
               <span className="text-sm font-semibold text-slate-800">
@@ -537,7 +616,12 @@ function MemberForm({ form, setForm, data, self }: { form: Form; setForm: (f: Fo
                         </span>
                       </div>
                     ) : (
-                      <Toggle checked={form.permissions.includes(k)} onChange={(v) => toggle(k, v)} label={perms[k].label} desc={perms[k].desc} />
+                      <Toggle
+                        checked={form.permissions.includes(k)}
+                        onChange={(v) => toggle(k, v)}
+                        label={perms[k].label}
+                        desc={perms[k].pages?.length ? `${perms[k].desc} Opens: ${perms[k].pages!.join(' · ')}` : perms[k].desc}
+                      />
                     )}
                   </div>
                 );
@@ -550,8 +634,102 @@ function MemberForm({ form, setForm, data, self }: { form: Form; setForm: (f: Fo
       {form.role === 'SUPER_ADMIN' && (
         <div className="flex items-start gap-2.5 rounded-[10px] border border-[#DBE7FE] bg-[#EFF6FF] px-3.5 py-3 text-[13px] text-[#1E3A8A]">
           <ShieldCheck className="mt-px h-4 w-4 shrink-0" />
-          <span>Super Admins have every section — including this team page — and cannot be restricted. Give this only to people who run the platform.</span>
+          <span>Super Admins have every section and every dealership — including this team page — and cannot be restricted. Give this only to people who run the platform.</span>
         </div>
+      )}
+    </div>
+  );
+}
+
+/** Dealership Access: every dealership, or only the ones picked (with search and select all) */
+function DealerAccess({ form, set, data, locked }: { form: Form; set: (p: Partial<Form>) => void; data: TeamData; locked: boolean }) {
+  const [q, setQ] = useState('');
+  const list = data.dealerships.filter((d) => !q.trim() || `${d.name} ${d.id}`.toLowerCase().includes(q.trim().toLowerCase()));
+  const picked = new Set(form.allowedTenantIds);
+  const toggle = (id: string, on: boolean) =>
+    set({ allowedTenantIds: on ? data.dealerships.map((d) => d.id).filter((x) => x === id || picked.has(x)) : form.allowedTenantIds.filter((x) => x !== id) });
+  const options: { mode: 'ALL' | 'SELECTED'; title: string; desc: string; off: boolean }[] = [
+    {
+      mode: 'ALL',
+      title: 'All dealerships',
+      desc: data.canGrantAllDealerships ? 'Every dealership, including new ones — for platform-wide staff.' : 'Only staff with access to every dealership can give this.',
+      off: locked || !data.canGrantAllDealerships,
+    },
+    { mode: 'SELECTED', title: 'Specific dealerships only', desc: 'Only the dealerships picked below; everything else is hidden and refused.', off: locked },
+  ];
+  return (
+    <div>
+      <div className="mb-2 text-sm font-semibold text-slate-800">Dealership access</div>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {options.map((o) => (
+          <button
+            key={o.mode}
+            type="button"
+            disabled={o.off}
+            onClick={() => set({ dealerAccessMode: o.mode })}
+            className={cx(
+              'rounded-xl border p-3 text-left transition disabled:cursor-not-allowed disabled:opacity-50',
+              form.dealerAccessMode === o.mode ? 'border-[#2563EB] bg-[#EFF6FF] ring-1 ring-[#2563EB]' : 'border-[#E5E9F0] hover:border-[#CBD5E1]',
+            )}
+          >
+            <div className="text-sm font-semibold text-[#0F172A]">{o.title}</div>
+            <div className="text-xs text-[#526077]">{o.desc}</div>
+          </button>
+        ))}
+      </div>
+      {form.dealerAccessMode === 'SELECTED' && (
+        <div className="mt-2 overflow-hidden rounded-xl border border-[#E5E9F0]">
+          <div className="flex flex-wrap items-center gap-2 border-b border-[#EEF1F6] bg-[#F8FAFC] p-2">
+            <div className={cx(FLD, 'min-h-9 flex-1')}>
+              <span className="flex items-center pl-2.5 text-[#64748B]">
+                <Search className="h-3.5 w-3.5" />
+              </span>
+              <input
+                type="search"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="Find a dealership"
+                aria-label="Find a dealership"
+                className={cx(CTRL, 'text-[13px]')}
+              />
+            </div>
+            {!locked && (
+              <span className="flex gap-3 px-1 text-xs font-semibold">
+                <button type="button" className="text-[#1D4ED8] hover:underline" onClick={() => set({ allowedTenantIds: data.dealerships.map((d) => d.id) })}>
+                  Select all
+                </button>
+                <button type="button" className="text-[#526077] hover:underline" onClick={() => set({ allowedTenantIds: [] })}>
+                  Clear
+                </button>
+              </span>
+            )}
+          </div>
+          <div className="max-h-56 divide-y divide-[#EEF1F6] overflow-y-auto">
+            {list.map((d) => (
+              <label key={d.id} className={cx('flex items-center gap-3 px-3.5 py-2.5 text-sm', locked ? 'cursor-not-allowed' : 'cursor-pointer hover:bg-[#F8FAFC]')}>
+                <input
+                  type="checkbox"
+                  disabled={locked}
+                  checked={picked.has(d.id)}
+                  onChange={(e) => toggle(d.id, e.target.checked)}
+                  className="h-4 w-4 rounded border-[#CBD5E1] accent-[#2563EB]"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium text-[#0F172A]">{d.name}</span>
+                  <span className="block text-[11.5px] text-[#7A8599]">{d.id}</span>
+                </span>
+                {d.status === 'SUSPENDED' && <span className="rounded-md bg-[#FEE2E2] px-1.5 py-0.5 text-[11px] font-semibold text-[#B91C1C]">Suspended</span>}
+              </label>
+            ))}
+            {!list.length && <div className="px-3.5 py-4 text-center text-[13px] text-[#526077]">No dealership matches.</div>}
+          </div>
+          <div className="border-t border-[#EEF1F6] bg-[#F8FAFC] px-3.5 py-2 text-xs text-[#526077]">
+            {form.allowedTenantIds.length} of {data.dealerships.length} selected
+          </div>
+        </div>
+      )}
+      {form.dealerAccessMode === 'SELECTED' && !form.allowedTenantIds.length && (
+        <p className="mt-2 text-xs font-medium text-amber-700">Pick at least one dealership, or choose All dealerships.</p>
       )}
     </div>
   );

@@ -30,7 +30,7 @@ const NAV: { title: string; items: { href: string; label: string; icon: React.El
     title: 'Control',
     items: [
       { href: '/platform/themes', label: 'Themes & releases', icon: Palette },
-      { href: '/platform/pages', label: 'Pages & SEO', icon: FileText },
+      { href: '/platform/pages', label: 'Pages & Site Content', icon: FileText },
       { href: '/platform/seo', label: 'SEO & URLs', icon: Globe },
       { href: '/platform/state-forms', label: 'State forms (VSA 17A)', icon: FileSignature },
       { href: '/platform/features', label: 'Feature flags', icon: ToggleRight },
@@ -147,13 +147,13 @@ function AccessRestricted({ home }: { home: string }) {
 }
 
 export function PlatformShell({ children }: { children: React.ReactNode }) {
-  const { me, loading, logout, canPlatform } = useSession();
+  const { me, loading, logout, canPlatform, canDealership } = useSession();
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const isOwner = !loading && me?.user.kind === 'owner';
   // Teams & Permissions: only the counts this login may read
-  const newDesignRequests = useCountBadge(isOwner && canPlatform('themes_feeds'), '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
+  const newDesignRequests = useCountBadge(isOwner && canPlatform('themes_feeds_integrations'), '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
   const unreadSupport = useCountBadge(isOwner && canPlatform('support_messages'), '/platform/support-messages/count', 'pa:support-messages', (r) => Number(r.unread) || 0);
   // the sidebar without the sections this login has no access to
   const nav = isOwner
@@ -228,7 +228,12 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
         </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-xs font-semibold text-white">{me.user.name || me.user.login}</div>
-          <div className="text-[10px] text-slate-500">{isSuper ? 'Super Admin' : 'Team member'}</div>
+          <div className="truncate text-[10px] text-slate-500" title={(me.user.allowedDealerships || []).map((d) => d.name).join(', ')}>
+            {isSuper ? 'Super Admin' : 'Team member'}
+            {/* a login limited to some dealerships says which */}
+            {!isSuper && me.user.dealerAccessMode === 'SELECTED' &&
+              ` · ${(me.user.allowedDealerships || []).length === 1 ? me.user.allowedDealerships![0].name : `${(me.user.allowedDealerships || []).length} dealerships`}`}
+          </div>
         </div>
         <Link href="/platform/account" title="Password" className="p-1 text-slate-500 hover:text-white">
           <KeyRound className="h-4 w-4" />
@@ -260,10 +265,13 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
           <div className="text-sm text-slate-400">{pathname.replace('/platform', 'Platform') || 'Platform'}</div>
           {canPlatform('tenants_manage') && (
             <div className="flex items-center gap-3">
+              {/* the search only finds the dealerships this login may open (filtered by the server) */}
               <Jump />
-              <Link href="/platform/dealers/new" className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700">
-                <Plus className="h-4 w-4" /> Add dealership
-              </Link>
+              {canDealership() && (
+                <Link href="/platform/dealers/new" className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+                  <Plus className="h-4 w-4" /> Add dealership
+                </Link>
+              )}
             </div>
           )}
         </header>

@@ -1,9 +1,10 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { ANY_USER, IS_PUBLIC, PERMS, PLATFORM_ONLY, PLATFORM_PERMS } from './decorators.js';
+import { ALL_DEALERS_ONLY, ANY_USER, DEALER_SCOPE, IS_PUBLIC, PERMS, PLATFORM_ONLY, PLATFORM_PERMS, type DealerScopeRule } from './decorators.js';
 import { ALL_PERMISSIONS, Permission, permsFor, DealerRoleId } from './permissions.js';
-import { effectivePlatformPerms, normRole, type PlatformPermission } from './platform-permissions.js';
+import { dealerScopeOf, effectivePlatformPerms, normRole, type PlatformPermission } from './platform-permissions.js';
+import { NO_DEALER_ACCESS } from './dealer-scope.js';
 import type { AuthUser, AuthedRequest } from './auth.types.js';
 import { verifyToken } from './jwt.js';
 
@@ -21,6 +22,10 @@ import { verifyToken } from './jwt.js';
  * a platform endpoint without that decorator is Super Admin only. In support mode (a dealership endpoint with
  * X-Tenant-Id) a member needs "Dealerships & Tenants" — or one of the modules the endpoint names with
  * @RequirePlatformPermission.
+ *
+ * Dealership scope: a member limited to some dealerships (dealerScope) only reaches those — support mode
+ * (X-Tenant-Id), the live browser socket and every Platform Admin endpoint with @DealerScope rules; platform-wide
+ * changes (@AllDealersOnly) need access to every dealership. List endpoints filter themselves (common/dealer-scope.ts).
  */
 /** token → user, dealership id → status: kept for a few seconds so most requests need no database trip at all */
 const USER_TTL = 20_000;
@@ -51,7 +56,12 @@ const isMember = (u: AuthUser) => u.kind === 'owner' && u.platformRole === 'MEMB
 export const hasPlatform = (u: AuthUser, need: PlatformPermission[]) =>
   u.kind === 'owner' && (u.platformRole !== 'MEMBER' || need.some((p) => (u.platformPerms || []).includes(p)));
 /** a copy: the request adds tenantId / support to it */
-const copyUser = (u: AuthUser): AuthUser => ({ ...u, perms: [...u.perms], ...(u.platformPerms ? { platformPerms: [...u.platformPerms] } : {}) });
+const copyUser = (u: AuthUser): AuthUser => ({
+  ...u,
+  perms: [...u.perms],
+  ...(u.platformPerms ? { platformPerms: [...u.platformPerms] } : {}),
+  ...(Array.isArray(u.dealerScope) ? { dealerScope: [...u.dealerScope] } : {}),
+});
 
 @Injectable()
 export class AuthGuard implements CanActivate {
@@ -103,6 +113,15 @@ export class AuthGuard implements CanActivate {
         if (!platformPerms) throw new ForbiddenException('Only a Super Admin can do this');
         if (platformPerms.length && !hasPlatform(req.auth, platformPerms)) throw new ForbiddenException(NO_ACCESS);
       }
+      // dealership scope (members limited to some dealerships)
+      const scope = req.auth.dealerScope;
+      if (Array.isArray(scope)) {
+        if (this.meta<boolean>(ALL_DEALERS_ONLY, ctx)) {
+          throw new ForbiddenException('This changes every dealership: it needs a Platform Admin account with access to all dealerships');
+        }
+        const rules = this.meta<DealerScopeRule[]>(DEALER_SCOPE, ctx);
+        if (rules?.length) await this.checkDealerRules(req, rules, scope);
+      }
       return true;
     }
     return true;
@@ -122,6 +141,35 @@ export class AuthGuard implements CanActivate {
       if (!hasPlatform(user, platformPerms)) throw new ForbiddenException(NO_ACCESS);
     } else if (perms.length && !perms.some((p) => user.perms.includes(p))) throw new ForbiddenException('You do not have permission for this');
     return { user, tenantId };
+  }
+
+  /** the dealership(s) a request names must be in the login's scope; shared / "all" values may only be read */
+  private async checkDealerRules(req: AuthedRequest, rules: DealerScopeRule[], scope: string[]) {
+    const read = String(req.method || 'GET').toUpperCase() === 'GET' || String(req.method || '').toUpperCase() === 'HEAD';
+    for (const r of rules) {
+      const src = (r.from === 'param' ? req.params : r.from === 'query' ? req.query : req.body) as Record<string, unknown> | undefined;
+      const raw = src && typeof src === 'object' ? src[r.key] : undefined;
+      const value = (Array.isArray(raw) ? raw[0] : raw) == null ? '' : String(Array.isArray(raw) ? raw[0] : raw).trim();
+      // a JSON field sent as null means "every dealership" (e.g. a shared page)
+      const nullBody = r.from === 'body' && raw === null && !!src && Object.prototype.hasOwnProperty.call(src, r.key);
+      if (!value && !nullBody) {
+        if (r.required) throw new ForbiddenException('Choose one of your dealerships first');
+        continue;
+      }
+      let tenant: string | null = nullBody ? null : value;
+      if (r.entity) {
+        const delegate = (this.prisma as unknown as Record<string, { findUnique: (a: unknown) => Promise<{ tenantId: string | null } | null> }>)[r.entity];
+        const row = await delegate.findUnique({ where: { id: value }, select: { tenantId: true } });
+        if (!row) continue; // not found: the endpoint answers 404 itself
+        tenant = row.tenantId;
+      }
+      const global = tenant === null || tenant === 'all' || tenant === 'platform';
+      if (global) {
+        if (r.noGlobal || (!read && !r.globalOk)) throw new ForbiddenException('This is shared by every dealership: it needs a Platform Admin account with access to all dealerships');
+        continue;
+      }
+      if (!scope.includes(tenant as string)) throw new ForbiddenException(NO_DEALER_ACCESS);
+    }
   }
 
   private async tenantStatus(id: string): Promise<string | null> {
@@ -144,6 +192,8 @@ export class AuthGuard implements CanActivate {
     const id = (Array.isArray(h) ? h[0] : h || '').trim();
     if (!id) throw new ForbiddenException('Choose a dealership first (X-Tenant-Id header)');
     if (!(await this.tenantStatus(id))) throw new ForbiddenException('Dealership not found');
+    // a Platform Admin member limited to some dealerships: support mode only in those
+    if (Array.isArray(auth.dealerScope) && !auth.dealerScope.includes(id)) throw new ForbiddenException(NO_DEALER_ACCESS);
     auth.support = true;
     return id;
   }
@@ -165,6 +215,7 @@ export class AuthGuard implements CanActivate {
       if (!o || o.disabled) return null;
       const platformRole = normRole(o.role);
       const platformPerms = effectivePlatformPerms(platformRole, o.permissions);
+      const dealerScope = dealerScopeOf(platformRole, o.dealerAccessMode, o.allowedTenantIds);
       return {
         kind: 'owner',
         id: o.id,
@@ -174,6 +225,7 @@ export class AuthGuard implements CanActivate {
         role: platformRole,
         platformRole,
         platformPerms,
+        dealerScope,
         // support mode (working inside a dealership): Super Admins and "Dealerships & Tenants" get the full portal
         perms: platformRole === 'SUPER_ADMIN' || platformPerms.includes('tenants_manage') ? [...ALL_PERMISSIONS] : [],
       };

@@ -30,6 +30,32 @@ export const PLATFORM_PERMS = 'platformPerms';
  */
 export const RequirePlatformPermission = (...perms: PlatformPermission[]) => SetMetadata(PLATFORM_PERMS, perms);
 
+/** models whose rows belong to one dealership (tenantId), for @DealerScope({ entity }) */
+export type ScopedEntity = 'designRequest' | 'supportMessage' | 'themeLicenseRequest' | 'dealerUser' | 'sitePage';
+export interface DealerScopeRule {
+  /** where the value is: a route param, a query value or a JSON body field */
+  from: 'param' | 'query' | 'body';
+  key: string;
+  /** the value is the id of this row; its dealership is looked up */
+  entity?: ScopedEntity;
+  /** a dealership-limited login must name a dealership (a missing value is refused) */
+  required?: boolean;
+  /** "every dealership" (all / platform / a shared row) is refused even for reading */
+  noGlobal?: boolean;
+  /** a shared row may be used as the source of a change (e.g. copy a shared page into one's own dealership) */
+  globalOk?: boolean;
+}
+export const DEALER_SCOPE = 'dealerScope';
+export const ALL_DEALERS_ONLY = 'allDealersOnly';
+/**
+ * Teams & Permissions — dealership scope: for a login limited to some dealerships, the dealership named in the
+ * request (param / query / body, or the row it points to) must be one of them; "every dealership" values (all,
+ * shared rows) may only be read. A method's rules replace its controller's.
+ */
+export const DealerScope = (...rules: DealerScopeRule[]) => SetMetadata(DEALER_SCOPE, rules);
+/** platform-wide changes (themes for everyone, platform settings, new dealerships…): every-dealership logins only */
+export const AllDealersOnly = () => SetMetadata(ALL_DEALERS_ONLY, true);
+
 export const CurrentUser = createParamDecorator((_d: unknown, ctx: ExecutionContext): AuthUser => {
   const req = ctx.switchToHttp().getRequest<AuthedRequest>();
   return req.auth!;

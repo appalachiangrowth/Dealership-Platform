@@ -115,8 +115,12 @@ model PlatformOwner {
   passwordHash String
   /// SUPER_ADMIN: everything (wildcard) · MEMBER: only the modules in `permissions`
   role         String    @default("SUPER_ADMIN")
-  /// MEMBER only: enabled module keys (pages_seo, visitor_intelligence, … see common/platform-permissions.ts)
+  /// MEMBER only: enabled module keys (seo_urls, pages_content, visitor_intelligence, … see common/platform-permissions.ts)
   permissions  String[]  @default([])
+  /// MEMBER only: ALL dealerships, or only the SELECTED ones in allowedTenantIds (a Super Admin is always ALL)
+  dealerAccessMode String   @default("ALL")
+  /// MEMBER with dealerAccessMode SELECTED: the dealership (Tenant) ids this login may work on
+  allowedTenantIds String[] @default([])
   disabled     Boolean   @default(false)
   lastLoginAt  DateTime?
   createdAt    DateTime  @default(now())

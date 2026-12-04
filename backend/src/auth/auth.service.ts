@@ -14,7 +14,7 @@ import { TenantsService, checkPassword, hashPassword } from '../tenants/tenants.
 import { signToken } from '../common/jwt.js';
 import { clean, primarySitesDomain, rateLimit } from '../common/util.js';
 import { PERMISSIONS, ROLES, CUSTOM_ALLOWED } from '../common/permissions.js';
-import { PLATFORM_PERMISSIONS, PLATFORM_PRESETS, PLATFORM_ROLES, effectivePlatformPerms, normRole } from '../common/platform-permissions.js';
+import { PLATFORM_PERMISSIONS, PLATFORM_PRESETS, PLATFORM_ROLES, dealerScopeOf, effectivePlatformPerms, normRole } from '../common/platform-permissions.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { ChangePasswordDto, LoginDto, SetupDto, SignupDto } from './auth.dto.js';
 import { forgetAuthCache } from '../common/auth.guard.js';
@@ -46,7 +46,11 @@ export class AuthService {
       await this.prisma.loginEvent.create({ data: { login, success: true, ip, ownerId: o.id } });
       await this.audit.record('login', { actor: login, ip });
       const role = normRole(o.role);
-      return { token: signToken({ sub: o.id, kind: 'owner', role, perms: role === 'SUPER_ADMIN' ? ['*'] : effectivePlatformPerms(role, o.permissions) }), kind: 'owner' as const };
+      const dealers = dealerScopeOf(role, o.dealerAccessMode, o.allowedTenantIds);
+      return {
+        token: signToken({ sub: o.id, kind: 'owner', role, perms: role === 'SUPER_ADMIN' ? ['*'] : effectivePlatformPerms(role, o.permissions), dealers: dealers ?? 'ALL' }),
+        kind: 'owner' as const,
+      };
     }
 
     const candidates = await this.prisma.dealerUser.findMany({
@@ -89,7 +93,17 @@ export class AuthService {
       return {
         ...base,
         // Platform Admin Teams & Permissions: what this login may open (Super Admin: every module)
-        user: { ...base.user, platformRole: user.platformRole, platformPerms: user.platformPerms || [] },
+        user: {
+          ...base.user,
+          platformRole: user.platformRole,
+          platformPerms: user.platformPerms || [],
+          // Teams & Permissions — dealership scope: ALL, or only these dealerships (with their names for the app)
+          dealerAccessMode: Array.isArray(user.dealerScope) ? 'SELECTED' : 'ALL',
+          allowedTenantIds: Array.isArray(user.dealerScope) ? user.dealerScope : [],
+          allowedDealerships: Array.isArray(user.dealerScope)
+            ? (await this.prisma.tenant.findMany({ where: { id: { in: user.dealerScope } }, select: { id: true, name: true }, orderBy: { name: 'asc' } }))
+            : [],
+        },
         platformCatalog: { permissions: PLATFORM_PERMISSIONS, roles: PLATFORM_ROLES, presets: PLATFORM_PRESETS },
         tenant: null,
       };

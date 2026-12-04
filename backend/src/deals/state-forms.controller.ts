@@ -3,7 +3,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { DealsService } from './deals.service.js';
 import { pdfFile } from './deals.controller.js';
-import { CurrentUser, PlatformOnly, RequirePlatformPermission } from '../common/decorators.js';
+import { CurrentUser, PlatformOnly, RequirePlatformPermission, AllDealersOnly } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin › Deal forms: the official fillable VSA 17A used by every dealership (a dealer's own upload wins). */
@@ -18,17 +18,20 @@ export class StateFormsController {
     return this.deals.templates(null);
   }
 
+  @AllDealersOnly()
   @Post()
   @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } }))
   upload(@UploadedFile() file: { buffer: Buffer; originalname: string } | undefined, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.deals.uploadTemplate(null, file, b || {}, u);
   }
 
+  @AllDealersOnly()
   @Patch(':id')
   update(@Param('id') id: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.deals.updateTemplate(null, id, b || {}, u);
   }
 
+  @AllDealersOnly()
   @Delete(':id')
   remove(@Param('id') id: string, @CurrentUser() u: AuthUser) {
     return this.deals.removeTemplate(null, id, u);

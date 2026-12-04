@@ -9,6 +9,9 @@ export class CreatePlatformMemberDto {
   @IsOptional() @IsIn(['SUPER_ADMIN', 'MEMBER']) role?: 'SUPER_ADMIN' | 'MEMBER';
   @IsOptional() @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) @MaxLength(40, { each: true }) permissions?: string[];
   @IsOptional() @IsBoolean() isActive?: boolean;
+  /** ALL dealerships, or only the SELECTED ones in allowedTenantIds */
+  @IsOptional() @IsIn(['ALL', 'SELECTED']) dealerAccessMode?: 'ALL' | 'SELECTED';
+  @IsOptional() @IsArray() @ArrayMaxSize(1000) @IsString({ each: true }) @MaxLength(80, { each: true }) allowedTenantIds?: string[];
 }
 
 /** PATCH /platform-admin/team/:id — every field optional */
@@ -20,4 +23,7 @@ export class UpdatePlatformMemberDto {
   @IsOptional() @IsIn(['SUPER_ADMIN', 'MEMBER']) role?: 'SUPER_ADMIN' | 'MEMBER';
   @IsOptional() @IsArray() @ArrayMaxSize(30) @IsString({ each: true }) @MaxLength(40, { each: true }) permissions?: string[];
   @IsOptional() @IsBoolean() isActive?: boolean;
+  /** ALL dealerships, or only the SELECTED ones in allowedTenantIds */
+  @IsOptional() @IsIn(['ALL', 'SELECTED']) dealerAccessMode?: 'ALL' | 'SELECTED';
+  @IsOptional() @IsArray() @ArrayMaxSize(1000) @IsString({ each: true }) @MaxLength(80, { each: true }) allowedTenantIds?: string[];
 }

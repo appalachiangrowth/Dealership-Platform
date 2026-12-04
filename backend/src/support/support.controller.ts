@@ -1,6 +1,7 @@
 import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import { SupportService } from './support.service.js';
-import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission } from '../common/decorators.js';
+import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission, DealerScope } from '../common/decorators.js';
+import { scopeOf } from '../common/dealer-scope.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Dealer Portal › Contact Us (/dealer/support): every login of the dealership may write to the platform team. */
@@ -31,25 +32,28 @@ export class PlatformSupportController {
 
   /** ?status=unread|open|resolved|all&dealerId=&q=&page=&pageSize= — plus counts per status */
   @Get()
-  list(@Query() q: { status?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }) {
-    return this.support.listForPlatform(q);
+  @DealerScope({ from: 'query', key: 'dealerId' })
+  list(@Query() q: { status?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }, @CurrentUser() u: AuthUser) {
+    return this.support.listForPlatform(q, scopeOf(u));
   }
 
   /** { unread, byDealer } — sidebar badge and the dealership list */
   @Get('count')
-  count() {
-    return this.support.unreadCounts();
+  count(@CurrentUser() u: AuthUser) {
+    return this.support.unreadCounts(scopeOf(u));
   }
 
   /** ?dealerId= (optional) */
   @Post('read-all')
   @HttpCode(200)
+  @DealerScope({ from: 'query', key: 'dealerId' })
   readAll(@Query('dealerId') dealerId: string | undefined, @CurrentUser() u: AuthUser) {
-    return this.support.markAllRead(dealerId, u);
+    return this.support.markAllRead(dealerId, u, scopeOf(u));
   }
 
   /** { isRead?, resolved? } */
   @Patch(':id')
+  @DealerScope({ from: 'param', key: 'id', entity: 'supportMessage' })
   update(@Param('id') id: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.support.update(id, b, u);
   }

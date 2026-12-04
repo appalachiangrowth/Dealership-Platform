@@ -1,6 +1,8 @@
 import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
 import { ActivityService, type TrackInput } from './activity.service.js';
-import { ClientIp, Perms, PlatformOnly, Public, TenantId, RequirePlatformPermission } from '../common/decorators.js';
+import { ClientIp, CurrentUser, DealerScope, Perms, PlatformOnly, Public, TenantId, RequirePlatformPermission } from '../common/decorators.js';
+import { scopeOf } from '../common/dealer-scope.js';
+import type { AuthUser } from '../common/auth.types.js';
 
 /** first value of a header that may be URL-encoded (Vercel) */
 const hv = (v?: string) => {
@@ -56,12 +58,14 @@ export class ActivityDealerController {
 @Controller('platform/visitors')
 @PlatformOnly()
 @RequirePlatformPermission('visitor_intelligence')
+// a dealership-limited login: ?tenantId= must be one of its dealerships, and "all" means all of ITS dealerships
+@DealerScope({ from: 'query', key: 'tenantId' })
 export class ActivityPlatformController {
   constructor(private readonly activity: ActivityService) {}
 
   @Get('overview')
-  overview(@Query() q: { tenantId?: string; days?: string; eventType?: string }) {
-    return this.activity.overview(q);
+  overview(@Query() q: { tenantId?: string; days?: string; eventType?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.overview(q, scopeOf(u));
   }
 
   /**
@@ -69,13 +73,13 @@ export class ActivityPlatformController {
    * or a group (CONTACT_CLICKS = WhatsApp + call, LEAD_FORMS = form started + inquiry); ?days=1|7|30|90 = time range
    */
   @Get('feed')
-  feed(@Query() q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string; page?: string; pageSize?: string }) {
-    return this.activity.feed(q);
+  feed(@Query() q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string; page?: string; pageSize?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.feed(q, scopeOf(u));
   }
 
   /** unique visitors for the Visitor filter: ?tenantId= (empty = every dealership) &q= search &limit= */
   @Get('list')
-  list(@Query() q: { tenantId?: string; q?: string; limit?: string }) {
-    return this.activity.visitors(q);
+  list(@Query() q: { tenantId?: string; q?: string; limit?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.visitors(q, scopeOf(u));
   }
 }

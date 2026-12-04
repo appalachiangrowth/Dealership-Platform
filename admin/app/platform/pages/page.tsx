@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ExternalLink, FileText, Globe, Layers, Menu, Palette, PanelBottom, Plus, Search } from 'lucide-react';
 import { api, mediaUrl, siteUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
+import { useSession } from '@/lib/session';
 import { TEMPLATES } from '@/lib/page-sections';
 import { useToast } from '@/components/toast';
 import { MenuBuilder } from '@/components/MenuBuilder';
@@ -28,7 +29,7 @@ function pageStatus(p: { status: string; unpublishedChanges?: boolean }) {
 
 const site = (t?: Tenant, path = '') => (t ? siteUrl({ id: t.id, domains: t.domains.map((d) => d.domain) }, path) : '');
 
-/** Platform Admin › Pages & SEO: every dealership with its theme → its pages → add / edit */
+/** Platform Admin › Pages & Site Content: every dealership with its theme → its pages → add / edit */
 export default function PagesHome() {
   const all = useApi<{ pages: Row[] }>('/platform/pages');
   const tenants = useApi<Tenant[]>('/platform/tenants');
@@ -38,6 +39,9 @@ export default function PagesHome() {
   const [newFor, setNewFor] = useState<string | null>(null);
   // ?view=menu opens the Header menu of the selected dealership
   const [view, setView] = useState<'pages' | 'menu' | 'footer'>('pages');
+  // a team member limited to some dealerships cannot change the pages shared by every dealership
+  const { canDealership } = useSession();
+  const sharedOk = canDealership();
 
   // ?dealer=<id> opens that dealership (links from the editor come back here)
   useEffect(() => {
@@ -80,7 +84,7 @@ export default function PagesHome() {
   return (
     <>
       <PageHeader
-        title="Pages & SEO"
+        title="Pages & Site Content"
         desc="Choose a dealership to see its theme and its pages. A page takes the header, footer, fonts and colours of the dealership's theme — when the dealer switches theme, every page switches with it, even pages that are already published."
       />
       <div className="grid gap-6 lg:grid-cols-[360px_minmax(0,1fr)]">
@@ -93,15 +97,17 @@ export default function PagesHome() {
             </div>
           </div>
           <div className="max-h-[calc(100vh-260px)] divide-y divide-slate-100 overflow-y-auto">
-            <DealerRow
-              active={selected === SHARED}
-              onClick={() => pick(SHARED)}
-              icon={<Layers className="h-5 w-5" />}
-              name="Every dealership"
-              sub="Shared pages, shown on all websites"
-              count={shared.length}
-              onAdd={() => setNewFor(SHARED)}
-            />
+            {sharedOk && (
+              <DealerRow
+                active={selected === SHARED}
+                onClick={() => pick(SHARED)}
+                icon={<Layers className="h-5 w-5" />}
+                name="Every dealership"
+                sub="Shared pages, shown on all websites"
+                count={shared.length}
+                onAdd={() => setNewFor(SHARED)}
+              />
+            )}
             {list.map((t) => {
               const th = themeOf(t.themeId);
               return (

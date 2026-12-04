@@ -5,6 +5,7 @@ import { PlatformSettingsService } from '../platform-settings/platform-settings.
 import { clean, cleanMl } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
+import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 
 export const REQUEST_TYPES = ['EXTRA_PAGE', 'EXTRA_SECTION', 'DESIGN_CHANGE'] as const;
 export const REQUEST_STATUSES = ['NEW', 'IN_REVIEW', 'IN_PROGRESS', 'COMPLETED', 'DECLINED'] as const;
@@ -213,12 +214,12 @@ export class DesignRequestsService {
   /* ───────────────── Platform Admin ───────────────── */
 
   /** NEW requests (sidebar badge) */
-  async newCount() {
-    return { new: await this.prisma.designRequest.count({ where: { status: 'NEW' } }) };
+  async newCount(scope: DealerScopeList = null) {
+    return { new: await this.prisma.designRequest.count({ where: { ...scopeWhere(scope), status: 'NEW' } }) };
   }
 
   /** ?status=NEW&requestType=EXTRA_PAGE&dealerId=…&q=…&page=1&pageSize=25 */
-  async listForPlatform(q: { status?: string; requestType?: string; category?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }) {
+  async listForPlatform(q: { status?: string; requestType?: string; category?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
     const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
     const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '25', 10) || 25));
     const where: Prisma.DesignRequestWhereInput = {};
@@ -232,6 +233,7 @@ export class DesignRequestsService {
     if (category === 'ADD_PAGE') and.push({ OR: [{ requestCategory: 'ADD_PAGE' }, { requestCategory: null, requestType: 'EXTRA_PAGE' }] });
     if (category === 'CUSTOM_THEME') and.push({ OR: [{ requestCategory: 'CUSTOM_THEME' }, { requestCategory: null, requestType: { in: ['EXTRA_SECTION', 'DESIGN_CHANGE'] } }] });
     if (q.dealerId) where.tenantId = clean(q.dealerId, 80);
+    else if (scope !== null) where.tenantId = { in: scope }; // a dealership-limited login: only its dealerships
     const term = clean(q.q, 80);
     if (term) {
       where.OR = [

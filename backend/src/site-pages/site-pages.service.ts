@@ -11,6 +11,7 @@ import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma, SitePage } from '../generated/prisma/client.js';
 import { sanitizeInlineHtml, sanitizeRichHtml } from '../posts/rich-html.js';
 import { DEFAULT_BY_KEY, DEFAULT_PAGES, LINK_URL, cleanFooter, resolveFooter, starterFooter, type FooterColumn, type FooterEntry } from './site-nav.js';
+import { type DealerScopeList } from '../common/dealer-scope.js';
 
 /** Section types the website knows (frontend/lib/custom-pages.ts). */
 export const SECTION_TYPES = ['hero', 'header', 'text', 'split', 'cards', 'inventory', 'cta', 'stats', 'testimonials', 'faq', 'gallery', 'form', 'map', 'html', 'spacer'] as const;
@@ -329,10 +330,12 @@ export class SitePagesService {
     };
   }
 
-  async list(q: { tenantId?: string; q?: string }) {
+  /** scope: a dealership-limited Platform Admin login sees its dealerships' pages and the shared ones */
+  async list(q: { tenantId?: string; q?: string }, scope: DealerScopeList = null) {
     const where: Prisma.SitePageWhereInput = {};
     if (q.tenantId === 'all') where.tenantId = null;
     else if (q.tenantId) where.OR = [{ tenantId: q.tenantId }, { tenantId: null }];
+    else if (scope !== null) where.OR = [{ tenantId: { in: scope } }, { tenantId: null }];
     const term = clean(q.q, 80);
     if (term) where.AND = [{ OR: [{ title: { contains: term, mode: 'insensitive' } }, { slug: { contains: term.toLowerCase() } }] }];
     const rows = await this.prisma.sitePage.findMany({ where, orderBy: [{ updatedAt: 'desc' }], include: { tenant: { select: { name: true } } } });

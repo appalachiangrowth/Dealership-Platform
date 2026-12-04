@@ -11,7 +11,7 @@ export default function PlatformSettings() {
   const { data, setData, loading } = useApi('/platform/settings');
   const { canPlatform } = useSession();
   // the sign-up tab lists the designs; a team member without access to them simply gets no list
-  const themes = useApi(canPlatform('themes_feeds', 'billing_manage', 'tenants_manage') ? '/platform/themes' : null);
+  const themes = useApi(canPlatform('themes_feeds_integrations', 'billing_manage', 'tenants_manage') ? '/platform/themes' : null);
   const [f, setF] = useState<any>(null);
   const [tab, setTab] = useState('mail');
   const [busy, setBusy] = useState(false);

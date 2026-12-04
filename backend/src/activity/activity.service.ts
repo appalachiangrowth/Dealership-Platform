@@ -4,6 +4,7 @@ import { TenantsService } from '../tenants/tenants.service.js';
 import { clean, rateLimit } from '../common/util.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { CLIENT_EVENTS, clampInt, parseEventTypes, cleanVisitorId, deviceOf, isBot, summarize, timeline, type ActivityRow, type ActivitySummary } from './activity.util.js';
+import { scopeSql, scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 
 /** one event as the storefront tracker sends it */
 export interface TrackEventInput {
@@ -237,8 +238,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
    * Stream filters. eventType: one type, a comma list ("WHATSAPP_CLICK,CALL_CLICK") or a group (CONTACT_CLICKS,
    * LEAD_FORMS); days: 1 | 7 | 30 | 90 = only the last N days (anything else = any time).
    */
-  private feedWhere(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string }) {
-    const where: Prisma.VisitorActivityWhereInput = {};
+  private feedWhere(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string }, scope: DealerScopeList = null) {
+    const where: Prisma.VisitorActivityWhereInput = { ...scopeWhere(scope) };
     if (q.tenantId) where.tenantId = clean(q.tenantId, 40);
     // one visitor's own stream (an unknown / malformed id matches nothing rather than everything)
     if (q.visitorId !== undefined && q.visitorId !== '') where.visitorId = cleanVisitorId(q.visitorId) || '__none__';
@@ -253,10 +254,10 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** GET /platform/visitors/feed — live activity stream across all dealerships */
-  async feed(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string; page?: string; pageSize?: string }) {
+  async feed(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
     const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
     const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '25', 10) || 25));
-    const where = this.feedWhere(q);
+    const where = this.feedWhere(q, scope);
     const withDetail = await this.hasDetail();
     const [items, total] = await Promise.all([
       this.prisma.visitorActivity.findMany({
@@ -283,13 +284,15 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
    * Each visitor: dealership, event count, first / last seen, device and the inquiry (lead) it is linked to, if any.
    * ?q= searches the visitor id and the linked lead's name / phone / email.
    */
-  async visitors(q: { tenantId?: string; q?: string; limit?: string }) {
+  async visitors(q: { tenantId?: string; q?: string; limit?: string }, scope: DealerScopeList = null) {
     const tenantId = clean(q.tenantId, 40);
     const limit = Math.min(1000, Math.max(10, parseInt(q.limit || '500', 10) || 500));
     const term = clean(q.q, 80);
     const like = `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     const conds: Prisma.Sql[] = [];
     if (tenantId) conds.push(Prisma.sql`a."tenantId" = ${tenantId}`);
+    // a dealership-limited Platform Admin login: only its dealerships
+    if (scope !== null) conds.push(scope.length ? Prisma.sql`a."tenantId" IN (${Prisma.join(scope)})` : Prisma.sql`FALSE`);
     if (term)
       conds.push(Prisma.sql`(
         a."visitorId" ILIKE ${like}
@@ -356,16 +359,17 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** GET /platform/visitors/overview — platform-wide numbers, per-dealership comparison, top vehicles, latest events */
-  async overview(q: { tenantId?: string; days?: string; eventType?: string }) {
+  async overview(q: { tenantId?: string; days?: string; eventType?: string }, scope: DealerScopeList = null) {
     const days = [1, 7, 30, 90].includes(Number(q.days)) ? Number(q.days) : 7;
     const tenantId = clean(q.tenantId, 40);
     const now = Date.now();
     const since = (d: number) => new Date(now - d * 86400_000);
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
-    const t = tenantId ? Prisma.sql`AND "tenantId" = ${tenantId}` : Prisma.empty;
-    const tw: Prisma.VisitorActivityWhereInput = tenantId ? { tenantId } : {};
-    const lw: Prisma.LeadWhereInput = tenantId ? { tenantId } : {};
+    // one dealership, or (a dealership-limited login) only its dealerships
+    const t = tenantId ? Prisma.sql`AND "tenantId" = ${tenantId}` : scopeSql(scope);
+    const tw: Prisma.VisitorActivityWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
+    const lw: Prisma.LeadWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
     const range = since(days);
 
     const [counts, visitors, perDealer, topVehicles, leadsByDealer, identified, tenants, feed] = await Promise.all([
@@ -406,8 +410,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         LIMIT 10`,
       this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...lw, createdAt: { gte: range } }, _count: { _all: true } }),
       this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...lw, createdAt: { gte: range }, visitorId: { not: null } }, _count: { _all: true } }),
-      this.prisma.tenant.findMany({ select: { id: true, name: true, status: true }, orderBy: { name: 'asc' } }),
-      this.feed({ tenantId, eventType: q.eventType, page: '1', pageSize: '25' }),
+      this.prisma.tenant.findMany({ where: scope === null ? {} : { id: { in: scope } }, select: { id: true, name: true, status: true }, orderBy: { name: 'asc' } }),
+      this.feed({ tenantId, eventType: q.eventType, page: '1', pageSize: '25' }, scope),
     ]);
 
     const v = visitors[0] || { h24: 0, d7: 0, d30: 0, in_range: 0, vdp: 0, whatsapp: 0, calls: 0, directions: 0 };

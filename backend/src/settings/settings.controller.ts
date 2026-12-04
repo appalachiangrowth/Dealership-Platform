@@ -22,7 +22,7 @@ export class SettingsController {
   ) {}
 
   /** Platform Admin team members in support mode: also read by the CarGurus audit page ("Themes, Feeds & Integrations") */
-  @RequirePlatformPermission('tenants_manage', 'themes_feeds')
+  @RequirePlatformPermission('tenants_manage', 'themes_feeds_integrations')
   @Get()
   async get(@TenantId() tenantId: string) {
     const t = await this.tenants.get(tenantId);

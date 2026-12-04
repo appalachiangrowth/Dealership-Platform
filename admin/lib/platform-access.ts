@@ -1,16 +1,17 @@
 /**
- * Platform Admin Teams & Permissions — which module opens which page.
- * The backend enforces the same rules on every API call (@RequirePlatformPermission); this file only decides what
- * the sidebar shows and which pages a restricted team member may open.
+ * Platform Admin Teams & Permissions — which module opens which page, and which dealerships a login may open.
+ * The backend enforces the same rules on every API call (@RequirePlatformPermission, @DealerScope); this file only
+ * decides what the sidebar shows and which pages a restricted team member may open.
  */
 
 export type PlatformPerm =
-  | 'pages_seo'
+  | 'tenants_manage'
+  | 'pages_content'
+  | 'seo_urls'
   | 'visitor_intelligence'
   | 'leads_messages'
   | 'support_messages'
-  | 'tenants_manage'
-  | 'themes_feeds'
+  | 'themes_feeds_integrations'
   | 'facebook_admin'
   | 'billing_manage'
   | 'team_manage';
@@ -28,17 +29,27 @@ const ROUTES: [prefix: string, perms: PlatformPerm[]][] = [
   ['/platform/leads', ['leads_messages']],
   ['/platform/visitors', ['visitor_intelligence']],
   ['/platform/support-messages', ['support_messages']],
-  ['/platform/design-requests', ['themes_feeds']],
-  ['/platform/cargurus', ['themes_feeds']],
-  ['/platform/themes', ['themes_feeds', 'billing_manage']],
-  ['/platform/pages', ['pages_seo']],
-  ['/platform/seo', ['pages_seo']],
-  ['/platform/features', ['themes_feeds']],
-  ['/platform/settings', ['themes_feeds', 'billing_manage', 'support_messages']],
+  ['/platform/design-requests', ['themes_feeds_integrations']],
+  ['/platform/cargurus', ['themes_feeds_integrations']],
+  ['/platform/themes', ['themes_feeds_integrations', 'billing_manage']],
+  ['/platform/pages', ['pages_content']],
+  ['/platform/seo', ['seo_urls']],
+  ['/platform/features', ['themes_feeds_integrations']],
+  ['/platform/settings', ['themes_feeds_integrations', 'billing_manage', 'support_messages']],
   ['/platform/system', ['facebook_admin']],
 ];
 /** the Overview (/platform) is the fleet dashboard */
 const OVERVIEW: PlatformPerm[] = ['tenants_manage'];
+
+/** pages for every dealership at once: a login limited to some dealerships cannot open them */
+const ALL_DEALERS_ONLY = ['/platform/dealers/new', '/platform/state-forms'];
+
+/** the dealership a page is about, from its address (/platform/dealers/<id>, /platform/cargurus/<id>/…) */
+function dealerOf(path: string): string | null {
+  const m = path.match(/^\/platform\/(?:dealers|cargurus)\/([^/?#]+)/);
+  if (!m || m[1] === 'new') return null;
+  return decodeURIComponent(m[1]);
+}
 
 export function routePerms(path: string): PlatformPerm[] | null {
   const p = path.replace(/\/+$/, '') || '/';
@@ -47,8 +58,15 @@ export function routePerms(path: string): PlatformPerm[] | null {
   return null; // not a Platform Admin page (or an unknown one): Super Admin only
 }
 
+export interface AccessUser {
+  platformRole?: string;
+  platformPerms?: string[];
+  dealerAccessMode?: 'ALL' | 'SELECTED';
+  allowedTenantIds?: string[];
+}
+
 /** Super Admin, or any of the modules (an empty list = everyone) */
-export function allowed(user: { platformRole?: string; platformPerms?: string[] } | undefined, need: PlatformPerm[] | null): boolean {
+export function allowed(user: AccessUser | undefined, need: PlatformPerm[] | null): boolean {
   if (!user) return false;
   if (user.platformRole !== 'MEMBER') return true;
   if (!need) return false;
@@ -56,4 +74,18 @@ export function allowed(user: { platformRole?: string; platformPerms?: string[] 
   return need.some((p) => (user.platformPerms || []).includes(p));
 }
 
-export const canOpen = (user: { platformRole?: string; platformPerms?: string[] } | undefined, path: string) => allowed(user, routePerms(path));
+/** the login may work on every dealership (Super Admins always) */
+export const allDealers = (user: AccessUser | undefined) => !!user && (user.platformRole !== 'MEMBER' || user.dealerAccessMode !== 'SELECTED');
+
+/** the login may open this dealership */
+export const canDealer = (user: AccessUser | undefined, tenantId: string) => allDealers(user) || !!user?.allowedTenantIds?.includes(tenantId);
+
+/** the module allows the page AND (for a dealership page) the dealership is one of the login's */
+export function canOpen(user: AccessUser | undefined, path: string) {
+  if (!allowed(user, routePerms(path))) return false;
+  if (allDealers(user)) return true;
+  const p = path.replace(/\/+$/, '');
+  if (ALL_DEALERS_ONLY.some((x) => p === x || p.startsWith(x + '/'))) return false;
+  const d = dealerOf(p);
+  return !d || canDealer(user, d);
+}

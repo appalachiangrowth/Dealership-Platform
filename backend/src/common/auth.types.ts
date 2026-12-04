@@ -11,6 +11,8 @@ export interface TokenPayload {
    */
   role?: PlatformRole;
   perms?: string[];
+  /** Platform Admin logins: ALL dealerships or only the SELECTED ones (informational, like role / perms) */
+  dealers?: 'ALL' | string[];
 }
 
 /** Who is calling (attached to the request by AuthGuard). */
@@ -26,6 +28,8 @@ export interface AuthUser {
   /** Platform Admin logins only */
   platformRole?: PlatformRole;
   platformPerms?: PlatformPermission[];
+  /** Platform Admin logins: the dealerships this login may work on — null / undefined = every dealership */
+  dealerScope?: string[] | null;
   /** dealer: own dealership. owner: the dealership chosen with the X-Tenant-Id header (support mode) */
   tenantId?: string;
   support?: boolean;
@@ -36,4 +40,8 @@ export interface AuthedRequest {
   tenantId?: string;
   headers: Record<string, string | string[] | undefined>;
   ip?: string;
+  method?: string;
+  params?: Record<string, unknown>;
+  query?: Record<string, unknown>;
+  body?: unknown;
 }

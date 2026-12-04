@@ -3,13 +3,16 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { CargurusService } from './cargurus.service.js';
 import { FeedsService } from '../feeds/feeds.service.js';
-import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission } from '../common/decorators.js';
+import { AllDealersOnly, CurrentUser, DealerScope, Perms, PlatformOnly, TenantId, RequirePlatformPermission } from '../common/decorators.js';
+import { canSeeTenant } from '../common/dealer-scope.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** Platform Admin tools (also platform-only by the global guard's default; stated here so it can never be opened by accident) */
 @Controller('api/cargurus')
 @PlatformOnly()
-@RequirePlatformPermission('themes_feeds')
+@RequirePlatformPermission('themes_feeds_integrations')
+// a dealership-limited login: only for one of its dealerships
+@DealerScope({ from: 'body', key: 'tenantId', required: true })
 export class ApiCargurusController {
   constructor(private readonly cg: CargurusService) {}
 
@@ -93,16 +96,19 @@ export class DealerFeedsController {
 /** Platform Admin › CarGurus Feeds & Ingestion Audit */
 @Controller('platform/cargurus')
 @PlatformOnly()
-@RequirePlatformPermission('themes_feeds')
+@RequirePlatformPermission('themes_feeds_integrations')
+@DealerScope({ from: 'param', key: 'tenantId' })
 export class PlatformCargurusController {
   constructor(private readonly cg: CargurusService) {}
 
   @Get()
-  list(@Query('status') status?: string) {
-    return this.cg.listAll(status);
+  async list(@CurrentUser() u: AuthUser, @Query('status') status?: string) {
+    // a dealership-limited login: only its dealerships' submissions
+    return (await this.cg.listAll(status)).filter((s: { tenantId: string }) => canSeeTenant(u, s.tenantId));
   }
 
   @Post('run-all')
+  @AllDealersOnly()
   runAll() {
     return this.cg.runAll();
   }

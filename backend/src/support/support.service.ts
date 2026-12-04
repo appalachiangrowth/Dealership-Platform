@@ -4,6 +4,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { clean, cleanMl, rateLimit } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
+import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 
 /** topics a message can be about (from /dealer/support?topic=…); anything else is a general message */
 export const SUPPORT_TOPICS = ['cargurus'] as const;
@@ -101,8 +102,8 @@ export class SupportService {
   /* ───────────────── Platform Admin ───────────────── */
 
   /** { unread, byDealer: { [tenantId]: n } } — sidebar badge and dealership rows */
-  async unreadCounts() {
-    const g = await this.prisma.supportMessage.groupBy({ by: ['tenantId'], where: { isRead: false }, _count: true });
+  async unreadCounts(scope: DealerScopeList = null) {
+    const g = await this.prisma.supportMessage.groupBy({ by: ['tenantId'], where: { ...scopeWhere(scope), isRead: false }, _count: true });
     const byDealer: Record<string, number> = {};
     let unread = 0;
     for (const x of g) {
@@ -113,10 +114,10 @@ export class SupportService {
   }
 
   /** ?status=unread|open|resolved|all&dealerId=&q=&page=&pageSize= */
-  async listForPlatform(q: { status?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }) {
+  async listForPlatform(q: { status?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
     const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
     const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '25', 10) || 25));
-    const base: Prisma.SupportMessageWhereInput = {};
+    const base: Prisma.SupportMessageWhereInput = { ...scopeWhere(scope) };
     if (q.dealerId) base.tenantId = clean(q.dealerId, 80);
     const term = clean(q.q, 80);
     if (term)
@@ -174,8 +175,8 @@ export class SupportService {
   }
 
   /** mark every unread message read (of one dealership with ?dealerId=) */
-  async markAllRead(dealerId: string | undefined, u: AuthUser) {
-    const where: Prisma.SupportMessageWhereInput = { isRead: false };
+  async markAllRead(dealerId: string | undefined, u: AuthUser, scope: DealerScopeList = null) {
+    const where: Prisma.SupportMessageWhereInput = { ...scopeWhere(scope), isRead: false };
     if (dealerId) where.tenantId = clean(dealerId, 80);
     const r = await this.prisma.supportMessage.updateMany({ where, data: { isRead: true, readAt: new Date(), readBy: u.login } });
     return { updated: r.count };
