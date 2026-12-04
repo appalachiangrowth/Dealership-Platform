@@ -169,14 +169,20 @@ RULES
 - seen_vehicle: make and model from badges/shape, e.g. "Buick Lucerne", or null.
 - Colours: closest plain name from the allowed list; ambiguous lighting → confidence medium/low.
 - Do NOT report the interior colour or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
-- frames: one entry for EVERY frame: n = frame number, angle = what it mainly shows (front_left = front three-quarter from driver side, front_right = from passenger side, left/right = side profile, rear_left/rear_right = rear three-quarter, interior_front = view into the front cabin, console = centre screen/console, vin_label = VIN sticker or plate, document = paperwork), quality 1-5 (5 = sharp, well lit, whole subject in frame; 1 = blurry or cut off).
+- frames: one entry for EVERY frame. Judge each frame strictly, as a photo a dealership would publish in its inventory listing.
+  n = frame number.
+  angle = what the frame mainly shows: front_three_quarter (front corner: the front AND one side visible), front (straight-on front), side_driver (full side profile, left/driver side), side_passenger (full side profile, right/passenger side), rear_three_quarter (rear corner: the back AND one side visible), rear (straight-on back), wheels (close view of a wheel / tyre), interior_front (front cabin: front seats, steering wheel), dashboard (dashboard / centre screen, straight on), interior_rear (back seats), engine_or_trunk (open engine bay, or open trunk / cargo area), odometer (instrument cluster close-up), vin_label (VIN sticker or plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a moment between two shots).
+  full_vehicle = true only if the WHOLE car body is inside the frame with a little space around it: both bumpers, the roof and the wheels visible, nothing cut by the frame edge. false for every close-up and interior frame.
+  reject = "none" when the frame is good enough to publish, otherwise the main problem: cut_off (half a car, or a bumper, roof or wheel cut by the frame edge), too_close (zoomed into one panel, door, light or badge instead of the whole car), blocked (a person, hand, finger, pole or another vehicle covers part of the car), dark, overexposed (washed out or sun glare), tilted (the car or the horizon is visibly slanted), blurry (motion blur or out of focus), not_vehicle (no car, or a moment between two shots).
+  quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed). A frame with a reject reason is quality 2 or lower.
+  vin_label, odometer and document frames are only read for data: they are never used as listing photos.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
 - spoken_notes: short, clean bullet notes of what the dealer SAID that a buyer should know (e.g. "New tyres", "One owner"). Only things actually said. No filler. [] if nothing useful.
 - Never guess accidents, owners or mechanical condition. visible_condition_notes = visible damage, wear or warning lights only.
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
 export const VIDEO_SHAPE =
-  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_left|front|front_right|left|right|rear_left|rear|rear_right|wheel|interior_front|dashboard|odometer|console|front_seats|rear_seats|trunk|engine|detail|damage|vin_label|document|other","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
+  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine_or_trunk|odometer|vin_label|document|other","full_vehicle":true,"reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
 
 export const CLOSEUP_PROMPT = `Read these close-ups from a car walkaround video very carefully.
 - VIN: the 17-character Vehicle Identification Number on a sticker or plate (it never contains I, O or Q; confusable: 0/D, 1/7, 5/S, 8/B, 2/Z). Copy it character by character. If unsure about a character, give up to 3 full alternatives in candidates.
@@ -243,6 +249,50 @@ export function normFrames(input: any, max: number) {
     const n = Math.trunc(Number(x.n));
     if (n < 1 || n > max) continue;
     out.set(n, { n, angle: ANGLES.includes(x.angle) ? x.angle : 'other', quality: Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3))) });
+  }
+  return [...out.values()];
+}
+
+/* ---------- walkaround video: framing verdicts ---------- */
+/** angles a video frame can show; the first 11 can become listing photos (in this order: the hero front ¾ first) */
+export const VIDEO_ANGLES = [
+  'front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver', 'wheels',
+  'interior_front', 'dashboard', 'interior_rear', 'engine_or_trunk', 'odometer', 'vin_label', 'document', 'other',
+];
+export const GALLERY_ANGLES = VIDEO_ANGLES.slice(0, 11);
+/** whole-car angles: only usable when the whole car is in the frame */
+export const EXTERIOR_ANGLES = ['front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver'];
+const REJECTS = ['none', 'cut_off', 'too_close', 'blocked', 'dark', 'overexposed', 'tilted', 'blurry', 'not_vehicle'];
+/** older / photo-mode angle names → video angles */
+const LEGACY_ANGLE: Record<string, string> = {
+  front_left: 'front_three_quarter', front_right: 'front_three_quarter', left: 'side_driver', right: 'side_passenger',
+  rear_left: 'rear_three_quarter', rear_right: 'rear_three_quarter', wheel: 'wheels', console: 'dashboard', front_seats: 'interior_front',
+  rear_seats: 'interior_rear', trunk: 'engine_or_trunk', engine: 'engine_or_trunk', detail: 'other', damage: 'other',
+};
+const yes = (v: unknown) => v === true || v === 'true' || v === 1;
+
+export type VideoFrame = { n: number; angle: string; quality: number; full_vehicle: boolean; reject: string; usable: boolean };
+
+/**
+ * The AI's verdict on each video frame, made strict: a whole-car angle without the whole car in the frame is cut off,
+ * any reject reason caps the quality at 2, and only good frames of a listing angle are usable as photos.
+ */
+export function normVideoFrames(input: any, max: number): VideoFrame[] {
+  const out = new Map<number, VideoFrame>();
+  for (const x of Array.isArray(input) ? input : []) {
+    if (!x || typeof x !== 'object' || !Number.isFinite(Number(x.n))) continue;
+    const n = Math.trunc(Number(x.n));
+    if (n < 1 || n > max) continue;
+    const a = String(x.angle ?? '');
+    const angle = VIDEO_ANGLES.includes(a) ? a : LEGACY_ANGLE[a] || 'other';
+    let quality = Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3)));
+    const full = yes(x.full_vehicle);
+    let reject = REJECTS.includes(String(x.reject)) ? String(x.reject) : 'none';
+    if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !full) reject = 'cut_off';
+    if (reject === 'none' && angle === 'other') reject = 'not_vehicle';
+    if (reject !== 'none') quality = Math.min(quality, 2);
+    const usable = reject === 'none' && quality >= 3 && GALLERY_ANGLES.includes(angle);
+    out.set(n, { n, angle, quality, full_vehicle: full, reject, usable });
   }
   return [...out.values()];
 }

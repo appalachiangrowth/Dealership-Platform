@@ -14,7 +14,7 @@ import {
   type Action, type Car, type Change, type DealerSnap, type LeadRow,
 } from './ai.actions.js';
 import { aiAllowed, aiConfig, AiError, aiText, claudeCall, claudeText, extractJson, httpJson, oaiCall } from './ai.provider.js';
-import { CLOSEUP_PROMPT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, VIDEO_RULES, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
+import { CLOSEUP_PROMPT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, VIDEO_RULES, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
 
 type Img = { data?: string; media_type?: string; kind?: string };
 
@@ -131,7 +131,11 @@ export class AiService {
     return { findings: f, usage, model: c.model, ms: Date.now() - t0 };
   }
 
-  /** One part (≤ 12 frames) of a walkaround video, plus the dealer's voice on the first part. */
+  /**
+   * One part (≤ 12 frames) of a walkaround video, plus the dealer's voice on the first part.
+   * Each frame comes back with its angle and a strict framing verdict (cut off, too close, blocked, dark, tilted …);
+   * the portal keeps the best usable frame per angle as the listing photos.
+   */
   async analyzeVideo(tenantId: string, body: { frames?: unknown; audio?: unknown }) {
     const t0 = Date.now();
     const frames = images(body.frames, 12, 1_000_000);
@@ -154,7 +158,7 @@ export class AiService {
       return [{ role: 'user', content: parts }];
     };
     let audioUsed = audio !== '';
-    const maxTok = Math.min(5000, 1400 + 45 * frames.length);
+    const maxTok = Math.min(6000, 1400 + 80 * frames.length);
     let r: { text: string; usage: unknown };
     try {
       r = await oaiCall(build(audioUsed), maxTok, true);
@@ -177,7 +181,7 @@ export class AiService {
     f.seen_vehicle = String(raw?.seen_vehicle ?? '').replace(/^null$/i, '');
     f.spoken_notes = audioUsed ? (Array.isArray(raw?.spoken_notes) ? raw.spoken_notes : []).map(String).filter(Boolean) : [];
     const nf = frames.length;
-    f.frames = normFrames(raw?.frames, nf);
+    f.frames = normVideoFrames(raw?.frames, nf);
     const nums = (a: unknown) => [...new Set((Array.isArray(a) ? a : []).map(Number).filter((x) => Number.isInteger(x) && x >= 1 && x <= nf))];
     f.vin_frames = nums(raw?.vin_frames);
     f.odometer_frames = nums(raw?.odometer_frames);

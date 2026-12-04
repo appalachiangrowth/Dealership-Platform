@@ -33,11 +33,17 @@ export type Photo = {
   t?: number; // video time
 };
 
-export const ANGLE_ORDER = ['front_left', 'front', 'front_right', 'right', 'rear_right', 'rear', 'rear_left', 'left', 'wheel', 'interior_front', 'dashboard', 'odometer', 'console', 'front_seats', 'rear_seats', 'trunk', 'engine', 'detail', 'damage', 'other', 'document', 'vin_label'];
+export const ANGLE_ORDER = [
+  'front_three_quarter', 'front_left', 'front', 'front_right', 'side_passenger', 'right', 'rear_three_quarter', 'rear_right', 'rear', 'rear_left', 'side_driver', 'left',
+  'wheels', 'wheel', 'interior_front', 'dashboard', 'odometer', 'console', 'front_seats', 'interior_rear', 'rear_seats', 'engine_or_trunk', 'trunk', 'engine',
+  'detail', 'damage', 'other', 'document', 'vin_label',
+];
 export const ANGLE_LABEL: Record<string, string> = {
   front_left: 'Front ¾', front: 'Front', front_right: 'Front ¾ (right)', left: 'Left side', right: 'Right side', rear_left: 'Rear ¾ (left)', rear: 'Rear', rear_right: 'Rear ¾',
   wheel: 'Wheel', interior_front: 'Interior', dashboard: 'Dashboard', odometer: 'Odometer', console: 'Screen / console', front_seats: 'Front seats', rear_seats: 'Back seats',
   trunk: 'Trunk', engine: 'Engine', detail: 'Detail', damage: 'Damage', vin_label: 'VIN sticker', document: 'Paperwork', other: 'Other',
+  front_three_quarter: 'Front ¾', side_driver: 'Driver side', side_passenger: 'Passenger side', rear_three_quarter: 'Rear ¾', wheels: 'Wheel',
+  interior_rear: 'Back seats', engine_or_trunk: 'Engine / trunk',
 };
 
 let PHOTO_ID = 0;
@@ -73,7 +79,7 @@ export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
   const sorted = list.slice().sort((a, b) => rank(a) - rank(b) || (b.quality || 0) - (a.quality || 0));
   let cover = coverId != null ? sorted.find((p) => p.id === coverId) || null : null;
   if (!cover || (cover.quality || 3) < 3) {
-    const bonus: Record<string, number> = { front_left: 0.6, front_right: 0.5, front: 0 };
+    const bonus: Record<string, number> = { front_three_quarter: 0.6, front_left: 0.6, front_right: 0.5, front: 0 };
     const sc = (p: Photo) => (p.quality || 3) + (bonus[p.angle || ''] || 0);
     const cands = sorted.filter((p) => (p.angle || '') in bonus).sort((a, b) => sc(b) - sc(a));
     cover = cands[0] || cover;
@@ -86,13 +92,46 @@ export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
 }
 
 /* ---------- walkaround video (all on the device) ---------- */
-export type Vid = { el: HTMLVideoElement; url: string; dur: number; frames: { t: number; sc: number; data: string }[]; cands: { t: number; sc: number }[] };
+/** a moment of the video that goes to the AI: the full picture (for the listing) and a small copy (for the AI) */
+export type VidFrame = { t: number; sc: number; data: string; blob: Blob | null };
+export type VidCand = { t: number; sc: number; luma: number; drop: '' | 'blurry' | 'dark' | 'bright' | 'duplicate' };
+export type Vid = {
+  el: HTMLVideoElement;
+  url: string;
+  dur: number;
+  frames: VidFrame[];
+  cands: VidCand[];
+  stats: { sampled: number; blurry: number; exposure: number; duplicate: number };
+};
 
+/** listing photo size (longest side) and JPEG quality; the AI gets a smaller copy */
+export const FULL_SIDE = 1920;
+export const FULL_Q = 0.92;
+const AI_SIDE = 640;
+const AI_Q = 0.8;
+
+/** Resolves once the frame at the new time is decoded and drawable (not just when `seeked` fires). */
 export function seek(el: HTMLVideoElement, t: number) {
   return new Promise<void>((r) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      r();
+    };
+    const timer = setTimeout(() => {
+      el.removeEventListener('seeked', h);
+      finish();
+    }, 4000);
     const h = () => {
       el.removeEventListener('seeked', h);
-      r();
+      const v = el as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number };
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        // fires when the new frame is presented; a paused video may never present it, so two animation frames are the fallback
+        v.requestVideoFrameCallback(() => finish());
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(finish, 60)));
+      } else requestAnimationFrame(() => requestAnimationFrame(() => finish()));
     };
     el.addEventListener('seeked', h);
     el.currentTime = t;
@@ -106,31 +145,160 @@ export function grab(el: HTMLVideoElement, maxSide: number) {
   c.getContext('2d')!.drawImage(el, 0, 0, c.width, c.height);
   return c;
 }
-/** How sharp is the current video picture? (variance of edges on a small grey copy) */
-export function sharpness(el: HTMLVideoElement) {
-  const c = grab(el, 200);
-  const w = c.width;
-  const h = c.height;
-  const d = c.getContext('2d')!.getImageData(0, 0, w, h).data;
-  const g = new Float32Array(w * h);
-  for (let i = 0; i < w * h; i++) g[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
+
+/** size of the small signature used to spot near-identical moments */
+const SIG_W = 24;
+const SIG_H = 14;
+export type FrameStats = { sc: number; sn: number; luma: number; dark: number; bright: number; sig: Float32Array };
+
+/**
+ * Pure maths on a grey picture (w × h, 0-255):
+ * - sc: Laplacian variance of the centre (where the car is), the higher the sharper; motion blur and focus misses score low
+ * - sn: the same divided by the centre's contrast, so a calm, low-contrast scene (an interior) isn't mistaken for a blurry one
+ * - luma / dark / bright: mean brightness and the share of near-black and blown-out pixels
+ * - sig: a tiny brightness-normalised copy to compare moments with each other
+ */
+export function frameStats(g: Float32Array, w: number, h: number): FrameStats {
+  const x0 = Math.floor(w * 0.15);
+  const x1 = Math.ceil(w * 0.85);
+  const y0 = Math.floor(h * 0.12);
+  const y1 = Math.ceil(h * 0.88);
   let s = 0;
   let s2 = 0;
+  let p = 0;
+  let p2 = 0;
   let k = 0;
-  for (let y = 1; y < h - 1; y++)
-    for (let x = 1; x < w - 1; x++) {
+  for (let y = Math.max(1, y0); y < Math.min(h - 1, y1); y++)
+    for (let x = Math.max(1, x0); x < Math.min(w - 1, x1); x++) {
       const i = y * w + x;
       const l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w];
       s += l;
       s2 += l * l;
+      p += g[i];
+      p2 += g[i] * g[i];
       k++;
     }
-  return k ? s2 / k - (s / k) * (s / k) : 0;
+  let sum = 0;
+  let dark = 0;
+  let bright = 0;
+  for (let i = 0; i < w * h; i++) {
+    sum += g[i];
+    if (g[i] < 25) dark++;
+    else if (g[i] > 245) bright++;
+  }
+  const sig = new Float32Array(SIG_W * SIG_H);
+  for (let sy = 0; sy < SIG_H; sy++)
+    for (let sx = 0; sx < SIG_W; sx++) {
+      const ax = Math.floor((sx * w) / SIG_W);
+      const bx = Math.max(ax + 1, Math.floor(((sx + 1) * w) / SIG_W));
+      const ay = Math.floor((sy * h) / SIG_H);
+      const by = Math.max(ay + 1, Math.floor(((sy + 1) * h) / SIG_H));
+      let t = 0;
+      let c = 0;
+      for (let y = ay; y < by && y < h; y++)
+        for (let x = ax; x < bx && x < w; x++) {
+          t += g[y * w + x];
+          c++;
+        }
+      sig[sy * SIG_W + sx] = c ? t / c : 0;
+    }
+  let m = 0;
+  for (let i = 0; i < sig.length; i++) m += sig[i];
+  m /= sig.length;
+  for (let i = 0; i < sig.length; i++) sig[i] -= m;
+  const n = w * h || 1;
+  const sc = k ? s2 / k - (s / k) * (s / k) : 0;
+  const contrast = k ? p2 / k - (p / k) * (p / k) : 0;
+  return { sc, sn: sc / (contrast + 25), luma: sum / n, dark: dark / n, bright: bright / n, sig };
+}
+/** average difference of two signatures (0 = the same picture; under DUP_DIFF = the same view) */
+export function sigDiff(a: Float32Array, b: Float32Array) {
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d += Math.abs(a[i] - b[i]);
+  return d / a.length;
+}
+/** Stats of the picture the video is showing now, from a 320 px grey copy. */
+export function measure(el: HTMLVideoElement): FrameStats {
+  const c = grab(el, 320);
+  const w = c.width;
+  const h = c.height;
+  const d = c.getContext('2d', { willReadFrequently: true } as CanvasRenderingContext2DSettings)!.getImageData(0, 0, w, h).data;
+  const g = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) g[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
+  return frameStats(g, w, h);
+}
+/** How sharp is the current video picture? */
+export function sharpness(el: HTMLVideoElement) {
+  return measure(el).sn;
+}
+
+/** a moment this much softer than its sharpest neighbour is motion blur */
+export const BLUR_RATIO = 0.45;
+/** signature difference below which two moments show the same view */
+export const DUP_DIFF = 8;
+
+/**
+ * Which moments go to the AI (pure, so it can be tested):
+ * 1. drop too dark / blown-out moments, 2. drop blurry ones (much softer than the sharp moments of the same video),
+ * 3. collapse near-identical views into the sharpest one, 4. keep up to `want`, spread over the whole walkaround.
+ * Never returns fewer than `min` moments while there are any with usable exposure (the AI still needs the VIN and odometer).
+ */
+export function chooseCandidates(
+  list: (FrameStats & { t: number })[],
+  want: number,
+  min = 6,
+): { keep: number[]; drop: VidCand['drop'][] } {
+  const drop: VidCand['drop'][] = list.map((x) => (x.luma < 30 || x.dark > 0.8 ? 'dark' : x.luma > 225 || x.bright > 0.5 ? 'bright' : ''));
+  const lit = list.map((_, i) => i).filter((i) => !drop[i]);
+  const scores = lit.map((i) => list[i].sn).sort((a, b) => a - b);
+  const p75 = scores.length ? scores[Math.min(scores.length - 1, Math.floor(scores.length * 0.75))] : 0;
+  // blurry = much softer than the moments right around it (motion blur while walking or turning), or nearly no detail at all.
+  // Comparing with the neighbours keeps calm, low-detail scenes such as the interior.
+  lit.forEach((i) => {
+    let near = 0;
+    for (let j = Math.max(0, i - 2); j <= Math.min(list.length - 1, i + 2); j++) if (!drop[j] || drop[j] === 'blurry') near = Math.max(near, list[j].sn);
+    if (list[i].sn < near * BLUR_RATIO || list[i].sn < p75 * 0.12) drop[i] = 'blurry';
+  });
+  // the sharpest of each group of near-identical views wins
+  const bySharp = lit.filter((i) => !drop[i]).sort((a, b) => list[b].sn - list[a].sn);
+  const kept: number[] = [];
+  for (const i of bySharp) {
+    if (kept.some((j) => sigDiff(list[i].sig, list[j].sig) < DUP_DIFF)) drop[i] = 'duplicate';
+    else kept.push(i);
+  }
+  // too few left: take back the sharpest blurry ones (never the badly lit ones)
+  if (kept.length < min) {
+    const back = lit.filter((i) => drop[i] === 'blurry').sort((a, b) => list[b].sn - list[a].sn);
+    for (const i of back) {
+      if (kept.length >= min) break;
+      drop[i] = '';
+      kept.push(i);
+    }
+  }
+  let keep = kept.slice().sort((a, b) => list[a].t - list[b].t);
+  if (keep.length > want) {
+    // one per slice of the video first (covers every side of the car), then the sharpest of the rest
+    const t0 = list[0]?.t ?? 0;
+    const span = Math.max(1e-6, (list[list.length - 1]?.t ?? 1) - t0);
+    const pick = new Set<number>();
+    for (let b = 0; b < want; b++) {
+      const inB = keep.filter((i) => Math.min(want - 1, Math.floor(((list[i].t - t0) / span) * want)) === b);
+      if (inB.length) pick.add(inB.reduce((x, y) => (list[y].sn > list[x].sn ? y : x)));
+    }
+    for (const i of keep.slice().sort((a, b) => list[b].sn - list[a].sn)) {
+      if (pick.size >= want) break;
+      pick.add(i);
+    }
+    keep.filter((i) => !pick.has(i)).forEach((i) => (drop[i] = 'duplicate'));
+    keep = keep.filter((i) => pick.has(i));
+  }
+  return { keep, drop };
 }
 
 /**
- * Look at the video about once a second, score how sharp each moment is, then keep only the sharpest moment
- * from each part of the video. Only these ~18 pictures go to the AI.
+ * Look through the video (25–40 evenly spaced moments), drop blurry, badly lit and repeated moments,
+ * and keep the 15–20 best. Each one is fine-tuned a fraction of a second either way to the sharpest frame and
+ * captured at full size (up to 1920 px, JPEG 0.92) for the listing, plus a small copy for the AI.
  */
 export async function extractFrames(file: Blob, onProgress: (pct: number) => void): Promise<Vid> {
   const url = URL.createObjectURL(file);
@@ -145,44 +313,80 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   });
   const dur = el.duration;
   if (!Number.isFinite(dur) || dur < 3) throw new Error('The video is too short. Film at least 30 seconds around the car.');
-  const nc = Math.max(24, Math.min(90, Math.round(dur))); // moments looked at (on the device)
-  const n = Math.max(15, Math.min(20, Math.round(dur / 5))); // pictures sent to the AI
-  const cands: { t: number; sc: number }[] = [];
+  const nc = Math.max(25, Math.min(40, Math.round(dur / 1.5))); // moments looked at (on the device)
+  const want = Math.max(15, Math.min(20, Math.round(dur / 4))); // moments sent to the AI
+  const step = (dur - 0.6) / (nc - 1);
+  const seen: (FrameStats & { t: number })[] = [];
   for (let i = 0; i < nc; i++) {
-    const t = Math.min(dur - 0.2, 0.3 + ((dur - 0.6) * i) / (nc - 1));
+    const t = Math.min(dur - 0.2, 0.3 + step * i);
     await seek(el, t);
-    cands.push({ t, sc: sharpness(el) });
-    if (i % 4 === 0) onProgress(Math.round((i / nc) * 100));
+    seen.push({ t, ...measure(el) });
+    if (i % 3 === 0) onProgress(Math.round((i / nc) * 70));
   }
-  const frames: Vid['frames'] = [];
-  for (let gI = 0; gI < n; gI++) {
-    const part = cands.slice(Math.floor((gI * nc) / n), Math.floor(((gI + 1) * nc) / n));
-    if (!part.length) continue;
-    const best = part.reduce((x, y) => (y.sc > x.sc ? y : x));
-    await seek(el, best.t);
-    frames.push({ t: best.t, sc: best.sc, data: grab(el, 448).toDataURL('image/jpeg', 0.72).split(',')[1] });
+  const { keep, drop } = chooseCandidates(seen, want);
+  const frames: VidFrame[] = [];
+  const nudge = Math.min(0.2, step / 3);
+  for (let k = 0; k < keep.length; k++) {
+    const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-nudge, 0, nudge], seen[keep[k]].sn);
+    const big = grab(el, FULL_SIDE);
+    const blob = await new Promise<Blob | null>((r) => big.toBlob((b) => r(b), 'image/jpeg', FULL_Q));
+    frames.push({ t: best.t, sc: best.sc, blob, data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
+    onProgress(70 + Math.round(((k + 1) / keep.length) * 30));
   }
-  return { el, url, dur, frames, cands };
+  const count = (d: VidCand['drop']) => drop.filter((x) => x === d).length;
+  return {
+    el,
+    url,
+    dur,
+    frames,
+    cands: seen.map((x, i) => ({ t: x.t, sc: x.sn, luma: x.luma, drop: drop[i] })),
+    stats: { sampled: nc, blurry: count('blurry'), exposure: count('dark') + count('bright'), duplicate: count('duplicate') },
+  };
 }
 
-/** Look a little before and after a moment and keep the sharpest picture (no motion blur). */
-export async function sharpestAt(vid: Vid, t: number, span: number[]) {
+/** Look a little before and after a moment and stay on the sharpest frame (no motion blur). */
+export async function sharpestAt(vid: Pick<Vid, 'el' | 'dur'>, t: number, span: number[], known?: number) {
   let best: { t: number; sc: number } | null = null;
   for (const dt of span) {
     const tt = Math.max(0.05, Math.min(vid.dur - 0.1, t + dt));
     await seek(vid.el, tt);
-    const sc = sharpness(vid.el);
+    const sc = dt === 0 && known !== undefined ? known : sharpness(vid.el);
     if (!best || sc > best.sc) best = { t: tt, sc };
   }
   await seek(vid.el, best!.t);
   return best!;
 }
-export async function bigFrame(vid: Vid, t: number, side: number, q: number, quick = false) {
+export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: number, q: number, quick = false) {
   if (quick) await seek(vid.el, t);
   else await sharpestAt(vid, t, [-0.25, 0, 0.25]);
   const c = grab(vid.el, side);
   const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', q));
   return { blob, data: c.toDataURL('image/jpeg', q).split(',')[1] };
+}
+
+/* ---------- walkaround video: the listing photos ---------- */
+/** listing angles, in dealership order: hero front ¾ → around the outside → wheel → inside → engine / trunk */
+export const GALLERY_ORDER = [
+  'front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver', 'wheels',
+  'interior_front', 'dashboard', 'interior_rear', 'engine_or_trunk',
+];
+export const EXTERIOR_ANGLES = GALLERY_ORDER.slice(0, 6);
+export type VideoFrameVerdict = { n: number; angle: string; quality: number; usable?: boolean; reject?: string; full_vehicle?: boolean };
+
+/**
+ * The best usable frame of each angle, in listing order (pure). Frames the AI rejected (cut off, too close, blocked,
+ * dark, tilted, blurry …), VIN / odometer / paperwork close-ups and repeats of an angle are left out: no padding.
+ * `missing` = the outside angles the video had no good frame of.
+ */
+export function pickVideoGallery(verdicts: VideoFrameVerdict[], sharp: (n: number) => number) {
+  const best = new Map<string, VideoFrameVerdict>();
+  for (const v of verdicts) {
+    if (!v.usable || !GALLERY_ORDER.includes(v.angle)) continue;
+    const b = best.get(v.angle);
+    if (!b || v.quality > b.quality || (v.quality === b.quality && sharp(v.n) > sharp(b.n))) best.set(v.angle, v);
+  }
+  const picked = GALLERY_ORDER.filter((a) => best.has(a)).map((a) => best.get(a)!);
+  return { picked, missing: EXTERIOR_ANGLES.filter((a) => !best.has(a)) };
 }
 
 /** The sound of a video / voice note as 16 kHz mono WAV (base64). { silent } when nobody talks. */

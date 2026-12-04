@@ -34,7 +34,8 @@ import { VinScannerModal } from '@/components/VinScannerModal';
 import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, ANGLE_ORDER, arrangePhotos, bigFrame, extractAudio, extractFrames, mergeVideo, nextPhotoId, Photo, shrink, Vid, vinOk,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, extractAudio, extractFrames, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, shrink, Vid,
+  VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
 
 /* ======================= fields of the results page ======================= */
@@ -701,40 +702,27 @@ export default function AiAddVehiclePage() {
     return aiApi('read-closeups', { images: imgs.slice(0, 4) });
   };
 
-  /** at least 15 photos from different sides, sharpest moment of each, then arranged */
+  /** angles the video had no good photo of (shown as a filming tip) */
+  const vMissing = useRef<string[]>([]);
+  /**
+   * Listing photos from the video: the best usable frame of each angle (the AI rejected cut-off, too-close, blocked,
+   * dark, tilted and blurry frames), full size, in dealership order with the front ¾ as the cover. No padding with bad frames.
+   */
   const videoPhotos = async () => {
     const v = vid.current!;
-    const fr = ((aiRef.current.frames || []) as { n: number; angle: string; quality: number }[]).filter((x) => v.frames[x.n - 1] && !['vin_label', 'document'].includes(x.angle));
-    const tOf = (x: { n: number }) => v.frames[x.n - 1].t;
-    const picked: { n: number; angle: string; quality: number }[] = [];
-    const far = (x: { n: number }, gap: number) => picked.every((p) => Math.abs(tOf(p) - tOf(x)) >= gap);
-    const groups: Record<string, typeof fr> = {};
-    fr.forEach((x) => (groups[x.angle] = groups[x.angle] || []).push(x));
-    ANGLE_ORDER.forEach((g) => {
-      const list = (groups[g] || []).sort((p, q) => q.quality - p.quality);
-      if (list[0] && list[0].quality >= 2) picked.push(list[0]);
-    });
-    const target = Math.max(15, Math.min(20, picked.length + 6));
-    const rest = fr.filter((x) => !picked.includes(x)).sort((p, q) => q.quality - p.quality);
-    for (const gap of [2, 1, 0])
-      for (const x of rest) {
-        if (picked.length >= target) break;
-        if (!picked.includes(x) && x.quality >= (gap ? 3 : 1) && far(x, gap)) picked.push(x);
-      }
-    if (picked.length < 15)
-      v.frames.forEach((_, i) => {
-        if (picked.length < 15 && !picked.some((p) => p.n === i + 1)) picked.push({ n: i + 1, angle: 'other', quality: 3 });
-      });
+    const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
+    const { picked, missing } = pickVideoGallery(verdicts, (n) => v.frames[n - 1]?.sc ?? 0);
+    vMissing.current = missing;
     const out: Photo[] = [];
     let k = 0;
     for (const x of picked) {
-      vstep('photos', 'run', `Choosing the sharpest photos (${++k} of ${picked.length})`);
+      vstep('photos', 'run', `Choosing the best photos (${++k} of ${picked.length})`);
       const f = v.frames[x.n - 1];
-      const b = await bigFrame(v, f.t, 1600, 0.88, true);
-      out.push({ id: nextPhotoId(), url: URL.createObjectURL(b.blob), file: b.blob, data: f.data, t: f.t, angle: x.angle, quality: x.quality });
+      const blob = f.blob || (await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true)).blob;
+      out.push({ id: nextPhotoId(), url: URL.createObjectURL(blob), file: blob, data: f.data, t: f.t, angle: x.angle, quality: x.quality });
     }
     manualOrder.current = false;
-    setPhotos(arrangePhotos(out, null));
+    setPhotos(arrangePhotos(out, out[0]?.angle === 'front_three_quarter' ? out[0].id : null));
   };
 
   const handleVideo = async (file: File) => {
@@ -757,7 +745,8 @@ export default function AiAddVehiclePage() {
       vstep('frames', 'run');
       vid.current = await extractFrames(file, (pct) => vstep('frames', 'run', `Looking through your video (${pct}%)`));
       const v = vid.current;
-      vstep('frames', 'ok', `Checked ${v.cands.length} moments of your ${Math.round(v.dur)} s video and kept the ${v.frames.length} sharpest for AI`);
+      const left = [v.stats.blurry && `${v.stats.blurry} blurry`, v.stats.exposure && `${v.stats.exposure} too dark or bright`, v.stats.duplicate && `${v.stats.duplicate} repeats`].filter(Boolean);
+      vstep('frames', 'ok', `Checked ${v.cands.length} moments of your ${Math.round(v.dur)} s video and kept the ${v.frames.length} sharpest for AI${left.length ? ` (left out: ${left.join(', ')})` : ''}`);
       vstep('audio', 'run');
       const audio = await extractAudio(file, 150);
       vstep(
@@ -779,7 +768,12 @@ export default function AiAddVehiclePage() {
       }
       vstep('photos', 'run');
       await videoPhotos();
-      vstep('photos', 'ok', `${photosRef.current.length} photos chosen and arranged, best cover first`);
+      const np = photosRef.current.length;
+      vstep(
+        'photos',
+        np ? 'ok' : 'err',
+        np ? `${np} photo${np > 1 ? 's' : ''} chosen (best of each angle), front ¾ cover first` : 'No frame was sharp and showed the whole car',
+      );
       const cl = await clP;
       const a = { ...aiRef.current };
       const v1 = a.vin_in_video || {};
@@ -824,6 +818,17 @@ export default function AiAddVehiclePage() {
       ];
       if (vinWarn) notes.push({ kind: 'warn', icon: '⚠', html: vinWarn });
       if (!odo) notes.push({ kind: 'warn', icon: '⚠', html: 'Mileage not read from the video. Please enter it.' });
+      if (vMissing.current.length)
+        notes.push({
+          kind: 'info',
+          icon: 'ℹ',
+          html: (
+            <>
+              <b>Tip: hold steady for 1 second at each corner of the car for more angles.</b> No sharp, whole-car photo of:{' '}
+              {vMissing.current.map((g) => ANGLE_LABEL[g] || g).join(', ')}. You can also add photos below.
+            </>
+          ),
+        });
       setVNotes(notes);
       setVDone(true);
       if (found && found.length === 17) {
