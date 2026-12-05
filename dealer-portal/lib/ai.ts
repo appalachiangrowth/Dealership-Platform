@@ -94,7 +94,11 @@ export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
 /* ---------- walkaround video (all on the device) ---------- */
 /** a moment of the video that goes to the AI: the full picture (for the listing) and a small copy (for the AI) */
 /** soft = taken back only so the AI can still read the VIN / odometer: never a listing photo */
-export type VidFrame = { t: number; sc: number; data: string; blob: Blob | null; soft?: boolean };
+/**
+ * soft = taken back only so the AI can still read the VIN / odometer: never a listing photo.
+ * manual = index of a photo the dealer snapped with the shutter while recording (img = that photo, full size).
+ */
+export type VidFrame = { t: number; sc: number; data: string; blob: Blob | null; soft?: boolean; manual?: number; img?: HTMLCanvasElement };
 export type VidCand = { t: number; sc: number; luma: number; drop: '' | 'blurry' | 'dark' | 'bright' | 'duplicate' };
 export type Vid = {
   el: HTMLVideoElement;
@@ -143,11 +147,13 @@ export function seek(el: HTMLVideoElement, t: number) {
     el.currentTime = t;
   });
 }
-export function grab(el: HTMLVideoElement, maxSide: number) {
-  const sc = Math.min(1, maxSide / Math.max(el.videoWidth, el.videoHeight));
+export function grab(el: HTMLVideoElement | HTMLCanvasElement, maxSide: number) {
+  const w = (el as HTMLVideoElement).videoWidth || el.width;
+  const h = (el as HTMLVideoElement).videoHeight || el.height;
+  const sc = Math.min(1, maxSide / Math.max(w, h));
   const c = document.createElement('canvas');
-  c.width = Math.round(el.videoWidth * sc);
-  c.height = Math.round(el.videoHeight * sc);
+  c.width = Math.round(w * sc);
+  c.height = Math.round(h * sc);
   c.getContext('2d')!.drawImage(el, 0, 0, c.width, c.height);
   return c;
 }
@@ -221,7 +227,7 @@ export function grabLandscape(el: HTMLVideoElement | HTMLCanvasElement, maxSide:
 }
 
 /** A listing photo from the frame the video shows now: upright, full size (JPEG 0.95) plus a small copy for the AI. */
-export async function uprightPhoto(el: HTMLVideoElement, bottomEdge: BottomEdge) {
+export async function uprightPhoto(el: HTMLVideoElement | HTMLCanvasElement, bottomEdge: BottomEdge) {
   const c = grabLandscape(el, FULL_SIDE, bottomEdge);
   const blob = await new Promise<Blob>((r, j) => c.toBlob((b) => (b ? r(b) : j(new Error('Could not save the photo.'))), 'image/jpeg', FULL_Q));
   const sc = Math.min(1, CHECK_SIDE / Math.max(c.width, c.height));
@@ -471,7 +477,7 @@ export async function openVideo(file: Blob): Promise<{ el: HTMLVideoElement; url
 export async function extractFrames(file: Blob, onProgress: (pct: number) => void, opened?: { el: HTMLVideoElement; url: string; dur: number }): Promise<Vid> {
   const { el, url, dur } = opened || (await openVideo(file));
   const nc = Math.max(45, Math.min(64, Math.round(dur * 1.3))); // 45–64 deterministic candidate timestamps
-  const want = Math.min(nc, Math.max(26, Math.min(32, Math.round(dur / 1.8)))); // up to 32 frames sent to AI
+  const want = Math.min(nc, Math.max(30, Math.min(40, Math.round(dur / 1.5)))); // 30–40 frames sent to AI (enough for an 18–20 photo gallery)
   const startT = dur > 2 ? 0.5 : 0.2;
   const endT = Math.max(startT + 0.5, dur - (dur > 2 ? 0.5 : 0.2));
   const times: number[] = [];
@@ -526,12 +532,77 @@ export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: nu
   return { blob, data: c.toDataURL('image/jpeg', q).split(',')[1] };
 }
 
+/* ---------- in-app recorder: orientation and shutter photos ---------- */
+export type OrientationSignals = {
+  /** window.matchMedia('(orientation: landscape)').matches */
+  mqLandscape?: boolean;
+  /** screen.orientation.type, e.g. "landscape-primary" */
+  screenType?: string;
+  innerWidth?: number;
+  innerHeight?: number;
+  /** the camera track's picture size (fallback when the page can't tell) */
+  trackWidth?: number;
+  trackHeight?: number;
+};
+/**
+ * Is the phone held upright (portrait)? Landscape as soon as ANY live signal says so: the viewport media query, the
+ * screen orientation, or a wider-than-tall window (mobile browsers update these at different moments while turning, and
+ * one of them is always first). Only when the page itself gives no answer is the camera picture's shape used.
+ */
+export function isPortraitView(sig: OrientationSignals): boolean {
+  if (sig.mqLandscape === true) return false;
+  if (sig.screenType && sig.screenType.startsWith('landscape')) return false;
+  if (sig.innerWidth && sig.innerHeight) return sig.innerHeight > sig.innerWidth;
+  if (sig.mqLandscape === false) return true;
+  if (sig.screenType && sig.screenType.startsWith('portrait')) return true;
+  if (sig.trackWidth && sig.trackHeight) return sig.trackHeight > sig.trackWidth;
+  return false;
+}
+/** the live signals of this browser (and the camera track, if any) */
+export function readOrientation(track?: MediaStreamTrack | null): OrientationSignals {
+  if (typeof window === 'undefined') return {};
+  const st = track?.getSettings?.();
+  return {
+    mqLandscape: typeof window.matchMedia === 'function' ? window.matchMedia('(orientation: landscape)').matches : undefined,
+    screenType: (window.screen?.orientation as { type?: string } | undefined)?.type,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    trackWidth: st?.width,
+    trackHeight: st?.height,
+  };
+}
+
+/** a photo the dealer snapped while recording: the picture and when, in the video, it was taken */
+export type Snap = { blob: Blob; t: number };
+
+/**
+ * A shutter photo as a frame of the video: full-size picture (for the listing), a small copy for the AI and the same
+ * sharpness measure as the video frames, so the AI classifies it and the picker ranks it together with the video frames.
+ */
+export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> {
+  const bmp = await createImageBitmap(snap.blob);
+  const sc0 = Math.min(1, FULL_SIDE / Math.max(bmp.width, bmp.height));
+  const img = document.createElement('canvas');
+  img.width = Math.max(1, Math.round(bmp.width * sc0));
+  img.height = Math.max(1, Math.round(bmp.height * sc0));
+  const ictx = img.getContext('2d')!;
+  ictx.imageSmoothingQuality = 'high';
+  ictx.drawImage(bmp, 0, 0, img.width, img.height);
+  bmp.close?.();
+  const small = grab(img, 320);
+  const d = small.getContext('2d', { willReadFrequently: true } as CanvasRenderingContext2DSettings)!.getImageData(0, 0, small.width, small.height).data;
+  const g = new Float32Array(small.width * small.height);
+  for (let i = 0; i < g.length; i++) g[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
+  const st = frameStats(g, small.width, small.height);
+  return { t: snap.t, sc: st.sn, blob: null, manual: index, img, data: grab(img, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] };
+}
+
 /* ---------- walkaround video: same video → same photos ---------- */
 /**
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p6-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p7-2026-12-05';
 
 const SLICE = 256 * 1024;
 /**
@@ -553,6 +624,18 @@ export async function videoFingerprint(file: Blob, el: HTMLVideoElement): Promis
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** The video's fingerprint combined with the shutter photos (same video + same photos = same result). */
+export async function withSnapsFingerprint(videoFp: string, snaps: Snap[]): Promise<string> {
+  if (!snaps.length) return videoFp;
+  const parts: BlobPart[] = [new TextEncoder().encode(`${videoFp}|${snaps.length}|`)];
+  for (const s of snaps) {
+    const h = await crypto.subtle.digest('SHA-256', await s.blob.arrayBuffer());
+    parts.push(new TextEncoder().encode(`${s.t.toFixed(3)}:`), h);
+  }
+  const h = await crypto.subtle.digest('SHA-256', await new Blob(parts).arrayBuffer());
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /** everything needed to rebuild a video's result exactly, without new AI calls */
 export type VideoCacheRecord = {
   v: string; // VIDEO_PIPELINE_VERSION
@@ -560,10 +643,10 @@ export type VideoCacheRecord = {
   isPortrait: boolean;
   checked: number; // moments looked at
   stats: Vid['stats'];
-  frames: { t: number; sc: number; soft?: boolean }[]; // the frames the AI saw (frame n = frames[n - 1])
+  frames: { t: number; sc: number; soft?: boolean; manual?: number }[]; // the frames the AI saw (frame n = frames[n - 1]); manual = snapshot index
   findings: any; // the AI's reading of the video (merged parts, spoken notes …)
   closeups: any; // VIN / odometer close-up reading
-  photos: { n: number; t: number; edge: BottomEdge; angle: string; quality: number }[]; // in gallery order
+  photos: { n: number; t: number; edge: BottomEdge; angle: string; quality: number; manual?: number }[]; // in gallery order
   missing: string[];
 };
 export async function videoCacheGet(fingerprint: string): Promise<VideoCacheRecord | null> {
@@ -621,10 +704,10 @@ export const GALLERY_SLOTS = [
   'wheels',
 ] as const;
 /** at least this many photos whenever the video has that many usable moments (filled up after the fixed slots) */
-export const GALLERY_MIN = 12;
-export const GALLERY_MAX = 14;
+export const GALLERY_MIN = 18;
+export const GALLERY_MAX = 20;
 /** a fill-up photo / second corner must be at least this far (s) from every other photo in the video */
-export const MIN_GAP_S = 1.5;
+export const MIN_GAP_S = 1.2;
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
@@ -645,6 +728,8 @@ export type VideoFrameVerdict = {
   is_vin_or_gauge?: boolean;
   /** the AI's quality before a reject capped it */
   ai_quality?: number;
+  /** a photo the dealer snapped while recording: wins its angle when it is clean */
+  manual?: boolean;
   /** replies from older backends */
   current_orientation?: string;
 };
@@ -692,9 +777,12 @@ export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[num
  *    label / gauge close-ups, paperwork and "no car" frames are excluded.
  * 2. The 14 fixed slots in GALLERY_SLOTS order, each with the best-ranked frame of its angle. Slot 1 is ALWAYS a front ¾
  *    (the best-ranked one, a clean full-car one first, by cover_score) whenever the video has one; front_three_quarter_alt / rear_three_quarter_alt = the opposite corner (other side of the car,
- *    or, if the AI couldn't tell the side, another corner shot at least 1.5 s away).
- * 3. Fewer than 12 photos: filled up to 12 with the next best ranked frames (cleanest first), each at least 1.5 s from every photo
+ *    or, if the AI couldn't tell the side, another corner shot at least 1.2 s away). A clean photo the dealer snapped
+ *    with the shutter wins its angle over the video frames.
+ * 3. Fewer than 18 photos: filled up to 18 with the next best ranked frames (cleanest first), each at least 1.2 s from every photo
  *    already picked; each extra goes right after the photos of its own angle.
+ * 4. Order: high-confidence photos first in dealership order (slot 1 = cover), then every lower-confidence photo
+ *    (softer, whole car not confirmed, cut off …) at the very end, best first. Max 20.
  * Every tie is broken by frame number (ascending).
  */
 export function pickVideoGallery(
@@ -715,7 +803,9 @@ export function pickVideoGallery(
     const sn = Math.round((sharp(v.n) / maxSharp) * 100);
     const corner = v.angle === 'front_three_quarter' || v.angle === 'rear_three_quarter';
     const q = Math.max(v.quality ?? 0, v.ai_quality ?? 0);
-    return (3 - frameTier(v)) * 1_000_000 + (corner ? Math.round(v.cover_score ?? 0) * 1000 : 0) + q * 200 + sn;
+    // a clean photo the dealer snapped on purpose beats every video frame of its angle
+    const priority = isManualClean(v) ? 4_000_000 : 0;
+    return priority + (3 - frameTier(v)) * 1_000_000 + (corner ? Math.round(v.cover_score ?? 0) * 1000 : 0) + q * 200 + sn;
   };
   const rank = (a: VideoFrameVerdict, b: VideoFrameVerdict) => score(b) - score(a) || a.n - b.n;
   const byAngle = new Map<string, VideoFrameVerdict[]>();
@@ -757,7 +847,7 @@ export function pickVideoGallery(
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
-  // fill up to the minimum with the next best ranked frames, never two moments closer than 1.5 s
+  // fill up to the minimum with the next best ranked frames, never two moments closer than 1.2 s
   if (picked.length < GALLERY_MIN) {
     const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
     for (const v of rest) {
@@ -773,7 +863,29 @@ export function pickVideoGallery(
       used.add(v.n);
     }
   }
-  return { picked: picked.slice(0, GALLERY_MAX), missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
+  // best first, weakest last: the high-confidence photos keep the dealership order (slot 1 = cover); every
+  // lower-confidence photo (softer, whole car not confirmed, cut off in a tight lot …) goes to the very end, best first
+  const hi = picked.filter(isHighConfidence);
+  const lo = picked.filter((p) => !isHighConfidence(p));
+  // no clean front ¾ at all: a softer (tier 1) front ¾ still makes a better cover than a straight-on front
+  if (!hi.some((p) => p.angle === 'front_three_quarter')) {
+    const softHero = lo.find((p) => p.angle === 'front_three_quarter' && frameTier(p) <= 1);
+    if (softHero) {
+      lo.splice(lo.indexOf(softHero), 1);
+      hi.unshift(softHero);
+    }
+  }
+  lo.sort((a, b) => score(b) - score(a) || a.n - b.n);
+  return { picked: [...hi, ...lo].slice(0, GALLERY_MAX), missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
+}
+
+/** a dealer's own shutter photo that is clean enough to win its angle (not a label, not cut off / blurry / dark) */
+export function isManualClean(v: VideoFrameVerdict) {
+  return !!v.manual && frameTier(v) <= 1;
+}
+/** clean and confident: kept in the dealership order at the front of the gallery */
+export function isHighConfidence(v: VideoFrameVerdict) {
+  return frameTier(v) === 0 || isManualClean(v);
 }
 
 /** The sound of a video / voice note as 16 kHz mono WAV (base64). { silent } when nobody talks. */

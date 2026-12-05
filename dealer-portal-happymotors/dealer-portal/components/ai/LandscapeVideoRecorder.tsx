@@ -1,26 +1,24 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isPortraitView, readOrientation, Snap } from '@/lib/ai';
 
 type Props = {
   open: boolean;
   onClose: () => void;
-  onVideoReady: (file: File) => void;
+  /** the recorded video, plus the photos snapped with the shutter while recording (empty for a phone-app video) */
+  onVideoReady: (file: File, snaps?: Snap[]) => void;
 };
 
-type Stage = 'guide' | 'camera' | 'fallback';
-
-const SHOT_SEQUENCE = [
-  'Front 3/4',
-  'Front',
-  'Passenger Side',
-  'Rear 3/4',
-  'Rear',
-  'Driver Side',
-  'Dashboard & Steering Wheel',
-  'Front & Back Seats',
-  'VIN Sticker & Odometer',
+/** what the pre-recording guide explains, in order */
+const GUIDE_STEPS: { icon: string; title: string; text: string }[] = [
+  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the whole car in the frame, from the roof to the tyres. Don’t stand too close.' },
+  { icon: '🚶', title: 'Walk slowly around the whole car', text: 'Front 3/4 → Front → Passenger Side → Rear 3/4 → Rear → Driver Side.' },
+  { icon: '🚪', title: 'Open the door and film the inside', text: 'Dashboard & steering wheel, front seats, then rear seats: 1–2 seconds on each, moving smoothly.' },
+  { icon: '📸', title: 'Tap “Capture Photo” any time', text: 'While recording, snap sharp photos of corners, the interior, wheels, the odometer or the VIN. They are added to the photos from your video automatically.' },
 ];
+
+type Stage = 'guide' | 'camera' | 'fallback';
 
 function pickRecorderMime(): string {
   if (typeof MediaRecorder === 'undefined') return '';
@@ -40,20 +38,43 @@ function fmtSec(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function checkPortrait(): boolean {
+/** a phone / tablet (touch screen): only these must be turned sideways; a desktop records as it is */
+function isTouchDevice(): boolean {
   if (typeof window === 'undefined') return false;
-  const orientType = (window.screen?.orientation as { type?: string } | undefined)?.type;
-  if (orientType && orientType.startsWith('portrait')) return window.innerHeight > window.innerWidth;
-  return window.innerHeight > window.innerWidth;
+  const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  return coarse || (navigator.maxTouchPoints || 0) > 0;
+}
+
+/** red when the phone is sideways, grey and locked while it is upright (styles kept in one place) */
+const REC_BTN_CSS =
+  '.lvr-rec{background:#DC2626;color:#fff;cursor:pointer;transition:background-color .15s,color .15s,box-shadow .15s}' +
+  '.lvr-rec:hover{background:#B91C1C}' +
+  '.lvr-rec:disabled{background:#A3A3A3;color:#E5E5E5;cursor:not-allowed;pointer-events:none;box-shadow:none}';
+
+/** portrait? (any landscape signal wins, so the warning disappears the moment the phone turns) */
+function checkPortrait(stream?: MediaStream | null): boolean {
+  return isPortraitView(readOrientation(stream?.getVideoTracks?.()[0] || null));
 }
 
 export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   const [stage, setStage] = useState<Stage>('guide');
   const [isPortrait, setIsPortrait] = useState<boolean>(false);
+  const [touch, setTouch] = useState(false);
+  useEffect(() => setTouch(isTouchDevice()), []);
+  /** upright phone: the warning shows and "Start Recording" stays grey and locked until it is turned sideways */
+  const mustRotate = isPortrait && touch;
   const [recording, setRecording] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [camErr, setCamErr] = useState('');
   const [starting, setStarting] = useState(false);
+  // shutter photos snapped while recording
+  const [snapCount, setSnapCount] = useState(0);
+  const [lastSnapUrl, setLastSnapUrl] = useState('');
+  const [flash, setFlash] = useState(0);
+  const [snapToast, setSnapToast] = useState(false);
+  const snapsRef = useRef<Snap[]>([]);
+  const recStartRef = useRef(0);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -101,16 +122,30 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
       setCamErr('');
       return;
     }
-    const updateOrientation = () => setIsPortrait(checkPortrait());
+    // mobile browsers update the size, the media query and screen.orientation at different moments while the phone
+    // turns: re-check on every one of them, and again on the next frames, so the warning goes the instant it is landscape
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const check = () => setIsPortrait(checkPortrait(streamRef.current));
+    const updateOrientation = () => {
+      check();
+      requestAnimationFrame(check);
+      timers.push(setTimeout(check, 120), setTimeout(check, 400));
+    };
     updateOrientation();
     window.addEventListener('resize', updateOrientation);
     window.addEventListener('orientationchange', updateOrientation);
+    window.visualViewport?.addEventListener('resize', updateOrientation);
     const so = window.screen?.orientation;
     so?.addEventListener?.('change', updateOrientation);
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(orientation: landscape)') : null;
+    mq?.addEventListener?.('change', updateOrientation);
     return () => {
       window.removeEventListener('resize', updateOrientation);
       window.removeEventListener('orientationchange', updateOrientation);
+      window.visualViewport?.removeEventListener('resize', updateOrientation);
       so?.removeEventListener?.('change', updateOrientation);
+      mq?.removeEventListener?.('change', updateOrientation);
+      timers.forEach(clearTimeout);
     };
   }, [open, stopStream, unlockOrientation]);
 
@@ -124,9 +159,11 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   useEffect(() => () => {
     stopStream();
     unlockOrientation();
+    if (toastTimer.current) clearTimeout(toastTimer.current);
   }, [stopStream, unlockOrientation]);
 
   const handleClose = () => {
+    resetSnaps();
     stopStream();
     unlockOrientation();
     onClose();
@@ -159,7 +196,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
         stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
       }
       streamRef.current = stream;
-      setIsPortrait(checkPortrait());
+      setIsPortrait(checkPortrait(stream));
       setStage('camera');
     } catch (e) {
       const msg = (e as Error)?.message || 'Camera permission was denied.';
@@ -170,10 +207,52 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     }
   };
 
+  const resetSnaps = () => {
+    snapsRef.current = [];
+    setSnapCount(0);
+    setLastSnapUrl((u) => {
+      if (u) URL.revokeObjectURL(u);
+      return '';
+    });
+  };
+
+  /** a sharp photo from the live camera, without stopping the recording */
+  const capturePhoto = () => {
+    const el = videoRef.current;
+    if (!el || !recording || !el.videoWidth) return;
+    const sc = Math.min(1, 1920 / Math.max(el.videoWidth, el.videoHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(el.videoWidth * sc);
+    c.height = Math.round(el.videoHeight * sc);
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(el, 0, 0, c.width, c.height);
+    const t = Math.max(0, (performance.now() - recStartRef.current) / 1000);
+    setFlash((f) => f + 1);
+    c.toBlob(
+      (b) => {
+        if (!b) return;
+        snapsRef.current.push({ blob: b, t });
+        setSnapCount(snapsRef.current.length);
+        setLastSnapUrl((u) => {
+          if (u) URL.revokeObjectURL(u);
+          return URL.createObjectURL(b);
+        });
+        setSnapToast(true);
+        if (toastTimer.current) clearTimeout(toastTimer.current);
+        toastTimer.current = setTimeout(() => setSnapToast(false), 1300);
+      },
+      'image/jpeg',
+      0.95,
+    );
+  };
+
   const startRecording = () => {
     const stream = streamRef.current;
-    if (!stream || recording) return;
+    if (!stream || recording || mustRotate) return;
     chunksRef.current = [];
+    resetSnaps();
     const mimeType = pickRecorderMime();
     const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
     rec.ondataavailable = (ev) => {
@@ -186,14 +265,17 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
       if (blob.size > 0) {
         const ext = type.includes('mp4') ? 'mp4' : 'webm';
         const file = new File([blob], `walkaround-${Date.now()}.${ext}`, { type });
+        const snaps = snapsRef.current.slice();
         stopStream();
         unlockOrientation();
+        resetSnaps();
         onClose();
-        onVideoReady(file);
+        onVideoReady(file, snaps);
       }
     };
     recorderRef.current = rec;
     rec.start(500);
+    recStartRef.current = performance.now();
     setRecording(true);
     setElapsed(0);
     timerRef.current = setInterval(() => setElapsed((s) => s + 1), 1000);
@@ -234,6 +316,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
         padding: stage === 'camera' ? 0 : 16,
       }}
     >
+      <style>{REC_BTN_CSS}</style>
       {stage !== 'camera' ? (
         <div
           style={{
@@ -266,9 +349,9 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                   marginBottom: 6,
                 }}
               >
-                Landscape Recording Guide
+                Before You Record
               </span>
-              <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>Film a Horizontal Walk-Around</h2>
+              <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>How to Film the Walk-Around</h2>
             </div>
             <button
               type="button"
@@ -289,75 +372,46 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
             </button>
           </div>
 
-          <div
-            style={{
-              background: '#EFF6FF',
-              border: '1px solid #BFDBFE',
-              borderRadius: 12,
-              padding: 14,
-              display: 'flex',
-              gap: 12,
-              alignItems: 'center',
-            }}
-          >
-            <div
-              style={{
-                width: 64,
-                height: 40,
-                borderRadius: 8,
-                border: '2.5px solid #1D4ED8',
-                background: '#DBEAFE',
-                flexShrink: 0,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                fontSize: 11,
-                fontWeight: 800,
-                color: '#1D4ED8',
-              }}
-            >
-              16:9
-            </div>
-            <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.45, color: '#1E3A8A', fontWeight: 600 }}>
-              Hold your phone horizontally (Landscape mode) so the entire car fits in frame without cutting off bumpers.
-            </p>
-          </div>
-
-          <div
-            style={{
-              background: '#F8FAFC',
-              border: '1px solid #E2E8F0',
-              borderRadius: 12,
-              padding: 14,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-            }}
-          >
-            <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5, color: '#1E293B' }}>
-              Walk slowly around the car, pausing <b>1–2 seconds</b> at:
-            </p>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-              {SHOT_SEQUENCE.map((step, i) => (
-                <span key={step} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span
-                    style={{
-                      fontSize: 12,
-                      fontWeight: 600,
-                      color: '#0F172A',
-                      background: '#fff',
-                      border: '1px solid #CBD5E1',
-                      borderRadius: 999,
-                      padding: '3px 9px',
-                    }}
-                  >
-                    {step}
-                  </span>
-                  {i < SHOT_SEQUENCE.length - 1 && <span style={{ color: '#64748B', fontWeight: 700 }}>→</span>}
+          <ol style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {GUIDE_STEPS.map((g, i) => (
+              <li
+                key={g.title}
+                style={{
+                  display: 'flex',
+                  gap: 12,
+                  alignItems: 'flex-start',
+                  background: i === 0 ? '#EFF6FF' : '#F8FAFC',
+                  border: `1px solid ${i === 0 ? '#BFDBFE' : '#E2E8F0'}`,
+                  borderRadius: 12,
+                  padding: '12px 14px',
+                }}
+              >
+                <span
+                  aria-hidden
+                  style={{
+                    flexShrink: 0,
+                    width: 34,
+                    height: 34,
+                    borderRadius: 10,
+                    background: '#fff',
+                    border: '1px solid #CBD5E1',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 18,
+                  }}
+                >
+                  {g.icon}
                 </span>
-              ))}
-            </div>
-          </div>
+                <div>
+                  <div style={{ fontSize: 14.5, fontWeight: 700, color: '#0F172A' }}>
+                    {i + 1}. {g.title}
+                  </div>
+                  <div style={{ fontSize: 13.5, lineHeight: 1.45, color: '#334155', marginTop: 2 }}>{g.text}</div>
+                </div>
+              </li>
+            ))}
+          </ol>
 
           {camErr && (
             <div
@@ -376,15 +430,35 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {stage === 'guide' && (
-              <button
-                type="button"
-                className="btn p"
-                onClick={() => void startCamera()}
-                disabled={starting}
-                style={{ width: '100%', minHeight: 46, fontSize: 15 }}
-              >
-                {starting ? 'Opening landscape camera…' : '🎥 Open Landscape Camera'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="lvr-rec"
+                  onClick={() => void startCamera()}
+                  disabled={starting || mustRotate}
+                  aria-disabled={starting || mustRotate}
+                  style={{ width: '100%', minHeight: 46, fontSize: 15, fontWeight: 700, border: 0, borderRadius: 10 }}
+                >
+                  {starting ? 'Opening the camera…' : '● Start Recording'}
+                </button>
+                {mustRotate && (
+                  <div
+                    role="status"
+                    style={{
+                      background: '#FEF3C7',
+                      border: '1px solid #FCD34D',
+                      color: '#92400E',
+                      borderRadius: 10,
+                      padding: '9px 12px',
+                      fontSize: 13.5,
+                      fontWeight: 700,
+                      textAlign: 'center',
+                    }}
+                  >
+                    📱↻ Turn your phone horizontally to start recording
+                  </div>
+                )}
+              </>
             )}
 
             <label
@@ -432,6 +506,38 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               objectFit: 'cover',
             }}
           />
+
+          {/* shutter feedback: a white flash and "+1 Photo Captured" (the video keeps recording) */}
+          {flash > 0 && (
+            <div
+              key={flash}
+              aria-hidden
+              style={{ position: 'absolute', inset: 0, zIndex: 5, background: '#fff', pointerEvents: 'none', animation: 'lvrFlash 260ms ease-out forwards' }}
+            />
+          )}
+          {snapToast && (
+            <div
+              role="status"
+              style={{
+                position: 'absolute',
+                top: '42%',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: 6,
+                background: 'rgba(22,163,74,0.95)',
+                color: '#fff',
+                borderRadius: 999,
+                padding: '8px 18px',
+                fontSize: 14,
+                fontWeight: 800,
+                pointerEvents: 'none',
+                boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+              }}
+            >
+              +1 Photo Captured{snapCount > 1 ? ` (${snapCount})` : ''}
+            </div>
+          )}
+          <style>{'@keyframes lvrFlash{from{opacity:.85}to{opacity:0}}'}</style>
 
           {/* Top bar: close, REC status, and shot guide */}
           <div
@@ -502,12 +608,12 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                 overflowX: 'auto',
               }}
             >
-              Pause 1–2s: Front 3/4 → Front → Passenger → Rear 3/4 → Rear → Driver → Dashboard → Seats → VIN & Odo
+              Pause 1–2s: Front 3/4 → Front → Passenger → Rear 3/4 → Rear → Driver → Dashboard → Seats · 📸 Capture Photo any time
             </div>
           </div>
 
           {/* Non-blocking portrait orientation warning */}
-          {isPortrait && (
+          {mustRotate && (
             <div
               role="status"
               style={{
@@ -547,22 +653,66 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
             {!recording ? (
               <button
                 type="button"
+                className="lvr-rec"
                 onClick={startRecording}
+                disabled={mustRotate}
+                aria-disabled={mustRotate}
+                title={mustRotate ? 'Turn your phone horizontally to start' : undefined}
                 style={{
                   border: '3px solid #fff',
-                  background: '#DC2626',
-                  color: '#fff',
                   borderRadius: 999,
                   padding: '12px 28px',
                   fontSize: 15,
                   fontWeight: 700,
-                  cursor: 'pointer',
-                  boxShadow: '0 6px 20px rgba(220,38,38,0.45)',
+                  boxShadow: mustRotate ? undefined : '0 6px 20px rgba(220,38,38,0.45)',
                 }}
               >
                 ● Start Recording
               </button>
             ) : (
+              <>
+              <button
+                type="button"
+                onClick={capturePhoto}
+                aria-label="Capture photo (the video keeps recording)"
+                title="Capture photo: the video keeps recording"
+                style={{
+                  position: 'relative',
+                  width: 64,
+                  height: 64,
+                  borderRadius: '50%',
+                  border: '4px solid #fff',
+                  background: 'rgba(255,255,255,0.22)',
+                  color: '#fff',
+                  fontSize: 24,
+                  cursor: 'pointer',
+                  boxShadow: '0 6px 20px rgba(0,0,0,0.45)',
+                  touchAction: 'manipulation',
+                  flexShrink: 0,
+                }}
+              >
+                📸
+                {snapCount > 0 && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: -6,
+                      right: -6,
+                      minWidth: 22,
+                      height: 22,
+                      borderRadius: 999,
+                      background: '#2563EB',
+                      border: '2px solid #fff',
+                      fontSize: 12,
+                      fontWeight: 800,
+                      lineHeight: '18px',
+                      padding: '0 5px',
+                    }}
+                  >
+                    {snapCount}
+                  </span>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={stopRecording}
@@ -580,6 +730,15 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               >
                 ■ Stop & Extract Photos ({fmtSec(elapsed)})
               </button>
+              {lastSnapUrl && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={lastSnapUrl}
+                  alt={`${snapCount} photo${snapCount > 1 ? 's' : ''} captured`}
+                  style={{ width: 64, height: 40, objectFit: 'cover', borderRadius: 8, border: '2px solid #fff', flexShrink: 0 }}
+                />
+              )}
+              </>
             )}
           </div>
         </div>

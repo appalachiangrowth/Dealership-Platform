@@ -35,8 +35,8 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, uprightPhoto, Vid,
-  VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
 
@@ -768,11 +768,11 @@ export default function AiAddVehiclePage() {
     const imgs: { kind: string; data: string }[] = [];
     for (const n of vinN) {
       const f = v.frames[n - 1];
-      if (f) imgs.push({ kind: 'VIN sticker', data: (await bigFrame(v, f.t, 1800, 0.92)).data });
+      if (f) imgs.push({ kind: 'VIN sticker', data: f.img ? grab(f.img, 1800).toDataURL('image/jpeg', 0.92).split(',')[1] : (await bigFrame(v, f.t, 1800, 0.92)).data });
     }
     for (const n of odoN) {
       const f = v.frames[n - 1];
-      if (f) imgs.push({ kind: 'instrument cluster / odometer', data: (await bigFrame(v, f.t, 1800, 0.92)).data });
+      if (f) imgs.push({ kind: 'instrument cluster / odometer', data: f.img ? grab(f.img, 1800).toDataURL('image/jpeg', 0.92).split(',')[1] : (await bigFrame(v, f.t, 1800, 0.92)).data });
     }
     return imgs.slice(0, 4);
   };
@@ -788,7 +788,9 @@ export default function AiAddVehiclePage() {
    */
   const videoPhotos = async (live: () => boolean = () => true) => {
     const v = vid.current!;
-    const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
+    const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[])
+      .filter((x) => v.frames[x.n - 1])
+      .map((x) => ({ ...x, manual: v.frames[x.n - 1].manual != null }));
     // never a photo: frames kept only so the AI could read the VIN, and frames listed as showing a VIN sticker that the AI
     // filed under a door / cabin / bay angle (a door-jamb sticker). Labels, gauges and paperwork are excluded by frameTier.
     // (vin_frames / odometer_frames themselves mean "visible somewhere": a dashboard or front ¾ shot is still a photo.)
@@ -802,8 +804,9 @@ export default function AiAddVehiclePage() {
     type Shot = { x: VideoFrameVerdict; edge: BottomEdge; blob: Blob; data: string; t: number };
     const shoot = async (x: VideoFrameVerdict, edge: BottomEdge): Promise<Shot> => {
       const t = timeOf(x.n);
-      await seek(v.el, t);
-      const p = await uprightPhoto(v.el, edge);
+      const img = v.frames[x.n - 1]?.img; // a shutter photo: taken from the photo itself, not the video
+      if (!img) await seek(v.el, t);
+      const p = await uprightPhoto(img || v.el, edge);
       return { x, edge, t, blob: p.blob, data: p.data };
     };
     let unchecked = 0; // photos the second look gave no answer for (then the result is not cached)
@@ -891,7 +894,10 @@ export default function AiAddVehiclePage() {
     if (live()) setPhotos(out);
     else out.forEach((p) => URL.revokeObjectURL(p.url));
     return {
-      photos: final.map((s) => ({ n: s.x.n, t: s.t, edge: s.edge, angle: s.x.angle, quality: s.x.quality })),
+      photos: final.map((s) => {
+        const m = v.frames[s.x.n - 1]?.manual;
+        return { n: s.x.n, t: s.t, edge: s.edge, angle: s.x.angle, quality: s.x.quality, ...(m != null ? { manual: m } : {}) };
+      }),
       missing: g.missing,
       complete: unchecked === 0,
     };
@@ -904,8 +910,9 @@ export default function AiAddVehiclePage() {
     let k = 0;
     for (const p of rec.photos) {
       vstep('photos', 'run', `Taking the photos (${++k} of ${rec.photos.length})`);
-      await seek(v.el, p.t);
-      const shot = await uprightPhoto(v.el, p.edge);
+      const img = v.frames[p.n - 1]?.img; // a shutter photo
+      if (!img) await seek(v.el, p.t);
+      const shot = await uprightPhoto(img || v.el, p.edge);
       out.push({ id: nextPhotoId(), url: URL.createObjectURL(shot.blob), file: shot.blob, data: shot.data, t: p.t, angle: p.angle, quality: p.quality });
     }
     if (!live()) {
@@ -919,7 +926,7 @@ export default function AiAddVehiclePage() {
 
   /** the newest video run: a run that is no longer the newest stops (another video was picked meanwhile) */
   const videoRun = useRef(0);
-  const handleVideo = async (file: File) => {
+  const handleVideo = async (file: File, snaps: Snap[] = []) => {
     const run = ++videoRun.current;
     const live = () => run === videoRun.current;
     if (!file.type.startsWith('video/')) {
@@ -941,12 +948,23 @@ export default function AiAddVehiclePage() {
       vstep('frames', 'run');
       // the same video (same content) always gives the same result: look it up by its fingerprint first
       const opened = await openVideo(file);
-      const fp = await videoFingerprint(file, opened.el).catch(() => null);
+      // the dealer's shutter photos are part of the fingerprint: same video + same photos = same result
+      const fpVideo = await videoFingerprint(file, opened.el).catch(() => null);
+      const fp = fpVideo ? await withSnapsFingerprint(fpVideo, snaps).catch(() => null) : null;
       const rec = fp ? await videoCacheGet(fp) : null;
       // another video was picked meanwhile: stop before touching the shared video state
       if (!live()) {
         URL.revokeObjectURL(opened.url);
         return;
+      }
+      // the shutter photos, ready to be classified with (or replayed from) the video
+      const snapFrames: Vid['frames'] = [];
+      for (let i = 0; i < snaps.length; i++) {
+        try {
+          snapFrames.push(await snapToFrame(snaps[i], i));
+        } catch {
+          /* an unreadable photo is skipped */
+        }
       }
       let cl: any = null;
       let portraitNote: Note | null = null;
@@ -960,7 +978,7 @@ export default function AiAddVehiclePage() {
           el: opened.el,
           url: opened.url,
           dur: opened.dur,
-          frames: rec.frames.map((f) => ({ t: f.t, sc: f.sc, soft: f.soft, data: '', blob: null })),
+          frames: rec.frames.map((f) => ({ t: f.t, sc: f.sc, soft: f.soft, data: '', blob: null, ...(f.manual != null ? { manual: f.manual, img: snapFrames.find((x) => x.manual === f.manual)?.img } : {}) })),
           cands: [],
           stats: rec.stats,
           videoWidth: opened.el.videoWidth,
@@ -985,11 +1003,13 @@ export default function AiAddVehiclePage() {
           URL.revokeObjectURL(v.url);
           return;
         }
+        // the dealer's shutter photos join the video frames: the AI classifies them all together
+        v.frames.push(...snapFrames);
         vid.current = v;
         portraitNote = v.isPortrait ? portraitTip : null;
         if (portraitNote) setVNotes([portraitNote]);
         const left = [v.stats.blurry && `${v.stats.blurry} blurry`, v.stats.exposure && `${v.stats.exposure} too dark or bright`, v.stats.duplicate && `${v.stats.duplicate} repeats`].filter(Boolean);
-        vstep('frames', 'ok', `Checked ${v.cands.length} moments of your ${Math.round(v.dur)} s video and kept the ${v.frames.length} sharpest for AI${left.length ? ` (left out: ${left.join(', ')})` : ''}`);
+        vstep('frames', 'ok', `Checked ${v.cands.length} moments of your ${Math.round(v.dur)} s video and kept the ${v.frames.length - snapFrames.length} sharpest${snapFrames.length ? ` + your ${snapFrames.length} photo${snapFrames.length > 1 ? 's' : ''}` : ''} for AI${left.length ? ` (left out: ${left.join(', ')})` : ''}`);
         vstep('audio', 'run');
         const audio = await extractAudio(file, 150);
         if (!live()) return;
@@ -1027,7 +1047,7 @@ export default function AiAddVehiclePage() {
             isPortrait: v.isPortrait,
             checked: v.cands.length,
             stats: v.stats,
-            frames: v.frames.map((f) => ({ t: f.t, sc: f.sc, ...(f.soft ? { soft: true } : {}) })),
+            frames: v.frames.map((f) => ({ t: f.t, sc: f.sc, ...(f.soft ? { soft: true } : {}), ...(f.manual != null ? { manual: f.manual } : {}) })),
             findings: aiRef.current,
             closeups: cl,
             photos: gal.photos,
@@ -1864,7 +1884,7 @@ export default function AiAddVehiclePage() {
                   <LandscapeVideoRecorder
                     open={videoRecorderOpen}
                     onClose={() => setVideoRecorderOpen(false)}
-                    onVideoReady={(f) => void handleVideo(f)}
+                    onVideoReady={(f, snaps) => void handleVideo(f, snaps)}
                   />
                 </div>
               )}
