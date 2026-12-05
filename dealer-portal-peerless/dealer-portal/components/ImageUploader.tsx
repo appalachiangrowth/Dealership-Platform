@@ -1,12 +1,14 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ImagePlus, Link2, Sparkles, Upload } from 'lucide-react';
+import { Check, ImagePlus, Link2, RotateCw, Sparkles, Upload, Wand2 } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
+import { rotateImageSource } from '@/lib/ai';
 import { PhotoGrid, type PendingPhoto } from './PhotoGrid';
 import { UploadProgress } from './UploadProgress';
 import { STUDIO_CONCURRENCY, UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
-import { STUDIO_SWITCH_VISIBLE, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
+import { type StudioChoice, studioUploadQuery, useStudioChoice, useStudioInfo, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
+import { PhotoStudio, type StudioResult } from './PhotoStudio';
 import { useToast } from './toast';
 import { Button, Input, Spinner, Toggle, cx } from './ui';
 
@@ -44,8 +46,8 @@ async function webReady(f: File): Promise<File> {
 export const PHOTO_ACCEPT = 'image/*,.jpg,.jpeg,.png,.webp,.avif,.heic,.heif,.gif,.bmp';
 
 /** A pasted web photo link → downloaded by the server and saved as one of the dealer's own .jpeg photos. */
-export async function photoFromLink(link: string, enhance: boolean): Promise<{ url: string; enhanced: boolean; note: string }> {
-  const r = await api<{ url: string; enhanced?: boolean; enhanceNote?: string }>('/dealer/media/from-url', { body: { url: link, enhance } });
+export async function photoFromLink(link: string, enhance: boolean, background?: string): Promise<{ url: string; enhanced: boolean; note: string }> {
+  const r = await api<{ url: string; enhanced?: boolean; enhanceNote?: string }>('/dealer/media/from-url', { body: { url: link, enhance, background } });
   return { url: r.url, enhanced: !!r.enhanced, note: r.enhanceNote || '' };
 }
 
@@ -85,13 +87,16 @@ export async function uploadFiles(files: FileList | File[], folder?: string): Pr
 }
 
 /**
- * One vehicle photo with Auto White Studio Background: the server puts the vehicle on a white studio background,
- * or keeps the photo as it is (enhanced = false + note why). One photo per request, so no request waits too long.
+ * One vehicle photo put on a Photo Studio background (default: white cyclorama studio), or kept as it is
+ * (enhanced = false + note why). One photo per request, so no request waits too long.
  */
-export async function uploadStudioPhoto(file: File): Promise<{ url: string; enhanced: boolean; note: string }> {
+export async function uploadStudioPhoto(file: File, choice?: StudioChoice): Promise<{ url: string; enhanced: boolean; note: string }> {
   const form = new FormData();
   form.append('files', await optimizePhoto(file, file.name));
-  const r = await api<{ files: { url: string; enhanced?: boolean; enhanceNote?: string }[]; errors: { file: string; error: string }[] }>('/dealer/media?enhance=1', { form });
+  const r = await api<{ files: { url: string; enhanced?: boolean; enhanceNote?: string }[]; errors: { file: string; error: string }[] }>(
+    `/dealer/media?${choice ? studioUploadQuery(choice) : 'enhance=1'}`,
+    { form },
+  );
   if (r.errors.length) throw new Error(r.errors.map((e) => `${e.file}: ${e.error}`).join('\n'));
   const f = r.files[0];
   return { url: f.url, enhanced: !!f.enhanced, note: f.enhanceNote || '' };
@@ -109,6 +114,28 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
   const [drag, setDrag] = useState(false);
   const [studioOn, setStudioOn] = useStudioSwitch();
   const studioStatus = useStudioStatus();
+  const studioInfo = useStudioInfo();
+  const [choice] = useStudioChoice();
+  /** photos ticked for the Photo Studio (urls) */
+  const [picked, setPicked] = useState<string[]>([]);
+  const [studioOpen, setStudioOpen] = useState<{ photos: string[]; start: number } | null>(null);
+  const [rotatingUrl, setRotatingUrl] = useState<string | null>(null);
+  const rotateOne = async (u: string) => {
+    if (rotatingUrl) return;
+    setRotatingUrl(u);
+    try {
+      const r = await rotateImageSource(mediaUrl(u), 90);
+      URL.revokeObjectURL(r.url);
+      const nextUrl = await uploadPhoto(new File([r.blob], 'rotated.jpg', { type: 'image/jpeg' }), { optimize: false });
+      onChange(value.map((x) => (x === u ? nextUrl : x)));
+    } catch (e) {
+      toast.error((e as Error)?.message || 'Could not rotate photo.');
+    } finally {
+      setRotatingUrl(null);
+    }
+  };
+  const bgName =
+    choice.id.startsWith('transparent') ? 'a transparent cut-out' : choice.id === 'custom' ? 'your custom background' : studioInfo?.backgrounds.find((b) => b.id === choice.id)?.name || 'White Cyclorama Studio';
   /** live progress of the photos being uploaded (or put on a studio background) */
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   /** the photos on their way: local previews shown the moment they are picked */
@@ -188,7 +215,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
       await runPool(items, enhance ? STUDIO_CONCURRENCY : UPLOAD_CONCURRENCY, async (it, i) => {
         try {
           if (enhance) {
-            const r = await uploadStudioPhoto(it.file);
+            const r = await uploadStudioPhoto(it.file, choice);
             results[i] = r.url;
             if (r.enhanced) enhanced++;
             else kept.push(`${it.file.name}: ${r.note || 'kept as it is'}`);
@@ -204,7 +231,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
         setProgress({ done, total: items.length });
         flush();
       });
-      if (enhanced) toast.ok(`${enhanced} photo${enhanced === 1 ? '' : 's'} put on a white studio background`);
+      if (enhanced) toast.ok(`${enhanced} photo${enhanced === 1 ? '' : 's'} put on ${bgName}`);
       if (kept.length) toast.ok(`${kept.length} photo${kept.length === 1 ? '' : 's'} kept as uploaded (${kept.slice(0, 3).join(' · ')}${kept.length > 3 ? ' …' : ''})`);
       if (failed.length) toast.error(failed.join('\n'));
     } finally {
@@ -219,6 +246,20 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
     }
   }
 
+
+  /** Photo Studio results: replace each original in place, or add the new photo right after it */
+  const studioDone = (results: StudioResult[], mode: 'replace' | 'new') => {
+    let next = [...value];
+    for (const r of results) {
+      const i = next.indexOf(r.source);
+      if (mode === 'replace') next = i >= 0 ? next.map((u, k) => (k === i ? r.url : u)) : [...next, r.url];
+      else next = i >= 0 ? [...next.slice(0, i + 1), r.url, ...next.slice(i + 1)] : [...next, r.url];
+    }
+    onChange(next.slice(0, max));
+    setPicked([]);
+  };
+  const togglePick = (u: string) => setPicked((p) => (p.includes(u) ? p.filter((x) => x !== u) : [...p, u]));
+  const studioReady = studio && studioStatus?.available !== false;
 
 
   return (
@@ -244,27 +285,87 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
           label={enhance && busy ? 'Uploading photos and adding the studio background' : linkBusy ? 'Adding the photo' : 'Uploading photos'}
           finished={finished}
         />
+        {studioReady && value.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setStudioOpen({ photos: picked.length ? value.filter((u) => picked.includes(u)) : [value[0]], start: 0 })}
+            >
+              <Wand2 className="h-4 w-4" /> {picked.length > 1 ? `Enhance ${picked.length} selected photos` : picked.length === 1 ? 'Enhance selected photo' : 'Open Photo Studio'}
+            </Button>
+            <button type="button" className="text-xs font-semibold text-slate-600 hover:text-blue-700" onClick={() => setPicked(picked.length === value.length ? [] : [...value])}>
+              {picked.length === value.length ? 'Clear selection' : 'Select all'}
+            </button>
+            <span className="text-xs text-slate-500">Tick photos to enhance several at once.</span>
+          </div>
+        )}
         {(value.length > 0 || pending.length > 0) && (
           <>
           {/* shared PhotoGrid: same look and drag-and-drop as Add Vehicle (drag a photo anywhere; slot 1 = Cover Photo) */}
           <div className="mb-4">
-            <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending} />
+            <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending}
+              actions={(u) => (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void rotateOne(u)}
+                    disabled={rotatingUrl === u}
+                    className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-slate-700 shadow transition hover:bg-slate-100 disabled:opacity-50"
+                    title="Rotate 90° clockwise"
+                    aria-label="Rotate photo 90° clockwise"
+                  >
+                    <RotateCw className={cx('h-3.5 w-3.5', rotatingUrl === u && 'animate-spin')} />
+                  </button>
+                  {studioReady && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => togglePick(u)}
+                        title={picked.includes(u) ? 'Unselect' : 'Select for Photo Studio'}
+                        aria-pressed={picked.includes(u)}
+                        className={cx(
+                          'flex h-7 w-7 items-center justify-center rounded-full border-2 shadow transition',
+                          picked.includes(u) ? 'border-blue-600 bg-blue-600 text-white' : 'border-white bg-black/35 text-transparent hover:text-white/70',
+                        )}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStudioOpen({ photos: [u], start: 0 })}
+                        className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-blue-700 shadow transition hover:bg-blue-50"
+                        title="Photo Studio: change background"
+                        aria-label="Photo Studio: change background"
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  )}
+                </>
+              )} />
           </div>
           </>
         )}
-        {studio && STUDIO_SWITCH_VISIBLE && (
+        {studio && (
           <div className="mb-3 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
             <Toggle
               checked={studioOn}
               onChange={setStudioOn}
-              label="Auto White Studio Background"
+              label="Studio background on upload"
               desc={
                 studioStatus && !studioStatus.available
                   ? `Not set up on the server yet — photos are saved as uploaded (${studioStatus.reason}).`
-                  : 'Puts the vehicle on a clean white studio background. Interior and close-up photos are kept as they are.'
+                  : `New photos go on ${bgName}. Interior and close-up photos are kept as they are.`
               }
             />
-            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+            {studioReady ? (
+              <button type="button" className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline" onClick={() => setStudioOpen({ photos: value.length ? [value[0]] : [], start: 0 })} disabled={!value.length} title={value.length ? 'Choose the background in Photo Studio' : 'Add a photo first'}>
+                <Sparkles className="h-4 w-4" /> Change background
+              </button>
+            ) : (
+              <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+            )}
           </div>
         )}
         <div className="flex flex-wrap items-center gap-3">
@@ -302,10 +403,10 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
               setLinkBusy(true);
               if (enhance) setProgress({ done: 0, total: 1 });
               try {
-                const r = await photoFromLink(link, enhance);
+                const r = await photoFromLink(link, enhance, choice.id === 'custom' ? undefined : choice.id);
                 onChange([...value, r.url].slice(0, max));
                 setUrl('');
-                if (r.enhanced) toast.ok('Photo put on a white studio background');
+                if (r.enhanced) toast.ok(`Photo put on ${bgName}`);
                 else if (enhance && r.note) toast.ok(`Photo saved as JPEG (kept as it is: ${r.note})`);
               } catch (e) {
                 toast.error(`${(e as Error).message}. Download the photo and upload it instead.`);
@@ -319,6 +420,9 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
           </Button>
         </div>
       </div>
+      {studioOpen && studioOpen.photos.length > 0 && (
+        <PhotoStudio photos={studioOpen.photos} start={studioOpen.start} onClose={() => setStudioOpen(null)} onDone={studioDone} />
+      )}
     </div>
   );
 }

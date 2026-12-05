@@ -1,8 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Check, ImagePlus, Link2, Sparkles, Upload, Wand2 } from 'lucide-react';
+import { Check, ImagePlus, Link2, RotateCw, Sparkles, Upload, Wand2 } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
+import { rotateImageSource } from '@/lib/ai';
 import { PhotoGrid, type PendingPhoto } from './PhotoGrid';
 import { UploadProgress } from './UploadProgress';
 import { STUDIO_CONCURRENCY, UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
@@ -118,6 +119,21 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
   /** photos ticked for the Photo Studio (urls) */
   const [picked, setPicked] = useState<string[]>([]);
   const [studioOpen, setStudioOpen] = useState<{ photos: string[]; start: number } | null>(null);
+  const [rotatingUrl, setRotatingUrl] = useState<string | null>(null);
+  const rotateOne = async (u: string) => {
+    if (rotatingUrl) return;
+    setRotatingUrl(u);
+    try {
+      const r = await rotateImageSource(mediaUrl(u), 90);
+      URL.revokeObjectURL(r.url);
+      const nextUrl = await uploadPhoto(new File([r.blob], 'rotated.jpg', { type: 'image/jpeg' }), { optimize: false });
+      onChange(value.map((x) => (x === u ? nextUrl : x)));
+    } catch (e) {
+      toast.error((e as Error)?.message || 'Could not rotate photo.');
+    } finally {
+      setRotatingUrl(null);
+    }
+  };
   const bgName =
     choice.id.startsWith('transparent') ? 'a transparent cut-out' : choice.id === 'custom' ? 'your custom background' : studioInfo?.backgrounds.find((b) => b.id === choice.id)?.name || 'White Cyclorama Studio';
   /** live progress of the photos being uploaded (or put on a studio background) */
@@ -289,35 +305,45 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
           {/* shared PhotoGrid: same look and drag-and-drop as Add Vehicle (drag a photo anywhere; slot 1 = Cover Photo) */}
           <div className="mb-4">
             <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending}
-              actions={
-                studioReady
-                  ? (u) => (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => togglePick(u)}
-                          title={picked.includes(u) ? 'Unselect' : 'Select for Photo Studio'}
-                          aria-pressed={picked.includes(u)}
-                          className={cx(
-                            'flex h-7 w-7 items-center justify-center rounded-full border-2 shadow transition',
-                            picked.includes(u) ? 'border-blue-600 bg-blue-600 text-white' : 'border-white bg-black/35 text-transparent hover:text-white/70',
-                          )}
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setStudioOpen({ photos: [u], start: 0 })}
-                          className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-blue-700 shadow transition hover:bg-blue-50"
-                          title="Photo Studio: change background"
-                          aria-label="Photo Studio: change background"
-                        >
-                          <Wand2 className="h-3.5 w-3.5" />
-                        </button>
-                      </>
-                    )
-                  : undefined
-              } />
+              actions={(u) => (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void rotateOne(u)}
+                    disabled={rotatingUrl === u}
+                    className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-slate-700 shadow transition hover:bg-slate-100 disabled:opacity-50"
+                    title="Rotate 90° clockwise"
+                    aria-label="Rotate photo 90° clockwise"
+                  >
+                    <RotateCw className={cx('h-3.5 w-3.5', rotatingUrl === u && 'animate-spin')} />
+                  </button>
+                  {studioReady && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => togglePick(u)}
+                        title={picked.includes(u) ? 'Unselect' : 'Select for Photo Studio'}
+                        aria-pressed={picked.includes(u)}
+                        className={cx(
+                          'flex h-7 w-7 items-center justify-center rounded-full border-2 shadow transition',
+                          picked.includes(u) ? 'border-blue-600 bg-blue-600 text-white' : 'border-white bg-black/35 text-transparent hover:text-white/70',
+                        )}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStudioOpen({ photos: [u], start: 0 })}
+                        className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-blue-700 shadow transition hover:bg-blue-50"
+                        title="Photo Studio: change background"
+                        aria-label="Photo Studio: change background"
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  )}
+                </>
+              )} />
           </div>
           </>
         )}

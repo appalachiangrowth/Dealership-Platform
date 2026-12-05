@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, extractAudio, extractFrames, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, shrink, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, EXTERIOR_ANGLES, extractAudio, extractFrames, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, rotateImageSource, shrink, Vid,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
 
@@ -262,7 +262,34 @@ function Tip({ label, children }: { label: string; children: React.ReactNode }) 
  * The first photo is the Cover Photo (website, CarGurus, Facebook); drop a photo on the first spot to make it the cover.
  */
 /** the photos (shared PhotoGrid: same look and drag-and-drop as Edit Vehicle) — photo 1 is the cover */
-function Thumbs({ photos, onChange, pending, busy }: { photos: Photo[]; onChange: (p: Photo[]) => void; pending?: PendingPhoto[]; busy?: (p: Photo) => boolean }) {
+function Thumbs({
+  photos,
+  onChange,
+  pending,
+  busy,
+  onRotated,
+}: {
+  photos: Photo[];
+  onChange: (p: Photo[]) => void;
+  pending?: PendingPhoto[];
+  busy?: (p: Photo) => boolean;
+  onRotated?: (id: number) => void;
+}) {
+  const [rotatingId, setRotatingId] = useState<number | null>(null);
+  const rotateOne = async (p: Photo) => {
+    if (rotatingId !== null) return;
+    setRotatingId(p.id);
+    try {
+      const r = await rotateImageSource(p.file, 90);
+      URL.revokeObjectURL(p.url);
+      onRotated?.(p.id);
+      onChange(photos.map((x) => (x.id === p.id ? { ...x, url: r.url, file: r.blob, data: r.data } : x)));
+    } catch {
+      /* ignore */
+    } finally {
+      setRotatingId(null);
+    }
+  };
   return (
     <PhotoGrid
       items={photos}
@@ -276,6 +303,32 @@ function Thumbs({ photos, onChange, pending, busy }: { photos: Photo[]; onChange
         onChange(photos.filter((x) => x.id !== p.id));
       }}
       badge={(p) => (p.angle ? `${ANGLE_LABEL[p.angle] || p.angle}${p.quality && p.quality <= 2 ? ' · blurry?' : ''}` : null)}
+      actions={(p) => (
+        <button
+          type="button"
+          onClick={() => void rotateOne(p)}
+          disabled={rotatingId === p.id}
+          title="Rotate 90° clockwise"
+          aria-label="Rotate photo 90° clockwise"
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: '50%',
+            border: 0,
+            background: 'rgba(255,255,255,0.95)',
+            color: '#0F172A',
+            fontWeight: 700,
+            fontSize: 14,
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            boxShadow: '0 1px 4px rgba(15,23,42,0.28)',
+          }}
+        >
+          {rotatingId === p.id ? '…' : '↻'}
+        </button>
+      )}
     />
   );
 }
@@ -713,10 +766,12 @@ export default function AiAddVehiclePage() {
   const videoPhotos = async () => {
     const v = vid.current!;
     const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
+    const exclude = new Set<number>([...(aiRef.current.vin_frames || []), ...(aiRef.current.odometer_frames || [])]);
     const { picked, missing } = pickVideoGallery(
       verdicts,
       (n) => v.frames[n - 1]?.sc ?? 0,
       (n) => v.frames[n - 1]?.t ?? n,
+      exclude,
     );
     vMissing.current = missing;
     const out: Photo[] = [];
@@ -725,8 +780,8 @@ export default function AiAddVehiclePage() {
       vstep('photos', 'run', `Choosing the best photos (${++k} of ${picked.length})`);
       const f = v.frames[x.n - 1];
       const rot = x.rotation_needed || 0;
-      const blob = rot !== 0 || !f.blob ? (await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true, rot)).blob : f.blob;
-      out.push({ id: nextPhotoId(), url: URL.createObjectURL(blob), file: blob, data: f.data, t: f.t, angle: x.angle, quality: x.quality });
+      const cap = await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true, rot, EXTERIOR_ANGLES.includes(x.angle));
+      out.push({ id: nextPhotoId(), url: URL.createObjectURL(cap.blob), file: cap.blob, data: cap.data, t: f.t, angle: x.angle, quality: x.quality });
     }
     manualOrder.current = false;
     setPhotos(arrangePhotos(out, out[0]?.angle === 'front_three_quarter' ? out[0].id : null));
@@ -1454,6 +1509,7 @@ export default function AiAddVehiclePage() {
                       onChange={changePhotos}
                       pending={pendingPhotos}
                       busy={upload ? (p) => !uploadedRef.current.has(p.id) : undefined}
+                      onRotated={(id) => uploadedRef.current.delete(id)}
                     />
                     {aiBar}
                   </div>

@@ -109,9 +109,9 @@ export type Vid = {
 
 /** listing photo size (longest side) and JPEG quality; the AI gets a smaller copy */
 export const FULL_SIDE = 1920;
-export const FULL_Q = 0.92;
+export const FULL_Q = 0.95;
 const AI_SIDE = 768;
-const AI_Q = 0.8;
+const AI_Q = 0.82;
 
 /** Resolves once the frame at the new time is decoded and drawable (not just when `seeked` fires). */
 export function seek(el: HTMLVideoElement, t: number) {
@@ -152,9 +152,10 @@ export function grab(el: HTMLVideoElement, maxSide: number) {
 export type RotationDeg = 0 | 90 | 180 | 270;
 
 /**
- * Captures a video frame rotated upright (`rotateDeg`) and guaranteed to be horizontal (landscape, `width > height`).
- * If the upright frame is portrait (`height >= width`), frames it cleanly in a 4:3 landscape canvas with a subtle
- * blurred background fill so there are no harsh black pillarbox bars.
+ * Captures a video frame rotated clockwise by `rotateDeg` (0 | 90 | 180 | 270) and guaranteed to be horizontal (`width > height`).
+ * - If the rotated frame is already horizontal (`uw > uh`), returns it 1:1 at full native resolution (up to `maxSide`)
+ *   with high-quality smoothing and ZERO cropping, zooming, or blurred padding.
+ * - Only if the rotated frame is vertical/square (`uh >= uw`) does it frame it in a 4:3 landscape canvas with a subtle blurred fill.
  */
 export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: RotationDeg = 0): HTMLCanvasElement {
   const sw = el.videoWidth || 1280;
@@ -170,17 +171,26 @@ export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: 
   upright.width = uw;
   upright.height = uh;
   const uctx = upright.getContext('2d')!;
-  if (rotateDeg !== 0) {
-    uctx.translate(uw / 2, uh / 2);
-    uctx.rotate((rotateDeg * Math.PI) / 180);
-    const dw = swap ? uh : uw;
-    const dh = swap ? uw : uh;
-    uctx.drawImage(el, -dw / 2, -dh / 2, dw, dh);
+  uctx.imageSmoothingEnabled = true;
+  uctx.imageSmoothingQuality = 'high';
+
+  if (rotateDeg === 90) {
+    uctx.translate(uw, 0);
+    uctx.rotate(Math.PI / 2);
+    uctx.drawImage(el, 0, 0, uh, uw);
+  } else if (rotateDeg === 180) {
+    uctx.translate(uw, uh);
+    uctx.rotate(Math.PI);
+    uctx.drawImage(el, 0, 0, uw, uh);
+  } else if (rotateDeg === 270) {
+    uctx.translate(0, uh);
+    uctx.rotate(-Math.PI / 2);
+    uctx.drawImage(el, 0, 0, uh, uw);
   } else {
     uctx.drawImage(el, 0, 0, uw, uh);
   }
 
-  // Already horizontal (landscape)
+  // Already horizontal (landscape): return 1:1 at full crispness
   if (uw > uh) return upright;
 
   // Portrait or square source: frame into a standard 4:3 horizontal dealership canvas
@@ -190,6 +200,8 @@ export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: 
   out.width = outW;
   out.height = outH;
   const ctx = out.getContext('2d')!;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   // Subtle blurred cover-fit background (no harsh black pillarbox bars)
   ctx.save();
@@ -206,6 +218,98 @@ export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: 
   const fgH = Math.round(uh * fitSc);
   ctx.drawImage(upright, Math.round((outW - fgW) / 2), Math.round((outH - fgH) / 2), fgW, fgH);
   return out;
+}
+
+/**
+ * Conservative sky-vs-ground luminance sanity check for exterior frames when AI reported rotation_needed = 0:
+ * returns true only if the bottom 20% is overwhelmingly bright/uniform sky while the top 20% is dark ground/asphalt.
+ */
+export function detectUpsideDown(canvas: HTMLCanvasElement): boolean {
+  try {
+    const w = 96;
+    const h = 54;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true } as CanvasRenderingContext2DSettings);
+    if (!ctx) return false;
+    ctx.drawImage(canvas, 0, 0, w, h);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    const band = Math.floor(h * 0.2);
+    const stats = (yStart: number, yEnd: number) => {
+      let sum = 0;
+      let sum2 = 0;
+      let n = 0;
+      for (let y = yStart; y < yEnd; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+          sum += lum;
+          sum2 += lum * lum;
+          n++;
+        }
+      }
+      const mean = n ? sum / n : 128;
+      const std = n ? Math.sqrt(Math.max(0, sum2 / n - mean * mean)) : 50;
+      return { mean, std };
+    };
+    const top = stats(0, band);
+    const bot = stats(h - band, h);
+    return bot.mean > 185 && bot.std < 38 && top.mean < 115 && bot.mean - top.mean > 75;
+  } catch {
+    return false;
+  }
+}
+
+/** Rotates any Blob or image URL clockwise by `deg` (default 90°) at high quality for manual tile rotation. */
+export async function rotateImageSource(src: Blob | string, deg: RotationDeg = 90): Promise<{ blob: Blob; url: string; data: string }> {
+  const tempUrl = typeof src === 'string' ? src : URL.createObjectURL(src);
+  try {
+    const img = await new Promise<HTMLImageElement>((res, rej) => {
+      const i = new Image();
+      if (typeof src === 'string') i.crossOrigin = 'anonymous';
+      i.onload = () => res(i);
+      i.onerror = () => rej(new Error('Could not load image to rotate.'));
+      i.src = tempUrl;
+    });
+    const sw = img.naturalWidth || img.width;
+    const sh = img.naturalHeight || img.height;
+    const swap = deg === 90 || deg === 270;
+    const w = swap ? sh : sw;
+    const h = swap ? sw : sh;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d')!;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (deg === 90) {
+      ctx.translate(w, 0);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(img, 0, 0, h, w);
+    } else if (deg === 180) {
+      ctx.translate(w, h);
+      ctx.rotate(Math.PI);
+      ctx.drawImage(img, 0, 0, w, h);
+    } else if (deg === 270) {
+      ctx.translate(0, h);
+      ctx.rotate(-Math.PI / 2);
+      ctx.drawImage(img, 0, 0, h, w);
+    } else {
+      ctx.drawImage(img, 0, 0, w, h);
+    }
+    const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', FULL_Q));
+    const url = URL.createObjectURL(blob);
+    const sc = Math.min(1, AI_SIDE / Math.max(w, h));
+    const small = document.createElement('canvas');
+    small.width = Math.max(1, Math.round(w * sc));
+    small.height = Math.max(1, Math.round(h * sc));
+    small.getContext('2d')!.drawImage(c, 0, 0, small.width, small.height);
+    const data = small.toDataURL('image/jpeg', AI_Q).split(',')[1];
+    return { blob, url, data };
+  } finally {
+    if (typeof src !== 'string') URL.revokeObjectURL(tempUrl);
+  }
 }
 
 /** size of the small signature used to spot near-identical moments */
@@ -403,9 +507,7 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   const nudge = Math.min(0.2, avgStep / 3);
   for (let k = 0; k < keep.length; k++) {
     const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-nudge, 0, nudge], seen[keep[k]].sn);
-    const big = grabLandscape(el, FULL_SIDE, 0);
-    const blob = await new Promise<Blob | null>((r) => big.toBlob((b) => r(b), 'image/jpeg', FULL_Q));
-    frames.push({ t: best.t, sc: best.sc, blob, data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
+    frames.push({ t: best.t, sc: best.sc, blob: null, data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
     onProgress(70 + Math.round(((k + 1) / keep.length) * 30));
   }
   const count = (d: VidCand['drop']) => drop.filter((x) => x === d).length;
@@ -441,10 +543,14 @@ export async function bigFrame(
   q: number,
   quick = false,
   rotateDeg: RotationDeg = 0,
+  checkGravity = false,
 ) {
   if (quick) await seek(vid.el, t);
   else await sharpestAt(vid, t, [-0.25, 0, 0.25]);
-  const c = grabLandscape(vid.el, side, rotateDeg);
+  let c = grabLandscape(vid.el, side, rotateDeg);
+  if (checkGravity && rotateDeg === 0 && detectUpsideDown(c)) {
+    c = grabLandscape(vid.el, side, 180);
+  }
   const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', q));
   return { blob, data: c.toDataURL('image/jpeg', q).split(',')[1] };
 }
@@ -490,9 +596,17 @@ export type VideoFrameVerdict = {
  * Keeps the best usable frame per angle, plus up to one distinct secondary frame for multi-view angles
  * when well-spaced in the video. VIN / odometer / paperwork frames remain excluded from the public gallery.
  */
-export function pickVideoGallery(verdicts: VideoFrameVerdict[], sharp: (n: number) => number, frameTime?: (n: number) => number) {
+const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
+
+export function pickVideoGallery(
+  verdicts: VideoFrameVerdict[],
+  sharp: (n: number) => number,
+  frameTime?: (n: number) => number,
+  excludeFrames?: Set<number>,
+) {
   const byAngle = new Map<string, VideoFrameVerdict[]>();
   for (const v of verdicts) {
+    if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle)) continue;
     if (!v.usable || !GALLERY_ORDER.includes(v.angle)) continue;
     const list = byAngle.get(v.angle) || [];
     list.push(v);
