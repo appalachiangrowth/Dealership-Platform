@@ -4,6 +4,9 @@
  * Settings (backend .env):
  *   AI_PROVIDER        gemini (default, free tier) | openrouter (free models) | qwen | claude
  *   GEMINI_API_KEY     https://aistudio.google.com/apikey            GEMINI_MODEL      (default gemini-2.5-flash-lite)
+ *                      GEMINI_VISION_MODEL (default gemini-3.5-flash): the stronger model for walkaround videos (frame angles,
+ *                      framing, blur, labels), the upright / listing check and the VIN / odometer close-ups.
+ *                      If the account can't use it, the calls fall back to GEMINI_MODEL by themselves.
  *   OPENROUTER_API_KEY https://openrouter.ai/keys                    OPENROUTER_MODEL  (default qwen/qwen2.5-vl-72b-instruct:free)
  *   QWEN_API_KEY       + QWEN_BASE_URL                                QWEN_MODEL        (default qwen-vl-max)
  *   ANTHROPIC_API_KEY                                                 CLAUDE_MODEL      (default claude-sonnet-5-5)
@@ -27,7 +30,9 @@ export function aiConfig() {
   const key = String(process.env[p.keyEnv] || '').trim();
   const model = String(process.env[p.modelEnv] || '').trim() || p.def;
   const base = id === 'qwen' ? String(process.env.QWEN_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1') : p.base || '';
-  return { id, name: p.name, keyEnv: p.keyEnv, key, model, base, oai: id !== 'claude', maxPerHour: Number(process.env.AI_MAX_PER_HOUR) || 60 };
+  // walkaround video photos: framing, blur and label judgements need a stronger vision model than the budget default
+  const visionModel = id === 'gemini' ? String(process.env.GEMINI_VISION_MODEL || '').trim() || 'gemini-3.5-flash' : model;
+  return { id, name: p.name, keyEnv: p.keyEnv, key, model, visionModel, base, oai: id !== 'claude', maxPerHour: Number(process.env.AI_MAX_PER_HOUR) || 60 };
 }
 
 export class AiError extends Error {
@@ -89,7 +94,14 @@ export function extractJson(text: string): any {
 /* ---------- OpenAI-style providers (Gemini, OpenRouter, Qwen) ---------- */
 // Gemini: JSON mode + little or no "thinking" is fastest. Models accept different values,
 // so the combinations are tried once and the first that works is remembered (per process).
-let geminiCombo: [string | null, boolean] | null = null;
+const geminiCombo = new Map<string, [string | null, boolean]>(); // per model
+/** vision models the account could not use (remembered per process): those calls use the main model */
+const visionDown = new Set<string>();
+/** the model the vision calls really use now */
+export function visionModelInUse() {
+  const c = aiConfig();
+  return visionDown.has(c.visionModel) ? c.model : c.visionModel;
+}
 /** false once the provider refused `seed` (remembered per process) */
 let seedOk = true;
 
@@ -101,20 +113,41 @@ export async function oaiCall(
   messages: unknown[],
   maxTokens: number,
   json = false,
-  opts: { deterministic?: boolean } = {},
+  opts: { deterministic?: boolean; vision?: boolean } = {},
+): Promise<{ text: string; usage: unknown }> {
+  const c0 = aiConfig();
+  if (opts.vision && c0.visionModel !== c0.model && !visionDown.has(c0.visionModel)) {
+    try {
+      return await oaiCallModel(c0.visionModel, messages, maxTokens, json, opts);
+    } catch (e) {
+      // model not found / not allowed on this key: use the main model from now on (other errors are real errors)
+      if (e instanceof AiError && (e.status === 502 || e.status === 503) && /not.?found|not supported|does not exist|permission|is not available|404|403/i.test(e.message)) {
+        visionDown.add(c0.visionModel);
+      } else throw e;
+    }
+  }
+  return oaiCallModel(c0.model, messages, maxTokens, json, opts);
+}
+
+async function oaiCallModel(
+  model: string,
+  messages: unknown[],
+  maxTokens: number,
+  json: boolean,
+  opts: { deterministic?: boolean },
 ): Promise<{ text: string; usage: unknown }> {
   const c = aiConfig();
   if (!c.key) throw new AiError(`AI is not set up yet: add ${c.keyEnv} to the backend .env file.`, 503);
   const headers: Record<string, string> = { Authorization: `Bearer ${c.key}` };
   if (c.base.includes('openrouter.ai')) headers['X-Title'] = 'Dealer Portal AI Quick Add';
-  const payload: Record<string, unknown> = { model: c.model, max_tokens: maxTokens, temperature: 0.1, messages };
+  const payload: Record<string, unknown> = { model, max_tokens: maxTokens, temperature: 0.1, messages };
   if (opts.deterministic) {
     payload.temperature = 0;
     payload.top_p = 1;
     if (seedOk) payload.seed = 42;
   }
   const combos: [string | null, boolean][] =
-    c.id === 'gemini' ? (geminiCombo ? [geminiCombo] : [['none', true], ['minimal', true], ['low', true], [null, true], [null, false]]) : [[null, false]];
+    c.id === 'gemini' ? (geminiCombo.has(model) ? [geminiCombo.get(model)!] : [['none', true], ['minimal', true], ['low', true], [null, true], [null, false]]) : [[null, false]];
 
   let r: Awaited<ReturnType<typeof httpJson>> | null = null;
   for (let i = 0; i < combos.length; i++) {
@@ -130,7 +163,7 @@ export async function oaiCall(
       r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
     }
     if (r.code === 400 && i < combos.length - 1) continue; // setting not supported: try the next one
-    if (c.id === 'gemini' && r.code < 400) geminiCombo = [eff, jm];
+    if (c.id === 'gemini' && r.code < 400) geminiCombo.set(model, [eff, jm]);
     break;
   }
   if (!r) throw new AiError('No answer from the AI.');

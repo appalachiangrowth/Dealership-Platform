@@ -40,6 +40,18 @@ export class AiController {
     return this.ai.run(() => this.ai.checkUpright(t, b || {}));
   }
 
+  /** walkaround video cache: { fingerprint, version } → { result } (null = not seen before) */
+  @Post('video-cache/get')
+  videoCacheGet(@TenantId() t: string, @Body() b: Record<string, unknown>) {
+    return this.ai.run(() => this.ai.videoCacheGet(t, b || {}));
+  }
+
+  /** { fingerprint, version, result }: the next upload of the same video gives exactly these photos */
+  @Post('video-cache/put')
+  videoCachePut(@TenantId() t: string, @Body() b: Record<string, unknown>) {
+    return this.ai.run(() => this.ai.videoCachePut(t, b || {}));
+  }
+
   @Post('write-description')
   writeDescription(@TenantId() t: string, @Body() b: Record<string, unknown>) {
     return this.ai.run(() => this.ai.writeDescription(t, b || {}));

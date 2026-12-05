@@ -13,8 +13,9 @@ import {
   PAGES, actionCatalog, areasOf, cleanActions, confirmReason, linkFor, money, planActions, settingLabel,
   type Action, type Car, type Change, type DealerSnap, type LeadRow,
 } from './ai.actions.js';
-import { aiAllowed, aiConfig, AiError, aiText, claudeCall, claudeText, extractJson, httpJson, oaiCall } from './ai.provider.js';
-import { bottomEdgeOf, CLOSEUP_PROMPT, EDGE_TO_ROT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, UPRIGHT_PROMPT, VIDEO_RULES, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
+import { aiAllowed, aiConfig, AiError, aiText, claudeCall, claudeText, extractJson, httpJson, oaiCall, visionModelInUse } from './ai.provider.js';
+import { FINGERPRINT_RE, VERSION_RE, videoCacheGet as cacheGet, videoCacheKey, videoCachePut as cachePut } from './ai.video-cache.js';
+import { bottomEdgeOf, CLOSEUP_PROMPT, EDGE_TO_ROT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, PHOTO_PROBLEMS, UPRIGHT_PROMPT, VIDEO_RULES, VIDEO_SERVER_VERSION, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
 
 type Img = { data?: string; media_type?: string; kind?: string };
 
@@ -81,7 +82,7 @@ export class AiService {
 
   status() {
     const c = aiConfig();
-    return { hasKey: !!c.key, provider: c.id, model: `${c.name} · ${c.model}`, video: c.oai, voice: c.oai };
+    return { hasKey: !!c.key, provider: c.id, model: `${c.name} · ${c.model}`, visionModel: c.oai ? visionModelInUse() : c.model, video: c.oai, voice: c.oai };
   }
 
   async decodeVin(vinIn: unknown) {
@@ -160,11 +161,11 @@ export class AiService {
     const maxTok = Math.min(6000, 1600 + 90 * frames.length);
     let r: { text: string; usage: unknown };
     try {
-      r = await oaiCall(build(audioUsed), maxTok, true, { deterministic: true });
+      r = await oaiCall(build(audioUsed), maxTok, true, { deterministic: true, vision: true });
     } catch (e) {
       if (!audioUsed) throw e;
       audioUsed = false; // the model refused the sound: read the pictures only
-      r = await oaiCall(build(false), maxTok, true, { deterministic: true });
+      r = await oaiCall(build(false), maxTok, true, { deterministic: true, vision: true });
     }
     const raw = extractJson(r.text);
     const f = normalize(raw);
@@ -191,11 +192,12 @@ export class AiService {
   /** Second, focused pass: sharp full-size pictures of the VIN sticker and the odometer. */
   /**
    * Second look at the listing photos picked from a video, AFTER the portal turned them upright: for each photo,
-   * where the true bottom is now and the extra clockwise turn still needed (0 = upright). No AI → every photo 0.
+   * where the true bottom is now, the extra clockwise turn still needed (0 = upright) and whether it is fit for the
+   * listing (problem: label / cut_off / blurry / other). No AI → every photo 0 and "none".
    */
   async checkUpright(tenantId: string, body: { images?: unknown }) {
     const imgs = images(body.images, 16, 1_000_000);
-    const none = { photos: imgs.map((_, i) => ({ n: i + 1, bottom_edge: 'bottom', rotate_deg: 0, checked: false })) };
+    const none = { photos: imgs.map((_, i) => ({ n: i + 1, bottom_edge: 'bottom', rotate_deg: 0, problem: 'none', checked: false })) };
     if (!imgs.length) return { photos: [] };
     const c = this.guard(tenantId);
     if (!c.oai) return none;
@@ -205,7 +207,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: UPRIGHT_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 40 * imgs.length, true, { deterministic: true });
+    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 60 * imgs.length, true, { deterministic: true, vision: true });
     const raw = extractJson(r.text);
     const got = new Map<number, unknown>();
     for (const x of Array.isArray(raw?.photos) ? raw.photos : []) {
@@ -216,9 +218,31 @@ export class AiService {
       photos: imgs.map((_, i) => {
         const x = got.get(i + 1);
         const edge = x ? bottomEdgeOf(x) : 'bottom';
-        return { n: i + 1, bottom_edge: edge, rotate_deg: EDGE_TO_ROT[edge], checked: !!x };
+        const pr = String((x as { problem?: unknown } | undefined)?.problem ?? 'none').toLowerCase();
+        return { n: i + 1, bottom_edge: edge, rotate_deg: EDGE_TO_ROT[edge], problem: PHOTO_PROBLEMS.includes(pr) ? pr : 'none', checked: !!x };
       }),
     };
+  }
+
+  /* ---------- walkaround video cache (same video → same photos, no new AI calls) ---------- */
+  private videoKey(tenantId: string, body: { fingerprint?: unknown; version?: unknown }) {
+    const fp = String(body?.fingerprint ?? '');
+    const ver = String(body?.version ?? '');
+    if (!FINGERPRINT_RE.test(fp) || !VERSION_RE.test(ver)) throw new BadRequestException('Bad video fingerprint.');
+    return videoCacheKey(tenantId, fp, ver, VIDEO_SERVER_VERSION, visionModelInUse());
+  }
+
+  /** the stored result of this exact video (null = not seen before, or older pipeline / model) */
+  async videoCacheGet(tenantId: string, body: { fingerprint?: unknown; version?: unknown }) {
+    return { result: await cacheGet(this.videoKey(tenantId, body)) };
+  }
+
+  /** keeps the complete result of a video: the next upload of the same video gives exactly these photos */
+  async videoCachePut(tenantId: string, body: { fingerprint?: unknown; version?: unknown; result?: unknown }) {
+    const key = this.videoKey(tenantId, body);
+    const r = body?.result;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) throw new BadRequestException('Nothing to keep.');
+    return { saved: await cachePut(key, r) };
   }
 
   async readCloseups(tenantId: string, body: { images?: unknown }) {
@@ -232,7 +256,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: CLOSEUP_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 1500, true, { deterministic: true });
+    const r = await oaiCall([{ role: 'user', content: parts }], 1500, true, { deterministic: true, vision: true });
     const raw = extractJson(r.text);
     let vin: { value: string; confidence: string; evidence: string; valid: boolean } | null = null;
     if (raw?.vin && typeof raw.vin === 'object') {

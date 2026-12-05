@@ -9,7 +9,7 @@ import { api } from './api';
 
 export const aiApi = <T = any>(path: string, body?: unknown) => api<T>(`/dealer/ai/${path}`, body === undefined ? {} : { body });
 
-export type AiStatus = { hasKey: boolean; provider: string; model: string; video: boolean; voice: boolean };
+export type AiStatus = { hasKey: boolean; provider: string; model: string; visionModel?: string; video: boolean; voice: boolean };
 
 /* ---------- VIN ---------- */
 export function vinOk(v: unknown): boolean {
@@ -93,7 +93,8 @@ export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
 
 /* ---------- walkaround video (all on the device) ---------- */
 /** a moment of the video that goes to the AI: the full picture (for the listing) and a small copy (for the AI) */
-export type VidFrame = { t: number; sc: number; data: string; blob: Blob | null };
+/** soft = taken back only so the AI can still read the VIN / odometer: never a listing photo */
+export type VidFrame = { t: number; sc: number; data: string; blob: Blob | null; soft?: boolean };
 export type VidCand = { t: number; sc: number; luma: number; drop: '' | 'blurry' | 'dark' | 'bright' | 'duplicate' };
 export type Vid = {
   el: HTMLVideoElement;
@@ -111,6 +112,8 @@ export type Vid = {
 export const FULL_SIDE = 1920;
 export const FULL_Q = 0.95;
 const AI_SIDE = 768;
+/** the listing photos' copy for the AI's second look (upright? label? cut off? blurry?): more detail */
+const CHECK_SIDE = 1024;
 const AI_Q = 0.82;
 
 /** Resolves once the frame at the new time is decoded and drawable (not just when `seeked` fires). */
@@ -221,7 +224,7 @@ export function grabLandscape(el: HTMLVideoElement | HTMLCanvasElement, maxSide:
 export async function uprightPhoto(el: HTMLVideoElement, bottomEdge: BottomEdge) {
   const c = grabLandscape(el, FULL_SIDE, bottomEdge);
   const blob = await new Promise<Blob>((r, j) => c.toBlob((b) => (b ? r(b) : j(new Error('Could not save the photo.'))), 'image/jpeg', FULL_Q));
-  const sc = Math.min(1, AI_SIDE / Math.max(c.width, c.height));
+  const sc = Math.min(1, CHECK_SIDE / Math.max(c.width, c.height));
   const small = document.createElement('canvas');
   small.width = Math.max(1, Math.round(c.width * sc));
   small.height = Math.max(1, Math.round(c.height * sc));
@@ -369,7 +372,7 @@ export function sharpness(el: HTMLVideoElement) {
 }
 
 /** a moment this much softer than its sharpest neighbour is motion blur */
-export const BLUR_RATIO = 0.62;
+export const BLUR_RATIO = 0.68;
 /** minimum absolute Laplacian sharpness floor to reject motion-blurred pans */
 export const MIN_SHARPNESS = 0.15;
 /** signature difference below which two moments show the same view */
@@ -385,17 +388,19 @@ export function chooseCandidates(
   list: (FrameStats & { t: number })[],
   want: number,
   min = 6,
-): { keep: number[]; drop: VidCand['drop'][] } {
+): { keep: number[]; drop: VidCand['drop'][]; soft: number[] } {
   const drop: VidCand['drop'][] = list.map((x) => (x.luma < 30 || x.dark > 0.8 ? 'dark' : x.luma > 225 || x.bright > 0.5 ? 'bright' : ''));
   const lit = list.map((_, i) => i).filter((i) => !drop[i]);
   const scores = lit.map((i) => list[i].sn).sort((a, b) => a - b);
-  const p75 = scores.length ? scores[Math.min(scores.length - 1, Math.floor(scores.length * 0.75))] : 0;
-  // blurry = much softer than the moments right around it (motion blur while walking or turning), or nearly no detail at all.
-  // Comparing with the neighbours keeps calm, low-detail scenes such as the interior.
+  const pct = (q: number) => (scores.length ? scores[Math.min(scores.length - 1, Math.floor(scores.length * q))] : 0);
+  const sharpLevel = pct(0.75);
+  // blurry = clearly softer than the sharpest moment right around it (motion blur while walking or panning past the car),
+  // or below 0.68 × the sharpness of the video's sharp frames (its 75th percentile). A plain percentile cut would throw out
+  // the lower 45 % of every video, sharp or not. (Sharpness is divided by contrast, so calm interiors compare fairly.)
   lit.forEach((i) => {
     let near = 0;
     for (let j = Math.max(0, i - 2); j <= Math.min(list.length - 1, i + 2); j++) if (!drop[j] || drop[j] === 'blurry') near = Math.max(near, list[j].sn);
-    if (list[i].sn < near * BLUR_RATIO || list[i].sn < Math.max(MIN_SHARPNESS, p75 * 0.22)) drop[i] = 'blurry';
+    if (list[i].sn < near * BLUR_RATIO || list[i].sn < Math.max(MIN_SHARPNESS, sharpLevel * BLUR_RATIO)) drop[i] = 'blurry';
   });
   // the sharpest of each group of near-identical views wins
   const bySharp = lit.filter((i) => !drop[i]).sort((a, b) => list[b].sn - list[a].sn || a - b);
@@ -404,13 +409,15 @@ export function chooseCandidates(
     if (kept.some((j) => sigDiff(list[i].sig, list[j].sig) < DUP_DIFF)) drop[i] = 'duplicate';
     else kept.push(i);
   }
-  // too few left: take back the sharpest blurry ones (never the badly lit ones)
+  // too few left: take back the sharpest blurry ones for the VIN / odometer reading only (never the badly lit ones)
+  const soft: number[] = [];
   if (kept.length < min) {
     const back = lit.filter((i) => drop[i] === 'blurry').sort((a, b) => list[b].sn - list[a].sn || a - b);
     for (const i of back) {
       if (kept.length >= min) break;
       drop[i] = '';
       kept.push(i);
+      soft.push(i);
     }
   }
   let keep = kept.slice().sort((a, b) => list[a].t - list[b].t || a - b);
@@ -430,7 +437,7 @@ export function chooseCandidates(
     keep.filter((i) => !pick.has(i)).forEach((i) => (drop[i] = 'duplicate'));
     keep = keep.filter((i) => pick.has(i));
   }
-  return { keep, drop };
+  return { keep, drop, soft: soft.filter((i) => keep.includes(i)) };
 }
 
 /**
@@ -438,7 +445,8 @@ export function chooseCandidates(
  * drop blurry, badly lit and repeated moments, and keep 24–30 well-spaced frames at 768px for the AI.
  * Each kept frame is fine-tuned to the sharpest moment and captured at full size (up to 1920 px, JPEG 0.92).
  */
-export async function extractFrames(file: Blob, onProgress: (pct: number) => void): Promise<Vid> {
+/** Opens a video file in a hidden <video> element (ready to seek and draw). */
+export async function openVideo(file: Blob): Promise<{ el: HTMLVideoElement; url: string; dur: number }> {
   const url = URL.createObjectURL(file);
   const el = document.createElement('video');
   el.muted = true;
@@ -448,9 +456,20 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   await new Promise<void>((res, rej) => {
     el.onloadeddata = () => res();
     el.onerror = () => rej(new Error("This video format can't be opened in this browser. Try MP4, or use Chrome."));
+  }).catch((e) => {
+    URL.revokeObjectURL(url);
+    throw e;
   });
   const dur = el.duration;
-  if (!Number.isFinite(dur) || dur < 3) throw new Error('The video is too short. Film at least 30 seconds around the car.');
+  if (!Number.isFinite(dur) || dur < 3) {
+    URL.revokeObjectURL(url);
+    throw new Error('The video is too short. Film at least 30 seconds around the car.');
+  }
+  return { el, url, dur };
+}
+
+export async function extractFrames(file: Blob, onProgress: (pct: number) => void, opened?: { el: HTMLVideoElement; url: string; dur: number }): Promise<Vid> {
+  const { el, url, dur } = opened || (await openVideo(file));
   const nc = Math.max(45, Math.min(64, Math.round(dur * 1.3))); // 45–64 deterministic candidate timestamps
   const want = Math.min(nc, Math.max(26, Math.min(32, Math.round(dur / 1.8)))); // up to 32 frames sent to AI
   const startT = dur > 2 ? 0.5 : 0.2;
@@ -466,11 +485,11 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
     seen.push({ t, ...measure(el) });
     if (i % 3 === 0) onProgress(Math.round((i / times.length) * 70));
   }
-  const { keep, drop } = chooseCandidates(seen, want);
+  const { keep, drop, soft } = chooseCandidates(seen, want);
   const frames: VidFrame[] = [];
   for (let k = 0; k < keep.length; k++) {
     const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-0.35, -0.17, 0, 0.17, 0.35], seen[keep[k]].sn);
-    frames.push({ t: best.t, sc: best.sc, blob: null, data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
+    frames.push({ t: best.t, sc: best.sc, blob: null, soft: soft.includes(keep[k]), data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
     onProgress(70 + Math.round(((k + 1) / keep.length) * 30));
   }
   const count = (d: VidCand['drop']) => drop.filter((x) => x === d).length;
@@ -505,6 +524,63 @@ export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: nu
   const c = grab(vid.el, side);
   const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', q));
   return { blob, data: c.toDataURL('image/jpeg', q).split(',')[1] };
+}
+
+/* ---------- walkaround video: same video → same photos ---------- */
+/**
+ * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
+ * change it whenever any of these change, so an old cached result is never reused.
+ */
+export const VIDEO_PIPELINE_VERSION = 'p5-2026-12-05';
+
+const SLICE = 256 * 1024;
+/**
+ * Content fingerprint of a video (SHA-256, hex), instant even for a 500 MB file: size, duration, picture size and
+ * 256 KB of the file at 0 %, 25 %, 50 %, 75 % and the very end. Null where the browser has no WebCrypto (plain http).
+ */
+export async function videoFingerprint(file: Blob, el: HTMLVideoElement): Promise<string | null> {
+  const subtle = typeof crypto !== 'undefined' ? crypto.subtle : undefined;
+  if (!subtle) return null;
+  const size = file.size;
+  const head = new TextEncoder().encode(`${size}|${el.duration.toFixed(3)}|${el.videoWidth}x${el.videoHeight}|`);
+  const parts: BlobPart[] = [head];
+  for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+    const start = Math.max(0, Math.min(size - SLICE, Math.floor(size * f)));
+    parts.push(await file.slice(start, Math.min(size, start + SLICE)).arrayBuffer());
+  }
+  const all = await new Blob(parts).arrayBuffer();
+  const h = await subtle.digest('SHA-256', all);
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** everything needed to rebuild a video's result exactly, without new AI calls */
+export type VideoCacheRecord = {
+  v: string; // VIDEO_PIPELINE_VERSION
+  dur: number;
+  isPortrait: boolean;
+  checked: number; // moments looked at
+  stats: Vid['stats'];
+  frames: { t: number; sc: number; soft?: boolean }[]; // the frames the AI saw (frame n = frames[n - 1])
+  findings: any; // the AI's reading of the video (merged parts, spoken notes …)
+  closeups: any; // VIN / odometer close-up reading
+  photos: { n: number; t: number; edge: BottomEdge; angle: string; quality: number }[]; // in gallery order
+  missing: string[];
+};
+export async function videoCacheGet(fingerprint: string): Promise<VideoCacheRecord | null> {
+  try {
+    const r = await aiApi<{ result: VideoCacheRecord | null }>('video-cache/get', { fingerprint, version: VIDEO_PIPELINE_VERSION });
+    const x = r?.result;
+    return x && x.v === VIDEO_PIPELINE_VERSION && Array.isArray(x.photos) && Array.isArray(x.frames) && x.findings ? x : null;
+  } catch {
+    return null;
+  }
+}
+export async function videoCachePut(fingerprint: string, rec: VideoCacheRecord) {
+  try {
+    await aiApi('video-cache/put', { fingerprint, version: VIDEO_PIPELINE_VERSION, result: rec });
+  } catch {
+    /* only speed and repeatability are lost */
+  }
 }
 
 /* ---------- walkaround video: the listing photos ---------- */
@@ -544,11 +620,11 @@ export const GALLERY_SLOTS = [
   'trunk',
   'wheels',
 ] as const;
-/** at least this many photos when the video has enough good frames (filled up after the fixed slots) */
-export const GALLERY_MIN = 12;
+/** at least this many photos when the video has enough clean frames (filled up after the fixed slots; never padded with bad ones) */
+export const GALLERY_MIN = 10;
 export const GALLERY_MAX = 14;
-/** two photos of the same angle must be at least this far apart in the video */
-export const MIN_GAP_S = 1.5;
+/** a fill-up photo / second corner must be at least this far (s) from every other photo in the video */
+export const MIN_GAP_S = 2.0;
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
@@ -565,6 +641,8 @@ export type VideoFrameVerdict = {
   cover_score?: number;
   /** front / rear ¾ corner: which side of the car is visible */
   side?: 'driver' | 'passenger' | 'unknown' | 'none';
+  /** VIN sticker / label / decal / gauge close-up: read for data only, never a listing photo */
+  is_vin_or_gauge?: boolean;
   /** replies from older backends */
   current_orientation?: string;
 };
@@ -579,6 +657,7 @@ export function frameBottomEdge(v: Pick<VideoFrameVerdict, 'bottom_edge' | 'rota
   return r === 90 ? 'right' : r === 180 ? 'top' : r === 270 ? 'left' : 'bottom';
 }
 
+/** labels and gauges are read for data only: never a listing photo, never a fill-up */
 const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
 
 /** a photo picked from the video: the frame's verdict and the slot it fills ('extra' = filled up to the minimum) */
@@ -589,8 +668,8 @@ export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[num
  * 1. Only usable frames: no partial exterior crops, nothing the AI rejected, no VIN / odometer / paperwork frames.
  * 2. The 14 fixed slots in GALLERY_SLOTS order. Slot 1 is ALWAYS the best full-car front ¾ (highest cover_score) when
  *    the video has one; front_three_quarter_alt / rear_three_quarter_alt = the opposite corner (other side of the car,
- *    or, if the AI couldn't tell the side, another corner shot at least 1.5 s away).
- * 3. Fewer than 12 photos: filled up to 12 with the next best usable frames, each at least 1.5 s from every photo
+ *    or, if the AI couldn't tell the side, another corner shot at least 2 s away).
+ * 3. Fewer than 10 photos: filled up to 10 with the next best clean frames (quality 4+, whole car for outside views), each at least 2 s from every photo
  *    already picked; each extra goes right after the photos of its own angle.
  * Every tie is broken by frame number (ascending).
  */
@@ -602,10 +681,12 @@ export function pickVideoGallery(
 ) {
   const pool = verdicts
     .filter((v) => {
-      if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle)) return false;
+      if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle) || v.is_vin_or_gauge) return false;
       if (!v.usable || !GALLERY_ORDER.includes(v.angle)) return false;
       const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
-      return !(EXTERIOR_ANGLES.includes(v.angle) && isFull === false);
+      // publishable only: quality 4+, and outside views must show the whole car (an unknown answer is not enough)
+      if ((v.quality ?? 0) < 4 || (v.reject && v.reject !== 'none')) return false;
+      return !(EXTERIOR_ANGLES.includes(v.angle) && isFull !== true);
     })
     .slice()
     .sort((a, b) => a.n - b.n);
@@ -645,7 +726,7 @@ export function pickVideoGallery(
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
-  // fill up to the minimum with the next best frames, never two moments closer than 1.5 s
+  // fill up to the minimum with the next best clean frames, never two moments closer than 2 s
   if (picked.length < GALLERY_MIN) {
     const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
     for (const v of rest) {
