@@ -20,8 +20,8 @@ export type RecordingMeta = { sidewaysLocked: boolean };
 /** what the pre-recording guide explains, in order */
 const GUIDE_STEPS: { icon: string; title: string; text: string }[] = [
   { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the whole car in the frame, from the roof to the tyres. Don’t stand too close.' },
-  { icon: '🚶', title: 'Walk slowly around the whole car', text: 'Front 3/4 → Front → Passenger Side → Rear 3/4 → Rear → Driver Side.' },
-  { icon: '🚪', title: 'Open the door and film the inside', text: 'Dashboard & steering wheel, front seats, then rear seats: 1–2 seconds on each, moving smoothly.' },
+  { icon: '🚶', title: 'Walk slowly around the whole car', text: 'Front Right 3/4 → Front Left 3/4 → Front → Left Side → Rear Left 3/4 → Rear → Rear Right 3/4 → Right Side → Wheel.' },
+  { icon: '🚪', title: 'Then the inside, trunk and engine', text: 'Cluster & Dashboard → Trunk (open) → Front & Rear Seats (straight and from the rear door) → Engine Bay (hood open): 1–2 seconds on each, moving smoothly.' },
   { icon: '📸', title: 'Tap “Capture Photo” any time', text: 'While recording, snap sharp photos of corners, the interior, wheels, the odometer or the VIN. They are added to the photos from your video automatically.' },
 ];
 
@@ -815,7 +815,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                 overflowX: 'auto',
               }}
             >
-              Pause 1–2s: Front 3/4 → Front → Passenger → Rear 3/4 → Rear → Driver → Dashboard → Seats · 📸 Capture Photo any time
+              Pause 1–2s: Front R 3/4 → Front L 3/4 → Front → Left → Rear L 3/4 → Rear → Rear R 3/4 → Right → Wheel → Cluster & Dash → Trunk → Seats → Engine · 📸 any time
             </div>
           </div>
 

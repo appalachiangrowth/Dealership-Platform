@@ -34,6 +34,9 @@ export type Photo = {
 };
 
 export const ANGLE_ORDER = [
+  // the walkaround video's 16-slot angle names (only names photo mode never uses, so its order is unchanged)
+  'front_right_three_quarter', 'front_left_three_quarter', 'left_side_profile', 'rear_left_three_quarter',
+  'rear_right_three_quarter', 'right_side_profile', 'instrument_cluster', 'dashboard_wide', 'rear_seats_straight', 'rear_seats_side_angle',
   'front_three_quarter', 'front_left', 'front', 'front_right', 'side_passenger', 'right', 'rear_three_quarter', 'rear_right', 'rear', 'rear_left', 'side_driver', 'left',
   'dashboard', 'console', 'interior_front', 'front_seats', 'interior_rear', 'rear_seats', 'engine', 'trunk', 'engine_or_trunk', 'wheels', 'wheel', 'odometer',
   'detail', 'damage', 'other', 'document', 'vin_label',
@@ -44,6 +47,9 @@ export const ANGLE_LABEL: Record<string, string> = {
   trunk: 'Trunk', engine: 'Engine', detail: 'Detail', damage: 'Damage', vin_label: 'VIN sticker', document: 'Paperwork', other: 'Other',
   front_three_quarter: 'Front ¾', side_driver: 'Driver side', side_passenger: 'Passenger side', rear_three_quarter: 'Rear ¾', wheels: 'Wheel',
   interior_rear: 'Back seats', engine_or_trunk: 'Engine / trunk',
+  front_right_three_quarter: 'Front right ¾', front_left_three_quarter: 'Front left ¾', left_side_profile: 'Left side',
+  rear_left_three_quarter: 'Rear left ¾', rear_right_three_quarter: 'Rear right ¾', right_side_profile: 'Right side',
+  instrument_cluster: 'Instrument cluster', dashboard_wide: 'Dashboard', rear_seats_straight: 'Rear seats', rear_seats_side_angle: 'Rear seats (side)',
 };
 
 let PHOTO_ID = 0;
@@ -79,7 +85,7 @@ export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
   const sorted = list.slice().sort((a, b) => rank(a) - rank(b) || (b.quality || 0) - (a.quality || 0));
   let cover = coverId != null ? sorted.find((p) => p.id === coverId) || null : null;
   if (!cover || (cover.quality || 3) < 3) {
-    const bonus: Record<string, number> = { front_three_quarter: 0.6, front_left: 0.6, front_right: 0.5, front: 0.2, side_passenger: 0, side_driver: 0 };
+    const bonus: Record<string, number> = { front_right_three_quarter: 0.6, front_left_three_quarter: 0.55, front_three_quarter: 0.6, front_left: 0.6, front_right: 0.5, front: 0.2, side_passenger: 0, side_driver: 0 };
     const sc = (p: Photo) => (p.quality || 3) + (bonus[p.angle || ''] || 0);
     const cands = sorted.filter((p) => (p.angle || '') in bonus).sort((a, b) => sc(b) - sc(a));
     cover = cands[0] || cover;
@@ -602,7 +608,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p8-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p9-2026-12-05';
 
 const SLICE = 256 * 1024;
 /**
@@ -667,46 +673,68 @@ export async function videoCachePut(fingerprint: string, rec: VideoCacheRecord) 
 }
 
 /* ---------- walkaround video: the listing photos ---------- */
-/** the angles a video frame can be (dealership order: hero front ¾ → exterior walk-around → dashboard → interior → engine → trunk → wheels) */
-export const GALLERY_ORDER = [
-  'front_three_quarter',
-  'front',
-  'side_passenger',
-  'rear_three_quarter',
-  'rear',
-  'side_driver',
-  'dashboard',
-  'interior_front',
-  'interior_rear',
-  'engine',
-  'trunk',
-  'wheels',
-];
-export const EXTERIOR_ANGLES = GALLERY_ORDER.slice(0, 6);
 /**
- * The 14 fixed photo slots, in this exact order. The *_alt slots are the opposite corner of the car
- * (both front corners and both rear corners, like a dealer's walk-around).
+ * The 16 fixed photo slots, in the exact dealership reference order (LEFT / RIGHT = the car's own sides:
+ * left = driver, right = passenger). Slot 1 = the front right ¾ hero cover.
  */
 export const GALLERY_SLOTS = [
-  'front_three_quarter',
-  'front_three_quarter_alt',
-  'front',
-  'side_passenger',
-  'rear_three_quarter',
-  'rear_three_quarter_alt',
-  'rear',
-  'side_driver',
-  'dashboard',
-  'interior_front',
-  'interior_rear',
-  'engine',
-  'trunk',
-  'wheels',
+  'front_right_three_quarter', // 1  front right ¾ (cover)
+  'front_left_three_quarter', //  2  front left ¾
+  'front', //                      3  front, straight
+  'left_side_profile', //          4  left side profile
+  'rear_left_three_quarter', //    5  rear left ¾
+  'rear', //                       6  rear, straight
+  'rear_right_three_quarter', //   7  rear right ¾
+  'right_side_profile', //         8  right side profile
+  'wheels', //                     9  wheel / tyre
+  'instrument_cluster', //        10  gauge cluster
+  'dashboard_wide', //            11  dashboard, wide
+  'trunk', //                     12  cargo / trunk, open
+  'front_seats', //               13  front seats
+  'rear_seats_straight', //       14  rear seats, straight
+  'rear_seats_side_angle', //     15  rear seats, from the side
+  'engine', //                    16  engine bay
 ] as const;
+/** generic answers (side not told): they fill a matching slot only when no frame of that exact angle exists */
+const SLOT_FALLBACK: Record<string, string> = {
+  front_right_three_quarter: 'front_three_quarter',
+  front_left_three_quarter: 'front_three_quarter',
+  rear_left_three_quarter: 'rear_three_quarter',
+  rear_right_three_quarter: 'rear_three_quarter',
+  rear_seats_straight: 'interior_rear',
+  rear_seats_side_angle: 'interior_rear',
+};
+/** the two slots of a pair (a generic frame used for one must be another moment than the frame of the other) */
+const SLOT_PAIR: Record<string, string> = {
+  front_right_three_quarter: 'front_left_three_quarter',
+  front_left_three_quarter: 'front_right_three_quarter',
+  rear_left_three_quarter: 'rear_right_three_quarter',
+  rear_right_three_quarter: 'rear_left_three_quarter',
+  rear_seats_straight: 'rear_seats_side_angle',
+  rear_seats_side_angle: 'rear_seats_straight',
+};
+/** every angle that can be a listing photo */
+export const GALLERY_ORDER: string[] = [...GALLERY_SLOTS, 'front_three_quarter', 'rear_three_quarter', 'interior_rear'];
+/** whole-car angles (must show the whole car to be a clean photo) */
+export const EXTERIOR_ANGLES: string[] = [...GALLERY_SLOTS.slice(0, 8), 'front_three_quarter', 'rear_three_quarter'];
+/** front corners: the cover candidates */
+export const FRONT_CORNERS = ['front_right_three_quarter', 'front_left_three_quarter', 'front_three_quarter'];
+const CORNERS = [...FRONT_CORNERS, 'rear_left_three_quarter', 'rear_right_three_quarter', 'rear_three_quarter'];
+/** older answers (before the 16-slot order) → the 16-slot angles; a corner with a known side becomes left / right */
+const OLD_ANGLE: Record<string, string> = {
+  side_driver: 'left_side_profile', side_passenger: 'right_side_profile', dashboard: 'dashboard_wide', odometer: 'instrument_cluster',
+  interior_front: 'front_seats', console: 'dashboard_wide', wheel: 'wheels', engine_or_trunk: 'trunk',
+};
+export function canonicalAngle(angle: string, side?: string): string {
+  const a = OLD_ANGLE[angle] || angle;
+  if (a === 'front_three_quarter') return side === 'passenger' ? 'front_right_three_quarter' : side === 'driver' ? 'front_left_three_quarter' : a;
+  if (a === 'rear_three_quarter') return side === 'passenger' ? 'rear_right_three_quarter' : side === 'driver' ? 'rear_left_three_quarter' : a;
+  return a;
+}
 /** at least this many photos whenever the video has that many usable moments (filled up after the fixed slots) */
 export const GALLERY_MIN = 18;
 export const GALLERY_MAX = 20;
-/** a fill-up photo / second corner must be at least this far (s) from every other photo in the video */
+/** a fill-up photo (or a generic frame in a paired slot) must be at least this far (s) from the other photos */
 export const MIN_GAP_S = 1.2;
 export type VideoFrameVerdict = {
   n: number;
@@ -744,8 +772,8 @@ export function frameBottomEdge(v: Pick<VideoFrameVerdict, 'bottom_edge' | 'rota
   return r === 90 ? 'right' : r === 180 ? 'top' : r === 270 ? 'left' : 'bottom';
 }
 
-/** labels and gauges are read for data only: never a listing photo, never a fill-up */
-const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
+/** labels and paperwork are read for data only: never a listing photo, never a fill-up (a gauge cluster IS a photo) */
+const NON_GALLERY_ANGLES = new Set(['vin_label', 'document', 'other']);
 
 /**
  * How publishable a frame is (lower = better), so the best available frame fills each slot instead of leaving it empty:
@@ -774,16 +802,14 @@ export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[num
 /**
  * The listing photos of a video (pure and deterministic: the same verdicts always give the same photos in the same order).
  * 1. Every frame that can be a photo is ranked (frameTier: clean first, tight-lot framing fallbacks after); only VIN /
- *    label / gauge close-ups, paperwork and "no car" frames are excluded.
- * 2. The 14 fixed slots in GALLERY_SLOTS order, each with the best-ranked frame of its angle. Slot 1 is ALWAYS a front ¾
- *    (the best-ranked one, a clean full-car one first, by cover_score) whenever the video has one; front_three_quarter_alt / rear_three_quarter_alt = the opposite corner (other side of the car,
- *    or, if the AI couldn't tell the side, another corner shot at least 1.2 s away). A clean photo the dealer snapped
- *    with the shutter wins its angle over the video frames.
- * 3. Fewer than 18 photos: filled up to 18 with the next best ranked frames (cleanest first), each at least 1.2 s from every photo
- *    already picked; these extras go after all the slots.
- * 4. Order: the fixed slots in their canonical order, never re-sorted (slot 1 = the front ¾ cover whenever the
- *    video has one; a dealer's snap only competes within its own angle's slot), then the fill-up photos at the very
- *    end, best first. Max 20.
+ *    label close-ups, paperwork and "no car" frames are excluded.
+ * 2. The 16 fixed slots in GALLERY_SLOTS order (the reference grid), each with the best-ranked frame of its exact angle:
+ *    front right ¾ (cover) · front left ¾ · front · left side · rear left ¾ · rear · rear right ¾ · right side · wheel ·
+ *    gauge cluster · dashboard · trunk · front seats · rear seats straight · rear seats from the side · engine bay.
+ *    A generic corner / rear-seat answer only fills a matching slot that is still empty. A slot the video has no frame
+ *    for is left out; the others keep their order. A clean photo the dealer snapped wins its own slot only.
+ * 3. Fewer than 18 photos: filled up to 18 with the next best ranked frames, each at least 1.2 s from every photo
+ *    already picked; these extras go after slot 16, best first. Max 20.
  * Every tie is broken by frame number (ascending).
  */
 export function pickVideoGallery(
@@ -792,21 +818,19 @@ export function pickVideoGallery(
   frameTime: (n: number) => number = (n) => n,
   excludeFrames?: Set<number>,
 ) {
-  // only true non-photos are excluded; everything else is ranked (see frameTier)
+  // only true non-photos are excluded; everything else is ranked (see frameTier). Older answers get the 16-slot names.
   const pool = verdicts
+    .map((v) => ({ ...v, angle: canonicalAngle(v.angle, v.side) }))
     .filter((v) => !excludeFrames?.has(v.n) && GALLERY_ORDER.includes(v.angle) && frameTier(v) < 4)
-    .slice()
     .sort((a, b) => a.n - b.n);
   const maxSharp = Math.max(1e-6, ...pool.map((v) => sharp(v.n)));
-  // whole numbers only, so the ranking can't wobble on rounding; the tier always wins, then the cover score (corners),
-  // then the AI's quality, then the measured sharpness
+  // whole numbers only, so the ranking can't wobble on rounding; a clean dealer snap first, then the tier, then the
+  // cover score (corners), then the AI's quality, then the measured sharpness
   const score = (v: VideoFrameVerdict) => {
     const sn = Math.round((sharp(v.n) / maxSharp) * 100);
-    const corner = v.angle === 'front_three_quarter' || v.angle === 'rear_three_quarter';
     const q = Math.max(v.quality ?? 0, v.ai_quality ?? 0);
-    // a clean photo the dealer snapped on purpose beats every video frame of its angle
     const priority = isManualClean(v) ? 4_000_000 : 0;
-    return priority + (3 - frameTier(v)) * 1_000_000 + (corner ? Math.round(v.cover_score ?? 0) * 1000 : 0) + q * 200 + sn;
+    return priority + (3 - frameTier(v)) * 1_000_000 + (CORNERS.includes(v.angle) ? Math.round(v.cover_score ?? 0) * 1000 : 0) + q * 200 + sn;
   };
   const rank = (a: VideoFrameVerdict, b: VideoFrameVerdict) => score(b) - score(a) || a.n - b.n;
   const byAngle = new Map<string, VideoFrameVerdict[]>();
@@ -815,42 +839,25 @@ export function pickVideoGallery(
 
   const used = new Set<number>();
   const far = (v: VideoFrameVerdict, from: VideoFrameVerdict[]) => from.every((p) => Math.abs(frameTime(v.n) - frameTime(p.n)) >= MIN_GAP_S);
-  const opposite = (best: VideoFrameVerdict, list: VideoFrameVerdict[]) => {
-    const rest = list.filter((v) => v.n !== best.n && far(v, [best]));
-    const other = best.side === 'driver' ? 'passenger' : best.side === 'passenger' ? 'driver' : null;
-    if (other) {
-      // the other side of the car, clean first; a clean shot of an unknown side beats a cut-off one of the other side
-      const clean = (v: VideoFrameVerdict) => frameTier(v) <= 1;
-      const unknown = (v: VideoFrameVerdict) => v.side === 'unknown' || !v.side;
-      return (
-        rest.find((v) => v.side === other && clean(v)) ||
-        rest.find((v) => unknown(v) && clean(v)) ||
-        rest.find((v) => v.side === other) ||
-        rest.find(unknown) ||
-        null
-      );
-    }
-    return rest.find((v) => v.side !== best.side || !best.side || best.side === 'unknown') || null;
-  };
   const filled = new Map<string, VideoFrameVerdict>();
+  // slots 1 → 16 in order; a missing angle just leaves its slot out (the others keep their order)
   for (const slot of GALLERY_SLOTS) {
-    const base = slot.endsWith('_alt') ? slot.slice(0, -4) : slot;
-    const list = byAngle.get(base) || [];
-    let v: VideoFrameVerdict | null = null;
-    if (slot.endsWith('_alt')) {
-      const first = filled.get(base);
-      v = first ? opposite(first, list) : null;
-    } else v = list[0] || null;
-    if (v && !used.has(v.n)) {
+    let v = (byAngle.get(slot) || []).find((x) => !used.has(x.n)) || null;
+    const generic = SLOT_FALLBACK[slot];
+    if (!v && generic) {
+      const partner = filled.get(SLOT_PAIR[slot]);
+      v = (byAngle.get(generic) || []).find((x) => !used.has(x.n) && (!partner || far(x, [partner]))) || null;
+    }
+    if (v) {
       filled.set(slot, v);
       used.add(v.n);
     }
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
-  // slots 1–14 stay exactly in the canonical dealership order above, whatever their confidence (a front ¾, if the
-  // video has one, is always #1: nothing is re-sorted ahead of it). Only the extra photos that fill up to the
-  // minimum come after them, best first, so weaker or tight-lot shots end up at the very end.
+  // slots 1–16 stay exactly in the reference order above, whatever their confidence (the front right ¾, if the video
+  // has one, is always #1: nothing is re-sorted ahead of it). Only the extra photos that fill up to the minimum come
+  // after slot 16, best first, so weaker or tight-lot shots end up at the very end.
   const extras: GalleryPick[] = [];
   if (picked.length < GALLERY_MIN) {
     const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
@@ -863,7 +870,11 @@ export function pickVideoGallery(
     }
   }
   extras.sort((a, b) => score(b) - score(a) || a.n - b.n);
-  return { picked: [...picked, ...extras].slice(0, GALLERY_MAX), missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
+  return {
+    picked: [...picked, ...extras].slice(0, GALLERY_MAX),
+    // outside angles the video had no photo of (the filming tip)
+    missing: GALLERY_SLOTS.slice(0, 8).filter((sl) => !filled.has(sl)),
+  };
 }
 
 /** a dealer's own shutter photo that is clean enough to win its angle (not a label, not cut off / blurry / dark) */

@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
   VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
@@ -764,7 +764,7 @@ export default function AiAddVehiclePage() {
     const fr: { n: number; angle: string; quality: number }[] = a.frames || [];
     const byAngle = (g: string) => fr.filter((x) => x.angle === g).sort((p, q) => q.quality - p.quality).map((x) => x.n);
     const vinN = [...new Set([...(a.vin_frames || []), ...byAngle('vin_label'), ...byAngle('document')])].slice(0, 2);
-    const odoN = [...new Set([...(a.odometer_frames || []), ...byAngle('odometer'), ...byAngle('dashboard')])].slice(0, 2);
+    const odoN = [...new Set([...(a.odometer_frames || []), ...byAngle('instrument_cluster'), ...byAngle('odometer'), ...byAngle('dashboard_wide'), ...byAngle('dashboard')])].slice(0, 2);
     const imgs: { kind: string; data: string }[] = [];
     for (const n of vinN) {
       const f = v.frames[n - 1];
@@ -794,7 +794,7 @@ export default function AiAddVehiclePage() {
     // never a photo: frames kept only so the AI could read the VIN, and frames listed as showing a VIN sticker that the AI
     // filed under a door / cabin / bay angle (a door-jamb sticker). Labels, gauges and paperwork are excluded by frameTier.
     // (vin_frames / odometer_frames themselves mean "visible somewhere": a dashboard or front ¾ shot is still a photo.)
-    const stickerSpots = new Set(['interior_front', 'interior_rear', 'engine', 'trunk', 'wheels']);
+    const stickerSpots = new Set(['front_seats', 'interior_front', 'rear_seats_straight', 'rear_seats_side_angle', 'interior_rear', 'engine', 'trunk', 'wheels']);
     const exclude = new Set<number>([
       ...v.frames.flatMap((f, i) => (f.soft ? [i + 1] : [])),
       ...((aiRef.current.vin_frames || []) as number[]).filter((n) => stickerSpots.has(verdicts.find((x) => x.n === n)?.angle || '')),
@@ -878,7 +878,9 @@ export default function AiAddVehiclePage() {
     vMissing.current = g.missing;
     const final = g.picked.filter((x) => ready.has(x.n)).map((x) => ready.get(x.n)!);
     // the cover is a front ¾ whenever there is one (never a straight-on front)
-    const hero = final.findIndex((s) => s.x.angle === 'front_three_quarter');
+    // front right ¾ first, then front left ¾, then a front ¾ of unknown side
+    const heroAngle = FRONT_CORNERS.find((a) => final.some((s) => s.x.angle === a));
+    const hero = heroAngle ? final.findIndex((s) => s.x.angle === heroAngle) : -1;
     if (hero > 0) final.unshift(...final.splice(hero, 1));
     const out: Photo[] = final.map((s) => ({
       id: nextPhotoId(),
