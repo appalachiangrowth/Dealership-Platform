@@ -173,7 +173,8 @@ RULES
   n = frame number.
   angle = what the frame mainly shows: front_three_quarter (front corner: the front AND one side visible — hero cover shot), front (straight-on front), side_passenger (full or near-full passenger/right side profile), rear_three_quarter (rear corner: the back AND one side visible), rear (straight-on back), side_driver (full or near-full driver/left side profile), dashboard (steering wheel, instrument cluster, and/or center infotainment screen), interior_front (front cabin: driver & passenger seats), interior_rear (rear bench / back seats), wheels (clean alloy wheel / tire shot), engine_or_trunk (open trunk / cargo area or open engine bay), odometer (close-up of mileage digits on the instrument cluster), vin_label (close-up of VIN sticker or plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a transition blur).
   full_vehicle = true if the main exterior body of the car is well-composed in frame (including near-full shots where a tire edge, mirror, or bumper tip is near the frame border). false only if half the car or a major end is missing, or for close-ups and interior shots.
-  reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (half the car or a major section is missing — do NOT reject good 3/4 or side shots just because a tire edge or mirror touches the border), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine_or_trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
+  rotation_needed = 0 if the vehicle/scene is upright (wheels at bottom, roof at top), or 90, 180, or 270 (clockwise degrees needed to make it upright if the frame is sideways or upside-down). If a frame is sideways by 90 or 270 degrees, set rotation_needed accordingly and judge its framing/usability as it will look once rotated upright (do not reject solely for 90/270 orientation).
+  reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (half the car or a major section is missing — do NOT reject good 3/4 or side shots just because a tire edge or mirror touches the border), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine_or_trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted horizon after accounting for 90/180/270 rotation), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
   quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed; 3-4 = good, usable dealership photo). A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
@@ -182,7 +183,7 @@ RULES
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
 export const VIDEO_SHAPE =
-  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine_or_trunk|odometer|vin_label|document|other","full_vehicle":true,"reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
+  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine_or_trunk|odometer|vin_label|document|other","full_vehicle":true,"rotation_needed":0,"reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
 
 export const CLOSEUP_PROMPT = `Read these close-ups from a car walkaround video very carefully.
 - VIN: the 17-character Vehicle Identification Number on a sticker or plate (it never contains I, O or Q; confusable: 0/D, 1/7, 5/S, 8/B, 2/Z). Copy it character by character. If unsure about a character, give up to 3 full alternatives in candidates.
@@ -272,11 +273,12 @@ const LEGACY_ANGLE: Record<string, string> = {
 };
 const yes = (v: unknown) => v === true || v === 'true' || v === 1;
 
-export type VideoFrame = { n: number; angle: string; quality: number; full_vehicle: boolean; reject: string; usable: boolean };
+export type VideoFrame = { n: number; angle: string; quality: number; full_vehicle: boolean; rotation_needed: 0 | 90 | 180 | 270; reject: string; usable: boolean };
 
 /**
  * Normalizes AI frame verdicts: keeps crisp, well-composed exterior and interior shots usable (even if a tire edge
- * or mirror is near the border), caps rejected frames at quality 2, and excludes VIN/odometer/document frames from gallery.
+ * or mirror is near the border), preserves rotation_needed (0/90/180/270), caps rejected frames at quality 2,
+ * and excludes VIN/odometer/document frames from gallery.
  */
 export function normVideoFrames(input: any, max: number): VideoFrame[] {
   const out = new Map<number, VideoFrame>();
@@ -288,12 +290,14 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     const angle = VIDEO_ANGLES.includes(a) ? a : LEGACY_ANGLE[a] || 'other';
     let quality = Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3)));
     const full = yes(x.full_vehicle);
+    const rotRaw = Math.trunc(Number(x.rotation_needed) || 0);
+    const rotation_needed: 0 | 90 | 180 | 270 = rotRaw === 90 || rotRaw === 180 || rotRaw === 270 ? rotRaw : 0;
     let reject = REJECTS.includes(String(x.reject)) ? String(x.reject) : 'none';
     if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !full && quality <= 2) reject = 'cut_off';
     if (reject === 'none' && angle === 'other') reject = 'not_vehicle';
     if (reject !== 'none') quality = Math.min(quality, 2);
     const usable = reject === 'none' && quality >= 3 && GALLERY_ANGLES.includes(angle);
-    out.set(n, { n, angle, quality, full_vehicle: full, reject, usable });
+    out.set(n, { n, angle, quality, full_vehicle: full, rotation_needed, reject, usable });
   }
   return [...out.values()];
 }

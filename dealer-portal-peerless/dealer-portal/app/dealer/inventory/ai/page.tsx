@@ -724,7 +724,8 @@ export default function AiAddVehiclePage() {
     for (const x of picked) {
       vstep('photos', 'run', `Choosing the best photos (${++k} of ${picked.length})`);
       const f = v.frames[x.n - 1];
-      const blob = f.blob || (await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true)).blob;
+      const rot = x.rotation_needed || 0;
+      const blob = rot !== 0 || !f.blob ? (await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true, rot)).blob : f.blob;
       out.push({ id: nextPhotoId(), url: URL.createObjectURL(blob), file: blob, data: f.data, t: f.t, angle: x.angle, quality: x.quality });
     }
     manualOrder.current = false;
@@ -751,6 +752,14 @@ export default function AiAddVehiclePage() {
       vstep('frames', 'run');
       vid.current = await extractFrames(file, (pct) => vstep('frames', 'run', `Looking through your video (${pct}%)`));
       const v = vid.current;
+      const portraitNote: Note | null = v.isPortrait
+        ? {
+            kind: 'warn',
+            icon: '📱',
+            html: 'Tip: This video was recorded vertically. For best full-car horizontal photos, record with your phone held sideways (Landscape).',
+          }
+        : null;
+      if (portraitNote) setVNotes([portraitNote]);
       const left = [v.stats.blurry && `${v.stats.blurry} blurry`, v.stats.exposure && `${v.stats.exposure} too dark or bright`, v.stats.duplicate && `${v.stats.duplicate} repeats`].filter(Boolean);
       vstep('frames', 'ok', `Checked ${v.cands.length} moments of your ${Math.round(v.dur)} s video and kept the ${v.frames.length} sharpest for AI${left.length ? ` (left out: ${left.join(', ')})` : ''}`);
       vstep('audio', 'run');
@@ -822,6 +831,7 @@ export default function AiAddVehiclePage() {
           ),
         },
       ];
+      if (portraitNote) notes.push(portraitNote);
       if (vinWarn) notes.push({ kind: 'warn', icon: '⚠', html: vinWarn });
       if (!odo) notes.push({ kind: 'warn', icon: '⚠', html: 'Mileage not read from the video. Please enter it.' });
       if (vMissing.current.length)

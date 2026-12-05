@@ -99,6 +99,9 @@ export type Vid = {
   el: HTMLVideoElement;
   url: string;
   dur: number;
+  videoWidth: number;
+  videoHeight: number;
+  isPortrait: boolean;
   frames: VidFrame[];
   cands: VidCand[];
   stats: { sampled: number; blurry: number; exposure: number; duplicate: number };
@@ -144,6 +147,65 @@ export function grab(el: HTMLVideoElement, maxSide: number) {
   c.height = Math.round(el.videoHeight * sc);
   c.getContext('2d')!.drawImage(el, 0, 0, c.width, c.height);
   return c;
+}
+
+export type RotationDeg = 0 | 90 | 180 | 270;
+
+/**
+ * Captures a video frame rotated upright (`rotateDeg`) and guaranteed to be horizontal (landscape, `width > height`).
+ * If the upright frame is portrait (`height >= width`), frames it cleanly in a 4:3 landscape canvas with a subtle
+ * blurred background fill so there are no harsh black pillarbox bars.
+ */
+export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: RotationDeg = 0): HTMLCanvasElement {
+  const sw = el.videoWidth || 1280;
+  const sh = el.videoHeight || 720;
+  const swap = rotateDeg === 90 || rotateDeg === 270;
+  const rawW = swap ? sh : sw;
+  const rawH = swap ? sw : sh;
+  const sc = Math.min(1, maxSide / Math.max(rawW, rawH));
+  const uw = Math.max(1, Math.round(rawW * sc));
+  const uh = Math.max(1, Math.round(rawH * sc));
+
+  const upright = document.createElement('canvas');
+  upright.width = uw;
+  upright.height = uh;
+  const uctx = upright.getContext('2d')!;
+  if (rotateDeg !== 0) {
+    uctx.translate(uw / 2, uh / 2);
+    uctx.rotate((rotateDeg * Math.PI) / 180);
+    const dw = swap ? uh : uw;
+    const dh = swap ? uw : uh;
+    uctx.drawImage(el, -dw / 2, -dh / 2, dw, dh);
+  } else {
+    uctx.drawImage(el, 0, 0, uw, uh);
+  }
+
+  // Already horizontal (landscape)
+  if (uw > uh) return upright;
+
+  // Portrait or square source: frame into a standard 4:3 horizontal dealership canvas
+  const outW = Math.min(maxSide, Math.max(1200, Math.round((uh * 4) / 3)));
+  const outH = Math.round((outW * 3) / 4);
+  const out = document.createElement('canvas');
+  out.width = outW;
+  out.height = outH;
+  const ctx = out.getContext('2d')!;
+
+  // Subtle blurred cover-fit background (no harsh black pillarbox bars)
+  ctx.save();
+  ctx.filter = 'blur(24px) brightness(0.72)';
+  const coverSc = Math.max(outW / uw, outH / uh) * 1.08;
+  const bgW = uw * coverSc;
+  const bgH = uh * coverSc;
+  ctx.drawImage(upright, (outW - bgW) / 2, (outH - bgH) / 2, bgW, bgH);
+  ctx.restore();
+
+  // Centered upright vehicle
+  const fitSc = Math.min(outW / uw, outH / uh);
+  const fgW = Math.round(uw * fitSc);
+  const fgH = Math.round(uh * fitSc);
+  ctx.drawImage(upright, Math.round((outW - fgW) / 2), Math.round((outH - fgH) / 2), fgW, fgH);
+  return out;
 }
 
 /** size of the small signature used to spot near-identical moments */
@@ -341,7 +403,7 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   const nudge = Math.min(0.2, avgStep / 3);
   for (let k = 0; k < keep.length; k++) {
     const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-nudge, 0, nudge], seen[keep[k]].sn);
-    const big = grab(el, FULL_SIDE);
+    const big = grabLandscape(el, FULL_SIDE, 0);
     const blob = await new Promise<Blob | null>((r) => big.toBlob((b) => r(b), 'image/jpeg', FULL_Q));
     frames.push({ t: best.t, sc: best.sc, blob, data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
     onProgress(70 + Math.round(((k + 1) / keep.length) * 30));
@@ -351,6 +413,9 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
     el,
     url,
     dur,
+    videoWidth: el.videoWidth || 0,
+    videoHeight: el.videoHeight || 0,
+    isPortrait: (el.videoHeight || 0) > (el.videoWidth || 0),
     frames,
     cands: seen.map((x, i) => ({ t: x.t, sc: x.sn, luma: x.luma, drop: drop[i] })),
     stats: { sampled: nc, blurry: count('blurry'), exposure: count('dark') + count('bright'), duplicate: count('duplicate') },
@@ -369,10 +434,17 @@ export async function sharpestAt(vid: Pick<Vid, 'el' | 'dur'>, t: number, span: 
   await seek(vid.el, best!.t);
   return best!;
 }
-export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: number, q: number, quick = false) {
+export async function bigFrame(
+  vid: Pick<Vid, 'el' | 'dur'>,
+  t: number,
+  side: number,
+  q: number,
+  quick = false,
+  rotateDeg: RotationDeg = 0,
+) {
   if (quick) await seek(vid.el, t);
   else await sharpestAt(vid, t, [-0.25, 0, 0.25]);
-  const c = grab(vid.el, side);
+  const c = grabLandscape(vid.el, side, rotateDeg);
   const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', q));
   return { blob, data: c.toDataURL('image/jpeg', q).split(',')[1] };
 }
@@ -402,7 +474,15 @@ const MULTI_ANGLE_ALLOW = new Set([
   'interior_front',
   'engine_or_trunk',
 ]);
-export type VideoFrameVerdict = { n: number; angle: string; quality: number; usable?: boolean; reject?: string; full_vehicle?: boolean };
+export type VideoFrameVerdict = {
+  n: number;
+  angle: string;
+  quality: number;
+  usable?: boolean;
+  reject?: string;
+  full_vehicle?: boolean;
+  rotation_needed?: RotationDeg;
+};
 
 /**
  * Selects a dealership-grade gallery (up to 15 photos) in standard listing order:
