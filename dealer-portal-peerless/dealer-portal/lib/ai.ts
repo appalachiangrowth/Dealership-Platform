@@ -35,7 +35,7 @@ export type Photo = {
 
 export const ANGLE_ORDER = [
   'front_three_quarter', 'front_left', 'front', 'front_right', 'side_passenger', 'right', 'rear_three_quarter', 'rear_right', 'rear', 'rear_left', 'side_driver', 'left',
-  'dashboard', 'console', 'interior_front', 'front_seats', 'interior_rear', 'rear_seats', 'wheels', 'wheel', 'engine_or_trunk', 'trunk', 'engine', 'odometer',
+  'dashboard', 'console', 'interior_front', 'front_seats', 'interior_rear', 'rear_seats', 'engine', 'trunk', 'engine_or_trunk', 'wheels', 'wheel', 'odometer',
   'detail', 'damage', 'other', 'document', 'vin_label',
 ];
 export const ANGLE_LABEL: Record<string, string> = {
@@ -79,7 +79,7 @@ export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
   const sorted = list.slice().sort((a, b) => rank(a) - rank(b) || (b.quality || 0) - (a.quality || 0));
   let cover = coverId != null ? sorted.find((p) => p.id === coverId) || null : null;
   if (!cover || (cover.quality || 3) < 3) {
-    const bonus: Record<string, number> = { front_three_quarter: 0.6, front_left: 0.6, front_right: 0.5, front: 0 };
+    const bonus: Record<string, number> = { front_three_quarter: 0.6, front_left: 0.6, front_right: 0.5, front: 0.2, side_passenger: 0, side_driver: 0 };
     const sc = (p: Photo) => (p.quality || 3) + (bonus[p.angle || ''] || 0);
     const cands = sorted.filter((p) => (p.angle || '') in bonus).sort((a, b) => sc(b) - sc(a));
     cover = cands[0] || cover;
@@ -468,20 +468,13 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   });
   const dur = el.duration;
   if (!Number.isFinite(dur) || dur < 3) throw new Error('The video is too short. Film at least 30 seconds around the car.');
-  const nc = Math.max(45, Math.min(64, Math.round(dur * 1.3))); // 45–64 candidate timestamps
+  const nc = Math.max(45, Math.min(64, Math.round(dur * 1.3))); // 45–64 deterministic candidate timestamps
   const want = Math.min(nc, Math.max(26, Math.min(32, Math.round(dur / 1.8)))); // up to 32 frames sent to AI
-  const startT = 0.3;
-  const endT = Math.max(startT + 0.5, dur - 0.2);
-  const midT = startT + (endT - startT) * 0.5;
-  const firstCount = Math.round(nc * 0.4);
-  const secondCount = nc - firstCount;
+  const startT = dur > 2 ? 0.5 : 0.2;
+  const endT = Math.max(startT + 0.5, dur - (dur > 2 ? 0.5 : 0.2));
   const times: number[] = [];
-  for (let i = 0; i < firstCount; i++) {
-    const frac = firstCount > 1 ? i / (firstCount - 1) : 0;
-    times.push(startT + (midT - startT) * frac);
-  }
-  for (let i = 1; i <= secondCount; i++) {
-    times.push(midT + ((endT - midT) * i) / secondCount);
+  for (let i = 0; i < nc; i++) {
+    times.push(startT + ((endT - startT) * i) / Math.max(1, nc - 1));
   }
   const seen: (FrameStats & { t: number })[] = [];
   for (let i = 0; i < times.length; i++) {
@@ -543,7 +536,7 @@ export async function bigFrame(
 }
 
 /* ---------- walkaround video: the listing photos ---------- */
-/** listing angles, in dealership order: hero front ¾ → exterior walk-around → dashboard → interior → wheels → engine → trunk */
+/** listing angles, in deterministic dealership order: hero front ¾ → exterior walk-around → dashboard → interior → engine → trunk → wheels */
 export const GALLERY_ORDER = [
   'front_three_quarter',
   'front',
@@ -554,13 +547,12 @@ export const GALLERY_ORDER = [
   'dashboard',
   'interior_front',
   'interior_rear',
-  'wheels',
   'engine',
   'trunk',
+  'wheels',
 ];
 export const EXTERIOR_ANGLES = GALLERY_ORDER.slice(0, 6);
 const MULTI_ANGLE_ALLOW = new Set([
-  'front_three_quarter',
   'side_passenger',
   'rear_three_quarter',
   'side_driver',
@@ -569,21 +561,54 @@ const MULTI_ANGLE_ALLOW = new Set([
   'engine',
   'trunk',
 ]);
+export type VideoOrientation = 'upright' | 'upside_down' | 'tilted_left' | 'tilted_right';
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
   quality: number;
   usable?: boolean;
   reject?: string;
+  is_full_view?: boolean;
   full_vehicle?: boolean;
+  current_orientation?: VideoOrientation;
   rotation_needed?: RotationDeg;
 };
 
+const ORI_ROT: Record<VideoOrientation, RotationDeg> = {
+  upright: 0,
+  upside_down: 180,
+  tilted_left: 90,
+  tilted_right: 270,
+};
+
+/** Resolves a frame's clockwise rotation from current_orientation or rotation_needed. */
+export function frameRotation(v: Pick<VideoFrameVerdict, 'current_orientation' | 'rotation_needed'>): RotationDeg {
+  if (v.current_orientation && v.current_orientation in ORI_ROT) return ORI_ROT[v.current_orientation];
+  const r = v.rotation_needed;
+  return r === 90 || r === 180 || r === 270 ? r : 0;
+}
+
 /**
- * Selects a dealership-grade gallery (up to 15 photos) in standard listing order:
- * front_three_quarter first → exterior walk-around → dashboard → interior_front → interior_rear → wheels → engine_or_trunk.
- * Keeps the best usable frame per angle, plus up to one distinct secondary frame for multi-view angles
- * when well-spaced in the video. VIN / odometer / paperwork frames remain excluded from the public gallery.
+ * Video-level orientation consensus lock: if >= 50% of exterior frames in the walk-around video share
+ * an inverted/sideways orientation (e.g., phone held upside-down in landscape), returns that rotation
+ * so ALL frames (including tight interior/dashboard/engine shots) are corrected consistently.
+ */
+export function resolveVideoConsensusRotation(verdicts: VideoFrameVerdict[]): RotationDeg {
+  const ext = verdicts.filter((v) => EXTERIOR_ANGLES.includes(v.angle));
+  if (!ext.length) return 0;
+  const counts: Record<RotationDeg, number> = { 0: 0, 90: 0, 180: 0, 270: 0 };
+  for (const v of ext) counts[frameRotation(v)]++;
+  const half = ext.length / 2;
+  if (counts[180] >= half) return 180;
+  if (counts[90] >= half) return 90;
+  if (counts[270] >= half) return 270;
+  return 0;
+}
+
+/**
+ * Selects a deterministic dealership-grade gallery (up to 15 photos) in standardized order:
+ * front_three_quarter (full-car hero cover) → exterior → dashboard → interior_front → interior_rear → engine → trunk → wheels.
+ * Hard-rejects partial exterior crops (is_full_view === false) and VIN/odometer/document frames.
  */
 const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
 
@@ -593,16 +618,27 @@ export function pickVideoGallery(
   frameTime?: (n: number) => number,
   excludeFrames?: Set<number>,
 ) {
+  const maxSharp = Math.max(1e-6, ...verdicts.map((v) => sharp(v.n)));
   const byAngle = new Map<string, VideoFrameVerdict[]>();
   for (const v of verdicts) {
     if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle)) continue;
     if (!v.usable || !GALLERY_ORDER.includes(v.angle)) continue;
+    const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
+    if (EXTERIOR_ANGLES.includes(v.angle) && isFull === false) continue;
     const list = byAngle.get(v.angle) || [];
     list.push(v);
     byAngle.set(v.angle, list);
   }
+  const score = (v: VideoFrameVerdict) => {
+    const sn = sharp(v.n) / maxSharp;
+    const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
+    if (v.angle === 'front_three_quarter') {
+      return (isFull !== false ? 50 : 0) + sn * 30 + (v.quality / 5) * 20;
+    }
+    return v.quality * 100 + sn * 25 + (isFull ? 10 : 0);
+  };
   for (const list of byAngle.values()) {
-    list.sort((a, b) => b.quality - a.quality || sharp(b.n) - sharp(a.n));
+    list.sort((a, b) => score(b) - score(a) || a.n - b.n);
   }
   const picked: VideoFrameVerdict[] = [];
   const primaryOnly: VideoFrameVerdict[] = [];

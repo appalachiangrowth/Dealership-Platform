@@ -171,16 +171,18 @@ RULES
 - Do NOT report the interior colour or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
 - frames: one entry for EVERY frame. Judge each frame as a photo a car dealership would publish in its inventory listing, aiming to capture a complete 8–15 photo dealership gallery (all exterior angles + dashboard + front & rear interior + wheels/trunk/engine).
   n = frame number.
-  GRAVITY / ORIENTATION CHECK (MANDATORY FOR EVERY FRAME): Look carefully at the image as shown:
-    - Exterior shots: ground/asphalt/tires MUST be at the BOTTOM (rotation_needed: 0). If ground/tires are at the TOP and sky/roof is at the BOTTOM → MUST return rotation_needed: 180. If ground/tires are on the LEFT edge → return rotation_needed: 90 (clockwise). If ground/tires are on the RIGHT edge → return rotation_needed: 270 (clockwise).
-    - Interior / Dashboard / Engine / Trunk shots: steering wheel, seats, dashboard, bumper lip, and radiator/grille edge MUST be upright (rotation_needed: 0), never upside-down (180) or sideways (90/270).
-    - Always include rotation_needed (0, 90, 180, or 270) on EVERY frame. If a frame is rotated 90/180/270, judge its angle and usability as it will look once rotated upright (do not reject solely for orientation).
-  angle = what the frame mainly shows: front_three_quarter (front corner: the front AND one side visible — hero cover shot), front (straight-on front), side_passenger (full or near-full passenger/right side profile), rear_three_quarter (rear corner: the back AND one side visible), rear (straight-on back), side_driver (full or near-full driver/left side profile), dashboard (steering wheel, instrument cluster, and/or center infotainment screen), interior_front (front cabin: driver & passenger seats), interior_rear (rear bench / back seats), wheels (clean alloy wheel / tire shot), engine (open hood / engine bay / motor compartment — separate from trunk), trunk (open trunk / rear cargo hatch area — separate from engine), odometer (close-up of mileage digits on the instrument cluster), vin_label (close-up of a VIN sticker, door-jamb barcode label, or windshield VIN plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a transition blur).
+  CURRENT_ORIENTATION (MANDATORY FOR EVERY FRAME): Classify how the image is currently oriented as shown:
+    - "upright": ground/tires/floor mat are at the BOTTOM and sky/roof/ceiling are at the TOP. (For interior/dashboard/engine/trunk: steering wheel, seats, bumper lip, and radiator are right-side up.)
+    - "upside_down": ground/tires/floor mat are at the TOP and sky/roof/ceiling/windshield are at the BOTTOM.
+    - "tilted_left": ground/floor is on the LEFT edge and roof/sky is on the RIGHT edge (needs 90° clockwise rotation).
+    - "tilted_right": ground/floor is on the RIGHT edge and roof/sky is on the LEFT edge (needs 270° clockwise rotation).
+    If a frame is upside_down, tilted_left, or tilted_right, judge its angle, is_full_view, and usability as it will look once rotated upright (do not reject solely for orientation).
+  angle = what the frame mainly shows: front_three_quarter (front corner: entire front grille/headlights AND full side profile at ~35-45° — hero cover shot), front (straight-on full front), side_passenger (full passenger/right side profile), rear_three_quarter (full rear corner: back AND one side visible), rear (straight-on full rear), side_driver (full driver/left side profile), dashboard (steering wheel, instrument cluster, and/or center infotainment screen), interior_front (front cabin: driver & passenger seats), interior_rear (rear bench / back seats), wheels (clean alloy wheel / tire close-up), engine (open hood / engine bay / motor compartment — separate from trunk), trunk (open trunk / rear cargo hatch area — separate from engine), odometer (close-up of mileage digits on the instrument cluster), vin_label (close-up of a VIN sticker, door-jamb barcode label, or windshield VIN plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a transition blur).
   IMPORTANT:
     - If any frame shows an open hood / engine bay, classify it as engine (separate from trunk for the rear cargo area). Always include the sharpest engine frame and sharpest trunk frame when present.
     - Any close-up of a door-jamb VIN sticker, barcode label, or windshield VIN plate MUST be labeled vin_label (never interior_front, dashboard, or front_three_quarter). Any close-up of the odometer digits MUST be labeled odometer.
-  full_vehicle = true if the main exterior body of the car is well-composed in frame (including near-full shots where a tire edge, mirror, or bumper tip is near the frame border). false only if half the car or a major end is missing, or for close-ups and interior shots.
-  reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (half the car or a major section is missing — do NOT reject good 3/4 or side shots just because a tire edge or mirror touches the border), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine/trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted horizon after accounting for 90/180/270 rotation), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
+  is_full_view = true ONLY if the full vehicle (or full front/rear face) is clearly visible in frame with comfortable margin around bumpers, roof, and tires — NEVER true for partial crops (e.g., just a bumper + single wheel + asphalt, half-door crop, or >30% of the car cut off). Set false for close-ups (wheels, interior, dashboard, engine, trunk, odometer, vin_label) and partial exterior crops.
+  reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (partial exterior crop where major body sections/roof/bumpers are cut off — any exterior shot with is_full_view=false MUST be rejected as cut_off), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine/trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted horizon after accounting for upright/upside_down/tilted_left/tilted_right), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
   quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed; 3-4 = good, usable dealership photo). A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
@@ -189,7 +191,7 @@ RULES
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
 export const VIDEO_SHAPE =
-  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine|trunk|odometer|vin_label|document|other","full_vehicle":true,"rotation_needed":0,"reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
+  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine|trunk|odometer|vin_label|document|other","is_full_view":true,"current_orientation":"upright|upside_down|tilted_left|tilted_right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
 
 export const CLOSEUP_PROMPT = `Read these close-ups from a car walkaround video very carefully.
 - VIN: the 17-character Vehicle Identification Number on a sticker or plate (it never contains I, O or Q; confusable: 0/D, 1/7, 5/S, 8/B, 2/Z). Copy it character by character. If unsure about a character, give up to 3 full alternatives in candidates.
@@ -279,12 +281,30 @@ const LEGACY_ANGLE: Record<string, string> = {
 };
 const yes = (v: unknown) => v === true || v === 'true' || v === 1;
 
-export type VideoFrame = { n: number; angle: string; quality: number; full_vehicle: boolean; rotation_needed: 0 | 90 | 180 | 270; reject: string; usable: boolean };
+export type VideoOrientation = 'upright' | 'upside_down' | 'tilted_left' | 'tilted_right';
+export type VideoFrame = {
+  n: number;
+  angle: string;
+  quality: number;
+  is_full_view: boolean;
+  full_vehicle: boolean;
+  current_orientation: VideoOrientation;
+  rotation_needed: 0 | 90 | 180 | 270;
+  reject: string;
+  usable: boolean;
+};
+
+const ORIENTATION_TO_ROT: Record<VideoOrientation, 0 | 90 | 180 | 270> = {
+  upright: 0,
+  upside_down: 180,
+  tilted_left: 90,
+  tilted_right: 270,
+};
 
 /**
- * Normalizes AI frame verdicts: keeps crisp, well-composed exterior and interior shots usable (even if a tire edge
- * or mirror is near the border), preserves rotation_needed (0/90/180/270), caps rejected frames at quality 2,
- * and excludes VIN/odometer/document frames from gallery.
+ * Normalizes AI frame verdicts: hard-rejects partial/cropped exterior frames (is_full_view === false),
+ * maps explicit current_orientation (upright | upside_down | tilted_left | tilted_right) to exact clockwise
+ * rotation_needed (0 | 180 | 90 | 270), caps rejected frames at quality 2, and excludes VIN/odometer/document frames.
  */
 export function normVideoFrames(input: any, max: number): VideoFrame[] {
   const out = new Map<number, VideoFrame>();
@@ -295,16 +315,26 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     const a = String(x.angle ?? '');
     const angle = VIDEO_ANGLES.includes(a) ? a : LEGACY_ANGLE[a] || 'other';
     let quality = Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3)));
-    const full = yes(x.full_vehicle);
-    const rotRaw = Math.trunc(Number(x.rotation_needed) || 0);
-    const rotation_needed: 0 | 90 | 180 | 270 = rotRaw === 90 || rotRaw === 180 || rotRaw === 270 ? rotRaw : 0;
+    const is_full_view = x.is_full_view !== undefined ? yes(x.is_full_view) : yes(x.full_vehicle);
+    const oriRaw = String(x.current_orientation ?? '').toLowerCase();
+    const current_orientation: VideoOrientation =
+      oriRaw === 'upside_down' || oriRaw === 'tilted_left' || oriRaw === 'tilted_right' || oriRaw === 'upright'
+        ? (oriRaw as VideoOrientation)
+        : Math.trunc(Number(x.rotation_needed)) === 180
+          ? 'upside_down'
+          : Math.trunc(Number(x.rotation_needed)) === 90
+            ? 'tilted_left'
+            : Math.trunc(Number(x.rotation_needed)) === 270
+              ? 'tilted_right'
+              : 'upright';
+    const rotation_needed = ORIENTATION_TO_ROT[current_orientation];
     let reject = REJECTS.includes(String(x.reject)) ? String(x.reject) : 'none';
-    if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !full && quality <= 2) reject = 'cut_off';
+    if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !is_full_view) reject = 'cut_off';
     if (reject === 'none' && angle === 'other') reject = 'not_vehicle';
     if (reject !== 'none') quality = Math.min(quality, 2);
     const NON_GALLERY = new Set(['vin_label', 'odometer', 'document', 'other']);
     const usable = !NON_GALLERY.has(angle) && reject === 'none' && quality >= 3 && GALLERY_ANGLES.includes(angle);
-    out.set(n, { n, angle, quality, full_vehicle: full, rotation_needed, reject, usable });
+    out.set(n, { n, angle, quality, is_full_view, full_vehicle: is_full_view, current_orientation, rotation_needed, reject, usable });
   }
   return [...out.values()];
 }

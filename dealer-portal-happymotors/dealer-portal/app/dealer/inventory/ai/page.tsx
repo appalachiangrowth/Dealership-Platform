@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, EXTERIOR_ANGLES, extractAudio, extractFrames, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, rotateImageSource, shrink, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, EXTERIOR_ANGLES, extractAudio, extractFrames, frameRotation, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, resolveVideoConsensusRotation, rotateImageSource, shrink, Vid,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
 
@@ -774,13 +774,16 @@ export default function AiAddVehiclePage() {
       exclude,
     );
     vMissing.current = missing;
+    const consensusRot = resolveVideoConsensusRotation(verdicts);
     const out: Photo[] = [];
     let k = 0;
     for (const x of picked) {
       vstep('photos', 'run', `Choosing the best photos (${++k} of ${picked.length})`);
       const f = v.frames[x.n - 1];
-      const rot = x.rotation_needed || 0;
-      const cap = await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true, rot, EXTERIOR_ANGLES.includes(x.angle));
+      const frameRot = frameRotation(x);
+      const appliedRot = consensusRot !== 0 ? consensusRot : frameRot;
+      console.log(`[VideoAI] frame #${x.n} angle=${x.angle} orientation=${x.current_orientation || 'unknown'} appliedRot=${appliedRot}`);
+      const cap = await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true, appliedRot, EXTERIOR_ANGLES.includes(x.angle));
       out.push({ id: nextPhotoId(), url: URL.createObjectURL(cap.blob), file: cap.blob, data: cap.data, t: f.t, angle: x.angle, quality: x.quality });
     }
     manualOrder.current = false;
