@@ -150,53 +150,63 @@ export function grab(el: HTMLVideoElement, maxSide: number) {
 }
 
 export type RotationDeg = 0 | 90 | 180 | 270;
+/** where the true bottom of the scene (ground, floor mats, cargo floor) is in a frame as filmed */
+export type BottomEdge = 'bottom' | 'left' | 'top' | 'right';
+/**
+ * Clockwise turn that puts the true bottom at the bottom. Canvas: +x right, +y DOWN, so rotate(+90°) is clockwise:
+ * - ground on the RIGHT → +90°  (translate(h, 0); rotate(+π/2): (x, y) → (h − y, x), the right edge x = w lands on y' = w, the bottom)
+ * - ground on the LEFT  → 270°  (translate(0, w); rotate(−π/2): (x, y) → (y, w − x), the left edge x = 0 lands on y' = w, the bottom)
+ * - ground at the TOP   → 180°  (translate(w, h); rotate(π):     (x, y) → (w − x, h − y), the top edge y = 0 lands on y' = h)
+ */
+export const EDGE_TO_ROT: Record<BottomEdge, RotationDeg> = { bottom: 0, right: 90, top: 180, left: 270 };
+/** the edge the true bottom is on after turning a frame clockwise by `deg` (pure, for checks and tests) */
+export function edgeAfterTurn(edge: BottomEdge, deg: RotationDeg): BottomEdge {
+  const ring: BottomEdge[] = ['top', 'right', 'bottom', 'left']; // clockwise
+  return ring[(ring.indexOf(edge) + deg / 90) % 4];
+}
 
 /**
- * Captures a video frame rotated clockwise by `rotateDeg` (0 | 90 | 180 | 270) and guaranteed to be horizontal (`width > height`).
- * - If the rotated frame is already horizontal (`uw > uh`), returns it 1:1 at full native resolution (up to `maxSide`)
- *   with high-quality smoothing and ZERO cropping, zooming, or blurred padding.
- * - Only if the rotated frame is vertical/square (`uh >= uw`) does it frame it in a 4:3 landscape canvas with a subtle blurred fill.
+ * A frame was turned for `firstEdge`, and the upright check then still saw the true bottom on `seenEdge` of the turned
+ * photo: the edge the true bottom is really on in the original frame (pure).
  */
-export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: RotationDeg = 0): HTMLCanvasElement {
-  const sw = el.videoWidth || 1280;
-  const sh = el.videoHeight || 720;
-  const swap = rotateDeg === 90 || rotateDeg === 270;
-  const rawW = swap ? sh : sw;
-  const rawH = swap ? sw : sh;
-  const sc = Math.min(1, maxSide / Math.max(rawW, rawH));
-  const uw = Math.max(1, Math.round(rawW * sc));
-  const uh = Math.max(1, Math.round(rawH * sc));
+export function combineEdge(firstEdge: BottomEdge, seenEdge: BottomEdge): BottomEdge {
+  const total = ((EDGE_TO_ROT[firstEdge] + EDGE_TO_ROT[seenEdge]) % 360) as RotationDeg;
+  return (Object.keys(EDGE_TO_ROT) as BottomEdge[]).find((e) => EDGE_TO_ROT[e] === total)!;
+}
 
+/**
+ * The frame the video shows now, turned so its true bottom (`bottomEdge`) is at the bottom, always horizontal:
+ * - upright and landscape: exported 1:1 at up to `maxSide` px (high-quality smoothing, no crop)
+ * - upright but portrait (h > w): a clean horizontal 4:3 centre crop of the full width (no blurred or black bars)
+ */
+export function grabLandscape(el: HTMLVideoElement | HTMLCanvasElement, maxSide: number, bottomEdge: BottomEdge = 'bottom'): HTMLCanvasElement {
+  const sw = (el as HTMLVideoElement).videoWidth || el.width || 1280;
+  const sh = (el as HTMLVideoElement).videoHeight || el.height || 720;
+  const sideways = bottomEdge === 'left' || bottomEdge === 'right';
+  const sc = Math.min(1, maxSide / Math.max(sw, sh));
+  const w = Math.max(1, Math.round(sw * sc)); // source size, scaled
+  const h = Math.max(1, Math.round(sh * sc));
   const upright = document.createElement('canvas');
-  upright.width = uw;
-  upright.height = uh;
-  const uctx = upright.getContext('2d')!;
-  uctx.imageSmoothingEnabled = true;
-  uctx.imageSmoothingQuality = 'high';
-
-  if (rotateDeg === 90) {
-    uctx.translate(uw, 0);
-    uctx.rotate(Math.PI / 2);
-    uctx.drawImage(el, 0, 0, uh, uw);
-  } else if (rotateDeg === 180) {
-    uctx.translate(uw, uh);
-    uctx.rotate(Math.PI);
-    uctx.drawImage(el, 0, 0, uw, uh);
-  } else if (rotateDeg === 270) {
-    uctx.translate(0, uh);
-    uctx.rotate(-Math.PI / 2);
-    uctx.drawImage(el, 0, 0, uh, uw);
-  } else {
-    uctx.drawImage(el, 0, 0, uw, uh);
+  upright.width = sideways ? h : w;
+  upright.height = sideways ? w : h;
+  const u = upright.getContext('2d')!;
+  u.imageSmoothingEnabled = true;
+  u.imageSmoothingQuality = 'high';
+  if (bottomEdge === 'left') {
+    u.translate(0, w);
+    u.rotate(-Math.PI / 2);
+  } else if (bottomEdge === 'right') {
+    u.translate(h, 0);
+    u.rotate(Math.PI / 2);
+  } else if (bottomEdge === 'top') {
+    u.translate(w, h);
+    u.rotate(Math.PI);
   }
-
-  // Already horizontal (landscape): return 1:1 at full crispness
-  if (uw > uh) return upright;
-
-  // Portrait or square source: clean horizontal 4:3 center-crop (zero blurred padding)
-  const cropW = uw;
-  const cropH = Math.max(1, Math.round(uw * 0.75));
-  const cropY = Math.max(0, Math.min(uh - cropH, Math.round((uh - cropH) * 0.58)));
+  u.drawImage(el, 0, 0, w, h);
+  if (upright.width >= upright.height) return upright;
+  const cropW = upright.width;
+  const cropH = Math.max(1, Math.round(cropW * 0.75));
+  const cropY = Math.round((upright.height - cropH) / 2);
   const out = document.createElement('canvas');
   out.width = cropW;
   out.height = cropH;
@@ -207,45 +217,18 @@ export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: 
   return out;
 }
 
-/**
- * Conservative sky-vs-ground luminance sanity check for exterior frames when AI reported rotation_needed = 0:
- * returns true only if the bottom 20% is overwhelmingly bright/uniform sky while the top 20% is dark ground/asphalt.
- */
-export function detectUpsideDown(canvas: HTMLCanvasElement): boolean {
-  try {
-    const w = 96;
-    const h = 54;
-    const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext('2d', { willReadFrequently: true } as CanvasRenderingContext2DSettings);
-    if (!ctx) return false;
-    ctx.drawImage(canvas, 0, 0, w, h);
-    const d = ctx.getImageData(0, 0, w, h).data;
-    const band = Math.floor(h * 0.2);
-    const stats = (yStart: number, yEnd: number) => {
-      let sum = 0;
-      let sum2 = 0;
-      let n = 0;
-      for (let y = yStart; y < yEnd; y++) {
-        for (let x = 0; x < w; x++) {
-          const i = (y * w + x) * 4;
-          const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
-          sum += lum;
-          sum2 += lum * lum;
-          n++;
-        }
-      }
-      const mean = n ? sum / n : 128;
-      const std = n ? Math.sqrt(Math.max(0, sum2 / n - mean * mean)) : 50;
-      return { mean, std };
-    };
-    const top = stats(0, band);
-    const bot = stats(h - band, h);
-    return bot.mean > 185 && bot.std < 38 && top.mean < 115 && bot.mean - top.mean > 75;
-  } catch {
-    return false;
-  }
+/** A listing photo from the frame the video shows now: upright, full size (JPEG 0.95) plus a small copy for the AI. */
+export async function uprightPhoto(el: HTMLVideoElement, bottomEdge: BottomEdge) {
+  const c = grabLandscape(el, FULL_SIDE, bottomEdge);
+  const blob = await new Promise<Blob>((r, j) => c.toBlob((b) => (b ? r(b) : j(new Error('Could not save the photo.'))), 'image/jpeg', FULL_Q));
+  const sc = Math.min(1, AI_SIDE / Math.max(c.width, c.height));
+  const small = document.createElement('canvas');
+  small.width = Math.max(1, Math.round(c.width * sc));
+  small.height = Math.max(1, Math.round(c.height * sc));
+  const sctx = small.getContext('2d')!;
+  sctx.imageSmoothingQuality = 'high';
+  sctx.drawImage(c, 0, 0, small.width, small.height);
+  return { blob, data: small.toDataURL('image/jpeg', AI_Q).split(',')[1], width: c.width, height: c.height };
 }
 
 /** Rotates any Blob or image URL clockwise by `deg` (default 90°) at high quality for manual tile rotation. */
@@ -516,21 +499,10 @@ export async function sharpestAt(vid: Pick<Vid, 'el' | 'dur'>, t: number, span: 
   await seek(vid.el, best!.t);
   return best!;
 }
-export async function bigFrame(
-  vid: Pick<Vid, 'el' | 'dur'>,
-  t: number,
-  side: number,
-  q: number,
-  quick = false,
-  rotateDeg: RotationDeg = 0,
-  checkGravity = false,
-) {
+export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: number, q: number, quick = false) {
   if (quick) await seek(vid.el, t);
   else await sharpestAt(vid, t, [-0.25, 0, 0.25]);
-  let c = grabLandscape(vid.el, side, rotateDeg);
-  if (checkGravity && rotateDeg === 0 && detectUpsideDown(c)) {
-    c = grabLandscape(vid.el, side, 180);
-  }
+  const c = grab(vid.el, side);
   const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', q));
   return { blob, data: c.toDataURL('image/jpeg', q).split(',')[1] };
 }
@@ -561,7 +533,6 @@ const MULTI_ANGLE_ALLOW = new Set([
   'engine',
   'trunk',
 ]);
-export type VideoOrientation = 'upright' | 'upside_down' | 'tilted_left' | 'tilted_right';
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
@@ -570,45 +541,32 @@ export type VideoFrameVerdict = {
   reject?: string;
   is_full_view?: boolean;
   full_vehicle?: boolean;
-  current_orientation?: VideoOrientation;
-  rotation_needed?: RotationDeg;
+  /** where the true bottom is in this frame as filmed (each frame judged on its own) */
+  bottom_edge?: BottomEdge;
+  /** clockwise turn the backend worked out from bottom_edge */
+  rotate_deg?: RotationDeg;
+  /** 0-100: how close to a full-car front ¾ dealership cover photo */
+  cover_score?: number;
+  /** replies from older backends */
+  current_orientation?: string;
 };
 
-const ORI_ROT: Record<VideoOrientation, RotationDeg> = {
-  upright: 0,
-  upside_down: 180,
-  tilted_left: 90,
-  tilted_right: 270,
-};
-
-/** Resolves a frame's clockwise rotation from current_orientation or rotation_needed. */
-export function frameRotation(v: Pick<VideoFrameVerdict, 'current_orientation' | 'rotation_needed'>): RotationDeg {
-  if (v.current_orientation && v.current_orientation in ORI_ROT) return ORI_ROT[v.current_orientation];
-  const r = v.rotation_needed;
-  return r === 90 || r === 180 || r === 270 ? r : 0;
-}
-
-/**
- * Video-level orientation consensus lock: if >= 50% of exterior frames in the walk-around video share
- * an inverted/sideways orientation (e.g., phone held upside-down in landscape), returns that rotation
- * so ALL frames (including tight interior/dashboard/engine shots) are corrected consistently.
- */
-export function resolveVideoConsensusRotation(verdicts: VideoFrameVerdict[]): RotationDeg {
-  const ext = verdicts.filter((v) => EXTERIOR_ANGLES.includes(v.angle));
-  if (!ext.length) return 0;
-  const counts: Record<RotationDeg, number> = { 0: 0, 90: 0, 180: 0, 270: 0 };
-  for (const v of ext) counts[frameRotation(v)]++;
-  const half = ext.length / 2;
-  if (counts[180] >= half) return 180;
-  if (counts[90] >= half) return 90;
-  if (counts[270] >= half) return 270;
-  return 0;
+/** older replies: "tilted_left" meant the ground is on the LEFT edge (so it needs 270°, not 90°) */
+const OLD_EDGE: Record<string, BottomEdge> = { upright: 'bottom', upside_down: 'top', tilted_left: 'left', tilted_right: 'right' };
+/** Where the true bottom of THIS frame is (never taken from other frames of the video). */
+export function frameBottomEdge(v: Pick<VideoFrameVerdict, 'bottom_edge' | 'rotate_deg' | 'current_orientation'>): BottomEdge {
+  if (v.bottom_edge === 'bottom' || v.bottom_edge === 'left' || v.bottom_edge === 'top' || v.bottom_edge === 'right') return v.bottom_edge;
+  if (v.current_orientation && OLD_EDGE[v.current_orientation]) return OLD_EDGE[v.current_orientation];
+  const r = v.rotate_deg;
+  return r === 90 ? 'right' : r === 180 ? 'top' : r === 270 ? 'left' : 'bottom';
 }
 
 /**
  * Selects a deterministic dealership-grade gallery (up to 15 photos) in standardized order:
- * front_three_quarter (full-car hero cover) → exterior → dashboard → interior_front → interior_rear → engine → trunk → wheels.
- * Hard-rejects partial exterior crops (is_full_view === false) and VIN/odometer/document frames.
+ * front_three_quarter (full-car hero cover, highest cover_score) → front → passenger side → rear ¾ → rear → driver side →
+ * dashboard → interior_front → interior_rear → engine → trunk → wheels.
+ * Hard-rejects partial exterior crops (is_full_view === false), frames the AI rejected and VIN/odometer/document frames.
+ * picked[0] is a full-car front ¾ whenever the video has a usable one: no other angle can come before it.
  */
 const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
 
@@ -633,7 +591,7 @@ export function pickVideoGallery(
     const sn = sharp(v.n) / maxSharp;
     const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
     if (v.angle === 'front_three_quarter') {
-      return (isFull !== false ? 50 : 0) + sn * 30 + (v.quality / 5) * 20;
+      return (v.cover_score ?? 0) * 10 + (isFull !== false ? 50 : 0) + sn * 30 + (v.quality / 5) * 20;
     }
     return v.quality * 100 + sn * 25 + (isFull ? 10 : 0);
   };
@@ -673,7 +631,9 @@ export function pickVideoGallery(
     if (extra) picked.push(extra);
   }
 
-  return { picked, missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
+  // the next best front ¾ frames, in case the cover fails the upright check
+  const heroBackups = (byAngle.get('front_three_quarter') || []).slice(1, 3);
+  return { picked, heroBackups, missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
 }
 
 /** The sound of a video / voice note as 16 kHz mono WAV (base64). { silent } when nobody talks. */

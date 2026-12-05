@@ -14,7 +14,7 @@ import {
   type Action, type Car, type Change, type DealerSnap, type LeadRow,
 } from './ai.actions.js';
 import { aiAllowed, aiConfig, AiError, aiText, claudeCall, claudeText, extractJson, httpJson, oaiCall } from './ai.provider.js';
-import { CLOSEUP_PROMPT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, VIDEO_RULES, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
+import { bottomEdgeOf, CLOSEUP_PROMPT, EDGE_TO_ROT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, UPRIGHT_PROMPT, VIDEO_RULES, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
 
 type Img = { data?: string; media_type?: string; kind?: string };
 
@@ -189,6 +189,38 @@ export class AiService {
   }
 
   /** Second, focused pass: sharp full-size pictures of the VIN sticker and the odometer. */
+  /**
+   * Second look at the listing photos picked from a video, AFTER the portal turned them upright: for each photo,
+   * where the true bottom is now and the extra clockwise turn still needed (0 = upright). No AI → every photo 0.
+   */
+  async checkUpright(tenantId: string, body: { images?: unknown }) {
+    const imgs = images(body.images, 16, 1_000_000);
+    const none = { photos: imgs.map((_, i) => ({ n: i + 1, bottom_edge: 'bottom', rotate_deg: 0, checked: false })) };
+    if (!imgs.length) return { photos: [] };
+    const c = this.guard(tenantId);
+    if (!c.oai) return none;
+    const parts: unknown[] = [];
+    imgs.forEach((im, i) => {
+      parts.push({ type: 'text', text: `Photo ${i + 1}` });
+      parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
+    });
+    parts.push({ type: 'text', text: UPRIGHT_PROMPT });
+    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 40 * imgs.length, true);
+    const raw = extractJson(r.text);
+    const got = new Map<number, unknown>();
+    for (const x of Array.isArray(raw?.photos) ? raw.photos : []) {
+      const n = Math.trunc(Number(x?.n));
+      if (n >= 1 && n <= imgs.length) got.set(n, x);
+    }
+    return {
+      photos: imgs.map((_, i) => {
+        const x = got.get(i + 1);
+        const edge = x ? bottomEdgeOf(x) : 'bottom';
+        return { n: i + 1, bottom_edge: edge, rotate_deg: EDGE_TO_ROT[edge], checked: !!x };
+      }),
+    };
+  }
+
   async readCloseups(tenantId: string, body: { images?: unknown }) {
     const imgs = images(body.images, 4, 4_000_000);
     if (!imgs.length) return { vin: null, odometer_miles: null };

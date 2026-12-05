@@ -34,6 +34,12 @@ export class AiController {
     return this.ai.run(() => this.ai.readCloseups(t, b || {}));
   }
 
+  /** are the photos picked from a video upright now? (second look before they are saved) */
+  @Post('check-upright')
+  checkUpright(@TenantId() t: string, @Body() b: Record<string, unknown>) {
+    return this.ai.run(() => this.ai.checkUpright(t, b || {}));
+  }
+
   @Post('write-description')
   writeDescription(@TenantId() t: string, @Body() b: Record<string, unknown>) {
     return this.ai.run(() => this.ai.writeDescription(t, b || {}));

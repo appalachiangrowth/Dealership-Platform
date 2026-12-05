@@ -171,12 +171,12 @@ RULES
 - Do NOT report the interior colour or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
 - frames: one entry for EVERY frame. Judge each frame as a photo a car dealership would publish in its inventory listing, aiming to capture a complete 8–15 photo dealership gallery (all exterior angles + dashboard + front & rear interior + wheels/trunk/engine).
   n = frame number.
-  CURRENT_ORIENTATION (MANDATORY FOR EVERY FRAME): Classify how the image is currently oriented as shown:
-    - "upright": ground/tires/floor mat are at the BOTTOM and sky/roof/ceiling are at the TOP. (For interior/dashboard/engine/trunk: steering wheel, seats, bumper lip, and radiator are right-side up.)
-    - "upside_down": ground/tires/floor mat are at the TOP and sky/roof/ceiling/windshield are at the BOTTOM.
-    - "tilted_left": ground/floor is on the LEFT edge and roof/sky is on the RIGHT edge (needs 90° clockwise rotation).
-    - "tilted_right": ground/floor is on the RIGHT edge and roof/sky is on the LEFT edge (needs 270° clockwise rotation).
-    If a frame is upside_down, tilted_left, or tilted_right, judge its angle, is_full_view, and usability as it will look once rotated upright (do not reject solely for orientation).
+  bottom_edge (MANDATORY, judge EVERY frame on its own): dealers turn and flip the phone during a walkaround (often when they step inside the car), so neighbouring frames can be turned differently. Never copy the orientation of other frames. Find the TRUE BOTTOM of the scene and say which edge of the image, as you see it now, it is on:
+    - Exterior (whole car, wheels, engine bay seen from outside): the ground / asphalt / pavement and the bottom of the tyres are the TRUE BOTTOM; the roof and the sky are the TRUE TOP.
+    - Interior (dashboard, interior_front, interior_rear, odometer): floor mats, footwells, seat cushions, the base of the centre console and the bottom of the steering wheel are the TRUE BOTTOM; the roof headliner, sun visors, top of the windshield and headrest tops are the TRUE TOP. Text on the screen and the gauges must read normally once upright.
+    - Engine and trunk: the front bumper / grille lip or the cargo floor mat is the TRUE BOTTOM; the open hood underside or the open trunk lid is the TRUE TOP.
+    bottom_edge = "bottom" (already upright), "left" (true bottom is on the LEFT edge now), "top" (upside down: true bottom is on the TOP edge now) or "right" (true bottom is on the RIGHT edge now).
+    Judge angle, is_full_view, reject and quality as the frame will look once turned upright: a turned frame is NOT a reason to reject it.
   angle = what the frame mainly shows: front_three_quarter (front corner: entire front grille/headlights AND full side profile at ~35-45° — hero cover shot), front (straight-on full front), side_passenger (full passenger/right side profile), rear_three_quarter (full rear corner: back AND one side visible), rear (straight-on full rear), side_driver (full driver/left side profile), dashboard (steering wheel, instrument cluster, and/or center infotainment screen), interior_front (front cabin: driver & passenger seats), interior_rear (rear bench / back seats), wheels (clean alloy wheel / tire close-up), engine (open hood / engine bay / motor compartment — separate from trunk), trunk (open trunk / rear cargo hatch area — separate from engine), odometer (close-up of mileage digits on the instrument cluster), vin_label (close-up of a VIN sticker, door-jamb barcode label, or windshield VIN plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a transition blur).
   IMPORTANT:
     - If any frame shows an open hood / engine bay, classify it as engine (separate from trunk for the rear cargo area). Always include the sharpest engine frame and sharpest trunk frame when present.
@@ -185,19 +185,27 @@ RULES
   reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (partial exterior crop where major body sections/roof/bumpers are cut off — any exterior shot with is_full_view=false MUST be rejected as cut_off), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine/trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted horizon after accounting for upright/upside_down/tilted_left/tilted_right), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
   quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed; 3-4 = good, usable dealership photo). A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
+  cover_score 0-100: how well the frame (once upright) matches a dealership hero COVER photo: the whole car from a front three-quarter view at about 35°-45° (grille, headlights and front bumper plus one full side down to the rear wheel), nothing cut off, breathing room around the car, sharp, level and well lit = 90-100. A straight-on front, a side profile, a rear view or a cropped car is at most 40; interiors, wheels, engine, trunk and close-ups are 0.
+  Interiors: reject as cut_off or too_close when the seats or dashboard are barely visible or cramped, and as tilted when the cabin is visibly slanted once upright.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
 - spoken_notes: short, clean bullet notes of what the dealer SAID that a buyer should know (e.g. "New tyres", "One owner"). Only things actually said. No filler. [] if nothing useful.
 - Never guess accidents, owners or mechanical condition. visible_condition_notes = visible damage, wear or warning lights only.
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
 export const VIDEO_SHAPE =
-  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine|trunk|odometer|vin_label|document|other","is_full_view":true,"current_orientation":"upright|upside_down|tilted_left|tilted_right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
+  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine|trunk|odometer|vin_label|document|other","is_full_view":true,"bottom_edge":"bottom|left|top|right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5,"cover_score":0}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
 
 export const CLOSEUP_PROMPT = `Read these close-ups from a car walkaround video very carefully.
 - VIN: the 17-character Vehicle Identification Number on a sticker or plate (it never contains I, O or Q; confusable: 0/D, 1/7, 5/S, 8/B, 2/Z). Copy it character by character. If unsure about a character, give up to 3 full alternatives in candidates.
 - Odometer: the total mileage number on the instrument cluster (not trip meter, not speed, not RPM). Miles only; if it shows km, value null.
 Unreadable → null. Reply with ONLY this JSON:
 {"vin":{"value":"string or null","candidates":[],"confidence":"high|medium|low","evidence":"Close-up N"},"odometer_miles":{"value":"digits or null","confidence":"high|medium|low","evidence":"Close-up N"}}`;
+
+/** Checks listing photos AFTER they were turned upright (second opinion before they are saved). */
+export const UPRIGHT_PROMPT = `These are car listing photos that should all be upright. Judge EACH photo on its own.
+Find the TRUE BOTTOM of the scene: outside the car = the ground / asphalt and the bottom of the tyres (roof and sky are the top); inside the car = floor mats, footwells, seat cushions, the base of the centre console and the bottom of the steering wheel (roof headliner, sun visors and headrest tops are the top; screen text must read normally); engine bay or trunk = the bumper / grille lip or the cargo floor (the open hood or trunk lid is the top).
+bottom_edge = which edge of the photo, as you see it now, the true bottom is on: "bottom" (upright), "left", "top" (upside down) or "right".
+Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right"}]}`;
 
 /* ---------- clean-up ---------- */
 const EXT = ['Black', 'White', 'Silver', 'Gray', 'Blue', 'Red', 'Green', 'Brown', 'Beige', 'Gold', 'Orange', 'Yellow', 'Purple'];
@@ -281,30 +289,39 @@ const LEGACY_ANGLE: Record<string, string> = {
 };
 const yes = (v: unknown) => v === true || v === 'true' || v === 1;
 
-export type VideoOrientation = 'upright' | 'upside_down' | 'tilted_left' | 'tilted_right';
+export type BottomEdge = 'bottom' | 'left' | 'top' | 'right';
 export type VideoFrame = {
   n: number;
   angle: string;
   quality: number;
   is_full_view: boolean;
   full_vehicle: boolean;
-  current_orientation: VideoOrientation;
-  rotation_needed: 0 | 90 | 180 | 270;
+  /** where the true bottom of the scene is in the frame as filmed */
+  bottom_edge: BottomEdge;
+  /** clockwise turn that puts the true bottom at the bottom */
+  rotate_deg: 0 | 90 | 180 | 270;
+  cover_score: number;
   reject: string;
   usable: boolean;
 };
 
-const ORIENTATION_TO_ROT: Record<VideoOrientation, 0 | 90 | 180 | 270> = {
-  upright: 0,
-  upside_down: 180,
-  tilted_left: 90,
-  tilted_right: 270,
-};
+/**
+ * Clockwise turn for each edge the ground can be on: ground on the RIGHT → +90° (right edge goes to the bottom),
+ * ground at the TOP → 180°, ground on the LEFT → 270° (= −90°: left edge goes to the bottom).
+ */
+export const EDGE_TO_ROT: Record<BottomEdge, 0 | 90 | 180 | 270> = { bottom: 0, right: 90, top: 180, left: 270 };
+/** older replies: "tilted_left" meant the ground is on the left edge */
+const OLD_ORIENTATION: Record<string, BottomEdge> = { upright: 'bottom', upside_down: 'top', tilted_left: 'left', tilted_right: 'right' };
+export function bottomEdgeOf(x: any): BottomEdge {
+  const e = String(x?.bottom_edge ?? '').toLowerCase();
+  if (e === 'bottom' || e === 'left' || e === 'top' || e === 'right') return e;
+  return OLD_ORIENTATION[String(x?.current_orientation ?? '').toLowerCase()] || 'bottom';
+}
 
 /**
  * Normalizes AI frame verdicts: hard-rejects partial/cropped exterior frames (is_full_view === false),
- * maps explicit current_orientation (upright | upside_down | tilted_left | tilted_right) to exact clockwise
- * rotation_needed (0 | 180 | 90 | 270), caps rejected frames at quality 2, and excludes VIN/odometer/document frames.
+ * turns each frame's own bottom_edge into its clockwise rotate_deg (no video-wide rotation), caps rejected frames
+ * at quality 2 and cover_score at 40 for anything but a usable full-car front ¾, and excludes VIN/odometer/document frames.
  */
 export function normVideoFrames(input: any, max: number): VideoFrame[] {
   const out = new Map<number, VideoFrame>();
@@ -316,25 +333,17 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     const angle = VIDEO_ANGLES.includes(a) ? a : LEGACY_ANGLE[a] || 'other';
     let quality = Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3)));
     const is_full_view = x.is_full_view !== undefined ? yes(x.is_full_view) : yes(x.full_vehicle);
-    const oriRaw = String(x.current_orientation ?? '').toLowerCase();
-    const current_orientation: VideoOrientation =
-      oriRaw === 'upside_down' || oriRaw === 'tilted_left' || oriRaw === 'tilted_right' || oriRaw === 'upright'
-        ? (oriRaw as VideoOrientation)
-        : Math.trunc(Number(x.rotation_needed)) === 180
-          ? 'upside_down'
-          : Math.trunc(Number(x.rotation_needed)) === 90
-            ? 'tilted_left'
-            : Math.trunc(Number(x.rotation_needed)) === 270
-              ? 'tilted_right'
-              : 'upright';
-    const rotation_needed = ORIENTATION_TO_ROT[current_orientation];
+    const bottom_edge = bottomEdgeOf(x);
+    const rotate_deg = EDGE_TO_ROT[bottom_edge];
     let reject = REJECTS.includes(String(x.reject)) ? String(x.reject) : 'none';
     if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !is_full_view) reject = 'cut_off';
     if (reject === 'none' && angle === 'other') reject = 'not_vehicle';
     if (reject !== 'none') quality = Math.min(quality, 2);
     const NON_GALLERY = new Set(['vin_label', 'odometer', 'document', 'other']);
     const usable = !NON_GALLERY.has(angle) && reject === 'none' && quality >= 3 && GALLERY_ANGLES.includes(angle);
-    out.set(n, { n, angle, quality, is_full_view, full_vehicle: is_full_view, current_orientation, rotation_needed, reject, usable });
+    let cover_score = Math.max(0, Math.min(100, Math.round(Number(x.cover_score) || 0)));
+    if (angle !== 'front_three_quarter' || !usable) cover_score = Math.min(cover_score, EXTERIOR_ANGLES.includes(angle) && usable ? 40 : 0);
+    out.set(n, { n, angle, quality, is_full_view, full_vehicle: is_full_view, bottom_edge, rotate_deg, cover_score, reject, usable });
   }
   return [...out.values()];
 }

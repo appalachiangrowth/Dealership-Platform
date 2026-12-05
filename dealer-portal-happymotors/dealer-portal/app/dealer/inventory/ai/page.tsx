@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, EXTERIOR_ANGLES, extractAudio, extractFrames, frameRotation, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, resolveVideoConsensusRotation, rotateImageSource, shrink, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, mergeVideo, nextPhotoId, Photo, pickVideoGallery, rotateImageSource, seek, shrink, uprightPhoto, Vid,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
 
@@ -761,33 +761,93 @@ export default function AiAddVehiclePage() {
   const vMissing = useRef<string[]>([]);
   /**
    * Listing photos from the video: the best usable frame of each angle (the AI rejected cut-off, too-close, blocked,
-   * dark, tilted and blurry frames), full size, in dealership order with the front ¾ as the cover. No padding with bad frames.
+   * dark, tilted and blurry frames), in dealership order with the best full-car front ¾ as the cover. No padding.
+   * Every frame is turned upright on its own (its own bottom_edge: phones get turned mid-video), then the AI checks
+   * the turned photos once more; a photo that still isn't upright after one correction is left out.
    */
   const videoPhotos = async () => {
     const v = vid.current!;
     const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
     const exclude = new Set<number>([...(aiRef.current.vin_frames || []), ...(aiRef.current.odometer_frames || [])]);
-    const { picked, missing } = pickVideoGallery(
+    const { picked, heroBackups, missing } = pickVideoGallery(
       verdicts,
       (n) => v.frames[n - 1]?.sc ?? 0,
       (n) => v.frames[n - 1]?.t ?? n,
       exclude,
     );
     vMissing.current = missing;
-    const consensusRot = resolveVideoConsensusRotation(verdicts);
-    const out: Photo[] = [];
+    type Shot = { x: VideoFrameVerdict; edge: BottomEdge; blob: Blob; data: string; t: number };
+    const shoot = async (x: VideoFrameVerdict, edge: BottomEdge): Promise<Shot> => {
+      const t = v.frames[x.n - 1].t;
+      await seek(v.el, t);
+      const p = await uprightPhoto(v.el, edge);
+      return { x, edge, t, blob: p.blob, data: p.data };
+    };
+    /** where the AI sees the true bottom of each photo now (null = no answer: keep the photo as it is) */
+    const check = async (list: Shot[]): Promise<(BottomEdge | null)[]> => {
+      if (!list.length) return [];
+      try {
+        const r = await aiApi<{ photos: { n: number; bottom_edge: BottomEdge; checked?: boolean }[] }>('check-upright', {
+          images: list.map((s) => ({ media_type: 'image/jpeg', data: s.data })),
+        });
+        return list.map((_, i) => {
+          const p = (r.photos || []).find((y) => y.n === i + 1);
+          return p && p.checked !== false ? p.bottom_edge : null;
+        });
+      } catch {
+        return list.map(() => null);
+      }
+    };
+    /** turned upright, checked, corrected once and checked again; returns the photos that are upright */
+    const settle = async (list: Shot[]) => {
+      const seen = await check(list);
+      const fixed: Shot[] = [];
+      const out: Shot[] = [];
+      for (let i = 0; i < list.length; i++) {
+        // one at a time: every capture moves the same video element
+        const e = seen[i];
+        if (!e || e === 'bottom') out.push(list[i]);
+        else {
+          const again = await shoot(list[i].x, combineEdge(list[i].edge, e));
+          fixed.push(again);
+          out.push(again);
+        }
+      }
+      const recheck = await check(fixed);
+      const bad = new Set(fixed.filter((_, i) => recheck[i] && recheck[i] !== 'bottom'));
+      return out.filter((s) => !bad.has(s));
+    };
+
+    let shots: Shot[] = [];
     let k = 0;
     for (const x of picked) {
       vstep('photos', 'run', `Choosing the best photos (${++k} of ${picked.length})`);
-      const f = v.frames[x.n - 1];
-      const frameRot = frameRotation(x);
-      const appliedRot = consensusRot !== 0 ? consensusRot : frameRot;
-      console.log(`[VideoAI] frame #${x.n} angle=${x.angle} orientation=${x.current_orientation || 'unknown'} appliedRot=${appliedRot}`);
-      const cap = await bigFrame(v, f.t, FULL_SIDE, FULL_Q, true, appliedRot, EXTERIOR_ANGLES.includes(x.angle));
-      out.push({ id: nextPhotoId(), url: URL.createObjectURL(cap.blob), file: cap.blob, data: cap.data, t: f.t, angle: x.angle, quality: x.quality });
+      shots.push(await shoot(x, frameBottomEdge(x)));
     }
+    vstep('photos', 'run', 'Checking that every photo is upright');
+    shots = await settle(shots);
+    // the cover must be an upright full-car front ¾: if the best one failed the check, try the next best
+    if (picked[0]?.angle === 'front_three_quarter' && shots[0]?.x !== picked[0]) {
+      for (const b of heroBackups) {
+        const [ok] = await settle([await shoot(b, frameBottomEdge(b))]);
+        if (ok) {
+          shots.unshift(ok);
+          break;
+        }
+      }
+    }
+    const out: Photo[] = shots.map((s) => ({
+      id: nextPhotoId(),
+      url: URL.createObjectURL(s.blob),
+      file: s.blob,
+      data: s.data,
+      t: s.t,
+      angle: s.x.angle,
+      quality: s.x.quality,
+    }));
     manualOrder.current = false;
-    setPhotos(arrangePhotos(out, out[0]?.angle === 'front_three_quarter' ? out[0].id : null));
+    // already in dealership order with the cover first: not re-sorted
+    setPhotos(out);
   };
 
   const handleVideo = async (file: File) => {
