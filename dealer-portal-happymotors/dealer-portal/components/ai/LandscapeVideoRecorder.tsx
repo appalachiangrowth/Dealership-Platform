@@ -7,8 +7,15 @@ type Props = {
   open: boolean;
   onClose: () => void;
   /** the recorded video, plus the photos snapped with the shutter while recording (empty for a phone-app video) */
-  onVideoReady: (file: File, snaps?: Snap[]) => void;
+  onVideoReady: (file: File, snaps?: Snap[], meta?: RecordingMeta) => void;
 };
+
+/**
+ * sidewaysLocked: recorded with the phone held sideways while the screen stayed in portrait (OS rotation lock).
+ * The frames are then sideways in the file; the photo pipeline already turns every frame upright on its own
+ * (its true bottom edge), so nothing else is needed: the flag is for the record (and the file name says it too).
+ */
+export type RecordingMeta = { sidewaysLocked: boolean };
 
 /** what the pre-recording guide explains, in order */
 const GUIDE_STEPS: { icon: string; title: string; text: string }[] = [
@@ -38,6 +45,46 @@ function fmtSec(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+/** full screen (hides the mobile URL bar) + landscape lock: works on Android Chrome, is ignored where unsupported */
+async function enterFullscreenLandscape(el: HTMLElement | null) {
+  try {
+    if (el && !document.fullscreenElement) {
+      const req = el.requestFullscreen || (el as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> }).webkitRequestFullscreen;
+      await req?.call(el, { navigationUI: 'hide' } as FullscreenOptions);
+    }
+  } catch {
+    /* iPhone Safari has no element full screen */
+  }
+  try {
+    const so = window.screen?.orientation as (ScreenOrientation & { lock?: (o: string) => Promise<void> }) | undefined;
+    await so?.lock?.('landscape');
+  } catch {
+    /* needs full screen / not supported: the rotation card explains what to do */
+  }
+}
+function exitFullscreen() {
+  try {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+/** iPhone: motion sensors need a tap-time permission; elsewhere they just work */
+async function askMotionPermission() {
+  try {
+    const D = (window as unknown as { DeviceOrientationEvent?: { requestPermission?: () => Promise<string> } }).DeviceOrientationEvent;
+    if (typeof D?.requestPermission === 'function') await D.requestPermission();
+  } catch {
+    /* denied: the "stays in portrait" check still works */
+  }
+}
+/** the phone is physically on its side (left/right tilt), whatever the screen reports */
+export function isHeldSideways(beta: number | null | undefined, gamma: number | null | undefined) {
+  return gamma != null && beta != null && Math.abs(gamma) > 55 && Math.abs(beta) < 35;
+}
+/** how long the screen may stay in portrait on a phone before the rotation-lock help appears */
+const LOCK_HINT_MS = 3000;
+
 /** a phone / tablet (touch screen): only these must be turned sideways; a desktop records as it is */
 function isTouchDevice(): boolean {
   if (typeof window === 'undefined') return false;
@@ -49,11 +96,72 @@ function isTouchDevice(): boolean {
 const REC_BTN_CSS =
   '.lvr-rec{background:#DC2626;color:#fff;cursor:pointer;transition:background-color .15s,color .15s,box-shadow .15s}' +
   '.lvr-rec:hover{background:#B91C1C}' +
-  '.lvr-rec:disabled{background:#A3A3A3;color:#E5E5E5;cursor:not-allowed;pointer-events:none;box-shadow:none}';
+  '.lvr-rec:disabled{background:#A3A3A3;color:#E5E5E5;cursor:not-allowed;pointer-events:none;box-shadow:none}' +
+  // full screen camera: the whole dynamic viewport (browser bars included), notch / home bar kept clear by safe areas
+  '.lvr-root{position:fixed;inset:0;box-sizing:border-box;width:100vw;height:100vh;height:100dvh;z-index:9999;overflow:hidden}';
 
 /** portrait? (any landscape signal wins, so the warning disappears the moment the phone turns) */
 function checkPortrait(stream?: MediaStream | null): boolean {
   return isPortraitView(readOrientation(stream?.getVideoTracks?.()[0] || null));
+}
+
+/** shown above the grey "Start Recording" when the screen won't turn: how to unlock, try again, or record anyway */
+function RotationLockCard({ dark, onCheck, onForce }: { dark?: boolean; onCheck: () => void; onForce: () => void }) {
+  // the guide scrolls on a portrait phone: bring the card (and the button under it) into view when it appears
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    try {
+      ref.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  return (
+    <div
+      ref={ref}
+      role="alert"
+      style={{
+        background: dark ? 'rgba(254, 243, 199, 0.97)' : '#FEF3C7',
+        border: '1.5px solid #F59E0B',
+        color: '#78350F',
+        borderRadius: 14,
+        padding: '14px 16px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        maxWidth: 520,
+        width: '100%',
+        boxShadow: dark ? '0 12px 30px rgba(0,0,0,0.45)' : undefined,
+        pointerEvents: 'auto',
+      }}
+    >
+      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+        <span aria-hidden style={{ fontSize: 22, lineHeight: 1 }}>🔒</span>
+        <div>
+          <div style={{ fontWeight: 800, fontSize: 15 }}>Screen Rotation is Locked on Your Phone</div>
+          <div style={{ fontSize: 13.5, lineHeight: 1.45, marginTop: 3 }}>
+            Swipe down Control Center / Quick Settings and turn OFF Portrait Orientation Lock, then hold your phone sideways.
+          </div>
+        </div>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        <button
+          type="button"
+          onClick={onCheck}
+          style={{ flex: '1 1 160px', minHeight: 42, border: 0, borderRadius: 10, background: '#92400E', color: '#fff', fontWeight: 700, fontSize: 14, cursor: 'pointer' }}
+        >
+          ↻ Check Again / Refresh View
+        </button>
+        <button
+          type="button"
+          onClick={onForce}
+          style={{ flex: '1 1 200px', minHeight: 42, borderRadius: 10, border: '1.5px solid #B45309', background: 'transparent', color: '#78350F', fontWeight: 700, fontSize: 13.5, cursor: 'pointer' }}
+        >
+          Can&apos;t unlock? Record Anyway (Auto-Rotate 90°)
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
@@ -61,8 +169,16 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   const [isPortrait, setIsPortrait] = useState<boolean>(false);
   const [touch, setTouch] = useState(false);
   useEffect(() => setTouch(isTouchDevice()), []);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  // rotation lock: the phone is held sideways but the screen stays portrait (OS lock), or it simply stays portrait
+  const [tiltSideways, setTiltSideways] = useState(false);
+  const [portraitLong, setPortraitLong] = useState(false);
+  /** "Record Anyway": the dealer can't turn the OS rotation lock off, so recording is allowed in portrait */
+  const [forceSideways, setForceSideways] = useState(false);
   /** upright phone: the warning shows and "Start Recording" stays grey and locked until it is turned sideways */
-  const mustRotate = isPortrait && touch;
+  const mustRotate = isPortrait && touch && !forceSideways;
+  /** show the rotation-lock card: the screen can't follow the phone (tilted but portrait), or it stayed portrait a while */
+  const lockSuspected = mustRotate && (tiltSideways || portraitLong);
   const [recording, setRecording] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [camErr, setCamErr] = useState('');
@@ -118,6 +234,8 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     if (!open) {
       stopStream();
       unlockOrientation();
+      exitFullscreen();
+      setForceSideways(false);
       setStage('guide');
       setCamErr('');
       return;
@@ -162,8 +280,45 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     if (toastTimer.current) clearTimeout(toastTimer.current);
   }, [stopStream, unlockOrientation]);
 
+  // the recorder's onstop runs later: it reads the "Record Anyway" choice from a ref
+  const forcedRef = useRef(false);
+  useEffect(() => {
+    forcedRef.current = forceSideways;
+  }, [forceSideways]);
+
+  // the phone physically on its side while the screen says portrait = the OS rotation lock is on
+  useEffect(() => {
+    if (!open || !touch) return;
+    const onTilt = (e: DeviceOrientationEvent) => setTiltSideways(isHeldSideways(e.beta, e.gamma));
+    window.addEventListener('deviceorientation', onTilt);
+    return () => window.removeEventListener('deviceorientation', onTilt);
+  }, [open, touch]);
+  // or it simply stays portrait for a few seconds: offer the same help
+  useEffect(() => {
+    if (!mustRotate) {
+      setPortraitLong(false);
+      return;
+    }
+    const t = setTimeout(() => setPortraitLong(true), LOCK_HINT_MS);
+    return () => clearTimeout(t);
+  }, [mustRotate, stage]);
+  // landscape again: the "Record Anyway" mode is no longer needed
+  useEffect(() => {
+    if (!isPortrait && forceSideways && !recording) setForceSideways(false);
+  }, [isPortrait, forceSideways, recording]);
+
+  /** "Check Again": full screen + landscape lock once more, and read the orientation right now */
+  const checkAgain = async () => {
+    await enterFullscreenLandscape(containerRef.current);
+    await askMotionPermission();
+    setIsPortrait(checkPortrait(streamRef.current));
+    setPortraitLong(false);
+  };
+
   const handleClose = () => {
     resetSnaps();
+    exitFullscreen();
+    setForceSideways(false);
     stopStream();
     unlockOrientation();
     onClose();
@@ -173,10 +328,10 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     setStarting(true);
     setCamErr('');
     try {
-      const lockFn = (window.screen?.orientation as { lock?: (o: string) => Promise<void> } | undefined)?.lock;
-      if (typeof lockFn === 'function') {
-        await lockFn.call(window.screen.orientation, 'landscape').catch(() => {});
-      }
+      // full screen must be asked inside the tap itself: before anything else is awaited
+      const fs = enterFullscreenLandscape(containerRef.current);
+      void askMotionPermission();
+      await fs;
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
         setCamErr('In-app camera recording is not supported in this browser. Use your phone camera app below.');
         setStage('fallback');
@@ -196,6 +351,17 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
         stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
       }
       streamRef.current = stream;
+      // widest normal view: no digital zoom left on (1x, or the lowest the camera allows)
+      try {
+        const track = stream.getVideoTracks()[0];
+        const caps = (track?.getCapabilities?.() || {}) as MediaTrackCapabilities & { zoom?: { min: number; max: number } };
+        if (track && caps.zoom && typeof caps.zoom.min === 'number') {
+          const z = Math.max(caps.zoom.min, Math.min(1, caps.zoom.max));
+          await track.applyConstraints({ advanced: [{ zoom: z } as MediaTrackConstraintSet] });
+        }
+      } catch {
+        /* zoom not adjustable here */
+      }
       setIsPortrait(checkPortrait(stream));
       setStage('camera');
     } catch (e) {
@@ -266,11 +432,14 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
         const ext = type.includes('mp4') ? 'mp4' : 'webm';
         const file = new File([blob], `walkaround-${Date.now()}.${ext}`, { type });
         const snaps = snapsRef.current.slice();
+        const sideways = forcedRef.current;
         stopStream();
         unlockOrientation();
+        exitFullscreen();
         resetSnaps();
+        setForceSideways(false);
         onClose();
-        onVideoReady(file, snaps);
+        onVideoReady(sideways ? new File([file], file.name.replace('walkaround-', 'walkaround-rot90-'), { type: file.type }) : file, snaps, { sidewaysLocked: sideways });
       }
     };
     recorderRef.current = rec;
@@ -292,6 +461,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
 
   const handleNativeFile = (file?: File | null) => {
     if (!file) return;
+    exitFullscreen();
     stopStream();
     unlockOrientation();
     onClose();
@@ -302,14 +472,13 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
 
   return (
     <div
+      ref={containerRef}
       role="dialog"
       aria-modal="true"
       aria-label="Walk-around video recorder"
+      className="lvr-root"
       style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 70,
-        background: stage === 'camera' ? '#020617' : 'rgba(15, 23, 42, 0.72)',
+        background: stage === 'camera' ? '#000' : 'rgba(15, 23, 42, 0.72)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -431,6 +600,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {stage === 'guide' && (
               <>
+                {lockSuspected && <RotationLockCard onCheck={() => void checkAgain()} onForce={() => setForceSideways(true)} />}
                 <button
                   type="button"
                   className="lvr-rec"
@@ -441,7 +611,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                 >
                   {starting ? 'Opening the camera…' : '● Start Recording'}
                 </button>
-                {mustRotate && (
+                {mustRotate && !lockSuspected && (
                   <div
                     role="status"
                     style={{
@@ -548,6 +718,9 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               flexDirection: 'column',
               gap: 8,
               padding: '12px 16px',
+              paddingTop: 'max(12px, env(safe-area-inset-top))',
+              paddingLeft: 'max(16px, env(safe-area-inset-left))',
+              paddingRight: 'max(16px, env(safe-area-inset-right))',
               background: 'linear-gradient(180deg, rgba(2,6,23,0.78) 0%, rgba(2,6,23,0) 100%)',
             }}
           >
@@ -612,8 +785,38 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
             </div>
           </div>
 
+          {/* the screen won't turn: rotation-lock help (just above the grey Start Recording) */}
+          {lockSuspected && !recording && (
+            <div style={{ position: 'relative', zIndex: 4, alignSelf: 'center', margin: '0 16px', display: 'flex', justifyContent: 'center', width: 'calc(100% - 32px)' }}>
+              <RotationLockCard dark onCheck={() => void checkAgain()} onForce={() => setForceSideways(true)} />
+            </div>
+          )}
+
+          {/* "Record Anyway": a quiet reminder that the sideways video is turned upright later */}
+          {forceSideways && isPortrait && (
+            <div
+              role="status"
+              style={{
+                position: 'relative',
+                zIndex: 4,
+                alignSelf: 'center',
+                margin: '0 16px',
+                background: 'rgba(15,23,42,0.72)',
+                color: '#E2E8F0',
+                border: '1px solid rgba(255,255,255,0.25)',
+                borderRadius: 999,
+                padding: '7px 14px',
+                fontSize: 13,
+                fontWeight: 600,
+                pointerEvents: 'none',
+              }}
+            >
+              ↻ Hold phone sideways — video will auto-rotate 90°
+            </div>
+          )}
+
           {/* Non-blocking portrait orientation warning */}
-          {mustRotate && (
+          {mustRotate && !lockSuspected && (
             <div
               role="status"
               style={{
@@ -647,6 +850,9 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               justifyContent: 'center',
               gap: 14,
               padding: '18px 16px 26px',
+              paddingBottom: 'max(26px, env(safe-area-inset-bottom))',
+              paddingLeft: 'max(16px, env(safe-area-inset-left))',
+              paddingRight: 'max(16px, env(safe-area-inset-right))',
               background: 'linear-gradient(0deg, rgba(2,6,23,0.82) 0%, rgba(2,6,23,0) 100%)',
             }}
           >
