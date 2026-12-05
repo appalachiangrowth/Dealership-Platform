@@ -132,13 +132,12 @@ export class AiService {
   }
 
   /**
-   * One part (≤ 12 frames) of a walkaround video, plus the dealer's voice on the first part.
-   * Each frame comes back with its angle and a strict framing verdict (cut off, too close, blocked, dark, tilted …);
-   * the portal keeps the best usable frame per angle as the listing photos.
+   * One part (≤ 15 frames) of a walkaround video, plus the dealer's voice on the first part.
+   * Each frame comes back with its angle and framing verdict; the portal keeps the best usable frames in dealership gallery order.
    */
   async analyzeVideo(tenantId: string, body: { frames?: unknown; audio?: unknown }) {
     const t0 = Date.now();
-    const frames = images(body.frames, 12, 1_000_000);
+    const frames = images(body.frames, 15, 1_500_000);
     if (!frames.length) throw new BadRequestException('No pictures received from the video.');
     const c = this.guard(tenantId);
     if (!c.oai) throw new BadRequestException('The video feature needs Gemini, OpenRouter or Qwen. Set AI_PROVIDER=gemini in the backend .env.');
@@ -158,7 +157,7 @@ export class AiService {
       return [{ role: 'user', content: parts }];
     };
     let audioUsed = audio !== '';
-    const maxTok = Math.min(6000, 1400 + 80 * frames.length);
+    const maxTok = Math.min(6000, 1600 + 90 * frames.length);
     let r: { text: string; usage: unknown };
     try {
       r = await oaiCall(build(audioUsed), maxTok, true);

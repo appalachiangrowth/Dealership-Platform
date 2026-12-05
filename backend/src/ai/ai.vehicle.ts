@@ -169,13 +169,13 @@ RULES
 - seen_vehicle: make and model from badges/shape, e.g. "Buick Lucerne", or null.
 - Colours: closest plain name from the allowed list; ambiguous lighting → confidence medium/low.
 - Do NOT report the interior colour or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
-- frames: one entry for EVERY frame. Judge each frame strictly, as a photo a dealership would publish in its inventory listing.
+- frames: one entry for EVERY frame. Judge each frame as a photo a car dealership would publish in its inventory listing, aiming to capture a complete 8–15 photo dealership gallery (all exterior angles + dashboard + front & rear interior + wheels/trunk/engine).
   n = frame number.
-  angle = what the frame mainly shows: front_three_quarter (front corner: the front AND one side visible), front (straight-on front), side_driver (full side profile, left/driver side), side_passenger (full side profile, right/passenger side), rear_three_quarter (rear corner: the back AND one side visible), rear (straight-on back), wheels (close view of a wheel / tyre), interior_front (front cabin: front seats, steering wheel), dashboard (dashboard / centre screen, straight on), interior_rear (back seats), engine_or_trunk (open engine bay, or open trunk / cargo area), odometer (instrument cluster close-up), vin_label (VIN sticker or plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a moment between two shots).
-  full_vehicle = true only if the WHOLE car body is inside the frame with a little space around it: both bumpers, the roof and the wheels visible, nothing cut by the frame edge. false for every close-up and interior frame.
-  reject = "none" when the frame is good enough to publish, otherwise the main problem: cut_off (half a car, or a bumper, roof or wheel cut by the frame edge), too_close (zoomed into one panel, door, light or badge instead of the whole car), blocked (a person, hand, finger, pole or another vehicle covers part of the car), dark, overexposed (washed out or sun glare), tilted (the car or the horizon is visibly slanted), blurry (motion blur or out of focus), not_vehicle (no car, or a moment between two shots).
-  quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed). A frame with a reject reason is quality 2 or lower.
-  vin_label, odometer and document frames are only read for data: they are never used as listing photos.
+  angle = what the frame mainly shows: front_three_quarter (front corner: the front AND one side visible — hero cover shot), front (straight-on front), side_passenger (full or near-full passenger/right side profile), rear_three_quarter (rear corner: the back AND one side visible), rear (straight-on back), side_driver (full or near-full driver/left side profile), dashboard (steering wheel, instrument cluster, and/or center infotainment screen), interior_front (front cabin: driver & passenger seats), interior_rear (rear bench / back seats), wheels (clean alloy wheel / tire shot), engine_or_trunk (open trunk / cargo area or open engine bay), odometer (close-up of mileage digits on the instrument cluster), vin_label (close-up of VIN sticker or plate), document (paperwork), other (anything else, e.g. ground, sky, a building, a person, a transition blur).
+  full_vehicle = true if the main exterior body of the car is well-composed in frame (including near-full shots where a tire edge, mirror, or bumper tip is near the frame border). false only if half the car or a major end is missing, or for close-ups and interior shots.
+  reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (half the car or a major section is missing — do NOT reject good 3/4 or side shots just because a tire edge or mirror touches the border), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine_or_trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
+  quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed; 3-4 = good, usable dealership photo). A frame with a reject reason is quality 2 or lower.
+  vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
 - spoken_notes: short, clean bullet notes of what the dealer SAID that a buyer should know (e.g. "New tyres", "One owner"). Only things actually said. No filler. [] if nothing useful.
 - Never guess accidents, owners or mechanical condition. visible_condition_notes = visible damage, wear or warning lights only.
@@ -254,18 +254,19 @@ export function normFrames(input: any, max: number) {
 }
 
 /* ---------- walkaround video: framing verdicts ---------- */
-/** angles a video frame can show; the first 11 can become listing photos (in this order: the hero front ¾ first) */
+/** angles a video frame can show; the first 11 can become listing photos (in dealership gallery order: hero front ¾ first) */
 export const VIDEO_ANGLES = [
-  'front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver', 'wheels',
-  'interior_front', 'dashboard', 'interior_rear', 'engine_or_trunk', 'odometer', 'vin_label', 'document', 'other',
+  'front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver',
+  'dashboard', 'interior_front', 'interior_rear', 'wheels', 'engine_or_trunk', 'odometer', 'vin_label', 'document', 'other',
 ];
 export const GALLERY_ANGLES = VIDEO_ANGLES.slice(0, 11);
-/** whole-car angles: only usable when the whole car is in the frame */
+/** whole-car angles: only usable when the main vehicle body is well-composed */
 export const EXTERIOR_ANGLES = ['front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver'];
 const REJECTS = ['none', 'cut_off', 'too_close', 'blocked', 'dark', 'overexposed', 'tilted', 'blurry', 'not_vehicle'];
-/** older / photo-mode angle names → video angles */
+/** older / photo-mode / alias angle names → video angles */
 const LEGACY_ANGLE: Record<string, string> = {
   front_left: 'front_three_quarter', front_right: 'front_three_quarter', left: 'side_driver', right: 'side_passenger',
+  driver_side: 'side_driver', passenger_side: 'side_passenger',
   rear_left: 'rear_three_quarter', rear_right: 'rear_three_quarter', wheel: 'wheels', console: 'dashboard', front_seats: 'interior_front',
   rear_seats: 'interior_rear', trunk: 'engine_or_trunk', engine: 'engine_or_trunk', detail: 'other', damage: 'other',
 };
@@ -274,8 +275,8 @@ const yes = (v: unknown) => v === true || v === 'true' || v === 1;
 export type VideoFrame = { n: number; angle: string; quality: number; full_vehicle: boolean; reject: string; usable: boolean };
 
 /**
- * The AI's verdict on each video frame, made strict: a whole-car angle without the whole car in the frame is cut off,
- * any reject reason caps the quality at 2, and only good frames of a listing angle are usable as photos.
+ * Normalizes AI frame verdicts: keeps crisp, well-composed exterior and interior shots usable (even if a tire edge
+ * or mirror is near the border), caps rejected frames at quality 2, and excludes VIN/odometer/document frames from gallery.
  */
 export function normVideoFrames(input: any, max: number): VideoFrame[] {
   const out = new Map<number, VideoFrame>();
@@ -288,7 +289,7 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     let quality = Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3)));
     const full = yes(x.full_vehicle);
     let reject = REJECTS.includes(String(x.reject)) ? String(x.reject) : 'none';
-    if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !full) reject = 'cut_off';
+    if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !full && quality <= 2) reject = 'cut_off';
     if (reject === 'none' && angle === 'other') reject = 'not_vehicle';
     if (reject !== 'none') quality = Math.min(quality, 2);
     const usable = reject === 'none' && quality >= 3 && GALLERY_ANGLES.includes(angle);

@@ -33,6 +33,7 @@ import { useMobileFormFocus } from '@/lib/use-mobile-form';
 import { VinScannerModal } from '@/components/VinScannerModal';
 import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
+import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
   aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, extractAudio, extractFrames, FULL_Q, FULL_SIDE, mergeVideo, nextPhotoId, Photo, pickVideoGallery, shrink, Vid,
   VideoFrameVerdict, vinOk,
@@ -332,6 +333,7 @@ export default function AiAddVehiclePage() {
   const [vNotes, setVNotes] = useState<Note[]>([]);
   const [vDone, setVDone] = useState(false);
   const [vDrop, setVDrop] = useState(false);
+  const [videoRecorderOpen, setVideoRecorderOpen] = useState(false);
 
   // only you
   const [you, setYou] = useState<You>({ price: '', condition: 'Used', owners: '', accidents: '', notes: '' });
@@ -711,7 +713,11 @@ export default function AiAddVehiclePage() {
   const videoPhotos = async () => {
     const v = vid.current!;
     const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
-    const { picked, missing } = pickVideoGallery(verdicts, (n) => v.frames[n - 1]?.sc ?? 0);
+    const { picked, missing } = pickVideoGallery(
+      verdicts,
+      (n) => v.frames[n - 1]?.sc ?? 0,
+      (n) => v.frames[n - 1]?.t ?? n,
+    );
     vMissing.current = missing;
     const out: Photo[] = [];
     let k = 0;
@@ -1557,20 +1563,9 @@ export default function AiAddVehiclePage() {
                     >
                       <b>Drop the video here</b>
                       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
-                        <label className="btn p">
-                          <input
-                            type="file"
-                            accept="video/*"
-                            capture="environment"
-                            className="sr"
-                            onChange={(e) => {
-                              const f = e.target.files?.[0];
-                              e.target.value = '';
-                              if (f) void handleVideo(f);
-                            }}
-                          />
+                        <button type="button" className="btn p" onClick={() => setVideoRecorderOpen(true)}>
                           🎥 Record video
-                        </label>
+                        </button>
                         <label className="btn">
                           <input
                             type="file"
@@ -1604,6 +1599,11 @@ export default function AiAddVehiclePage() {
                       <NoteBox key={i} n={n} />
                     ))}
                   </div>
+                  <LandscapeVideoRecorder
+                    open={videoRecorderOpen}
+                    onClose={() => setVideoRecorderOpen(false)}
+                    onVideoReady={(f) => void handleVideo(f)}
+                  />
                 </div>
               )}
 

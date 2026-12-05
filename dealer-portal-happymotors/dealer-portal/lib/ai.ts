@@ -35,7 +35,7 @@ export type Photo = {
 
 export const ANGLE_ORDER = [
   'front_three_quarter', 'front_left', 'front', 'front_right', 'side_passenger', 'right', 'rear_three_quarter', 'rear_right', 'rear', 'rear_left', 'side_driver', 'left',
-  'wheels', 'wheel', 'interior_front', 'dashboard', 'odometer', 'console', 'front_seats', 'interior_rear', 'rear_seats', 'engine_or_trunk', 'trunk', 'engine',
+  'dashboard', 'console', 'interior_front', 'front_seats', 'interior_rear', 'rear_seats', 'wheels', 'wheel', 'engine_or_trunk', 'trunk', 'engine', 'odometer',
   'detail', 'damage', 'other', 'document', 'vin_label',
 ];
 export const ANGLE_LABEL: Record<string, string> = {
@@ -107,7 +107,7 @@ export type Vid = {
 /** listing photo size (longest side) and JPEG quality; the AI gets a smaller copy */
 export const FULL_SIDE = 1920;
 export const FULL_Q = 0.92;
-const AI_SIDE = 640;
+const AI_SIDE = 768;
 const AI_Q = 0.8;
 
 /** Resolves once the frame at the new time is decoded and drawable (not just when `seeked` fires). */
@@ -233,9 +233,9 @@ export function sharpness(el: HTMLVideoElement) {
 }
 
 /** a moment this much softer than its sharpest neighbour is motion blur */
-export const BLUR_RATIO = 0.45;
+export const BLUR_RATIO = 0.4;
 /** signature difference below which two moments show the same view */
-export const DUP_DIFF = 8;
+export const DUP_DIFF = 5;
 
 /**
  * Which moments go to the AI (pure, so it can be tested):
@@ -296,9 +296,9 @@ export function chooseCandidates(
 }
 
 /**
- * Look through the video (25–40 evenly spaced moments), drop blurry, badly lit and repeated moments,
- * and keep the 15–20 best. Each one is fine-tuned a fraction of a second either way to the sharpest frame and
- * captured at full size (up to 1920 px, JPEG 0.92) for the listing, plus a small copy for the AI.
+ * Look through the video (40–60 timestamps, densely sampling the second half where interior/dashboard/odometer are filmed),
+ * drop blurry, badly lit and repeated moments, and keep 24–30 well-spaced frames at 768px for the AI.
+ * Each kept frame is fine-tuned to the sharpest moment and captured at full size (up to 1920 px, JPEG 0.92).
  */
 export async function extractFrames(file: Blob, onProgress: (pct: number) => void): Promise<Vid> {
   const url = URL.createObjectURL(file);
@@ -313,19 +313,32 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   });
   const dur = el.duration;
   if (!Number.isFinite(dur) || dur < 3) throw new Error('The video is too short. Film at least 30 seconds around the car.');
-  const nc = Math.max(25, Math.min(40, Math.round(dur / 1.5))); // moments looked at (on the device)
-  const want = Math.max(15, Math.min(20, Math.round(dur / 4))); // moments sent to the AI
-  const step = (dur - 0.6) / (nc - 1);
+  const nc = Math.max(40, Math.min(60, Math.round(dur * 1.2))); // 40–60 candidate timestamps
+  const want = Math.min(nc, Math.max(24, Math.min(30, Math.round(dur / 2)))); // 24–30 frames sent to AI
+  const startT = 0.3;
+  const endT = Math.max(startT + 0.5, dur - 0.2);
+  const midT = startT + (endT - startT) * 0.5;
+  const firstCount = Math.round(nc * 0.4);
+  const secondCount = nc - firstCount;
+  const times: number[] = [];
+  for (let i = 0; i < firstCount; i++) {
+    const frac = firstCount > 1 ? i / (firstCount - 1) : 0;
+    times.push(startT + (midT - startT) * frac);
+  }
+  for (let i = 1; i <= secondCount; i++) {
+    times.push(midT + ((endT - midT) * i) / secondCount);
+  }
+  const avgStep = (endT - startT) / Math.max(1, nc - 1);
   const seen: (FrameStats & { t: number })[] = [];
-  for (let i = 0; i < nc; i++) {
-    const t = Math.min(dur - 0.2, 0.3 + step * i);
+  for (let i = 0; i < times.length; i++) {
+    const t = Math.min(dur - 0.15, times[i]);
     await seek(el, t);
     seen.push({ t, ...measure(el) });
-    if (i % 3 === 0) onProgress(Math.round((i / nc) * 70));
+    if (i % 3 === 0) onProgress(Math.round((i / times.length) * 70));
   }
   const { keep, drop } = chooseCandidates(seen, want);
   const frames: VidFrame[] = [];
-  const nudge = Math.min(0.2, step / 3);
+  const nudge = Math.min(0.2, avgStep / 3);
   for (let k = 0; k < keep.length; k++) {
     const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-nudge, 0, nudge], seen[keep[k]].sn);
     const big = grab(el, FULL_SIDE);
@@ -365,28 +378,83 @@ export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: nu
 }
 
 /* ---------- walkaround video: the listing photos ---------- */
-/** listing angles, in dealership order: hero front ¾ → around the outside → wheel → inside → engine / trunk */
+/** listing angles, in dealership order: hero front ¾ → exterior walk-around → dashboard → interior → wheels → engine / trunk */
 export const GALLERY_ORDER = [
-  'front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver', 'wheels',
-  'interior_front', 'dashboard', 'interior_rear', 'engine_or_trunk',
+  'front_three_quarter',
+  'front',
+  'side_passenger',
+  'rear_three_quarter',
+  'rear',
+  'side_driver',
+  'dashboard',
+  'interior_front',
+  'interior_rear',
+  'wheels',
+  'engine_or_trunk',
 ];
 export const EXTERIOR_ANGLES = GALLERY_ORDER.slice(0, 6);
+const MULTI_ANGLE_ALLOW = new Set([
+  'front_three_quarter',
+  'side_passenger',
+  'rear_three_quarter',
+  'side_driver',
+  'dashboard',
+  'interior_front',
+  'engine_or_trunk',
+]);
 export type VideoFrameVerdict = { n: number; angle: string; quality: number; usable?: boolean; reject?: string; full_vehicle?: boolean };
 
 /**
- * The best usable frame of each angle, in listing order (pure). Frames the AI rejected (cut off, too close, blocked,
- * dark, tilted, blurry …), VIN / odometer / paperwork close-ups and repeats of an angle are left out: no padding.
- * `missing` = the outside angles the video had no good frame of.
+ * Selects a dealership-grade gallery (up to 15 photos) in standard listing order:
+ * front_three_quarter first → exterior walk-around → dashboard → interior_front → interior_rear → wheels → engine_or_trunk.
+ * Keeps the best usable frame per angle, plus up to one distinct secondary frame for multi-view angles
+ * when well-spaced in the video. VIN / odometer / paperwork frames remain excluded from the public gallery.
  */
-export function pickVideoGallery(verdicts: VideoFrameVerdict[], sharp: (n: number) => number) {
-  const best = new Map<string, VideoFrameVerdict>();
+export function pickVideoGallery(verdicts: VideoFrameVerdict[], sharp: (n: number) => number, frameTime?: (n: number) => number) {
+  const byAngle = new Map<string, VideoFrameVerdict[]>();
   for (const v of verdicts) {
     if (!v.usable || !GALLERY_ORDER.includes(v.angle)) continue;
-    const b = best.get(v.angle);
-    if (!b || v.quality > b.quality || (v.quality === b.quality && sharp(v.n) > sharp(b.n))) best.set(v.angle, v);
+    const list = byAngle.get(v.angle) || [];
+    list.push(v);
+    byAngle.set(v.angle, list);
   }
-  const picked = GALLERY_ORDER.filter((a) => best.has(a)).map((a) => best.get(a)!);
-  return { picked, missing: EXTERIOR_ANGLES.filter((a) => !best.has(a)) };
+  for (const list of byAngle.values()) {
+    list.sort((a, b) => b.quality - a.quality || sharp(b.n) - sharp(a.n));
+  }
+  const picked: VideoFrameVerdict[] = [];
+  const primaryOnly: VideoFrameVerdict[] = [];
+  const secondaryPool: { angleIdx: number; frame: VideoFrameVerdict }[] = [];
+
+  GALLERY_ORDER.forEach((angle, angleIdx) => {
+    const list = byAngle.get(angle);
+    if (!list?.length) return;
+    const first = list[0];
+    primaryOnly.push(first);
+    if (MULTI_ANGLE_ALLOW.has(angle) && list.length > 1) {
+      const t1 = frameTime ? frameTime(first.n) : first.n;
+      const second = list.find((cand) => {
+        if (cand.quality < 3) return false;
+        const t2 = frameTime ? frameTime(cand.n) : cand.n;
+        return frameTime ? Math.abs(t2 - t1) >= 2.5 : Math.abs(cand.n - first.n) >= 3;
+      });
+      if (second) secondaryPool.push({ angleIdx, frame: second });
+    }
+  });
+
+  const maxTotal = 15;
+  const extrasByAngle = new Map<string, VideoFrameVerdict>();
+  for (const item of secondaryPool) {
+    if (primaryOnly.length + extrasByAngle.size >= maxTotal) break;
+    extrasByAngle.set(item.frame.angle, item.frame);
+  }
+
+  for (const p of primaryOnly) {
+    picked.push(p);
+    const extra = extrasByAngle.get(p.angle);
+    if (extra) picked.push(extra);
+  }
+
+  return { picked, missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
 }
 
 /** The sound of a video / voice note as 16 kHz mono WAV (base64). { silent } when nobody talks. */
