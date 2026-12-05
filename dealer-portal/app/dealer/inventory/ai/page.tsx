@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
   VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
@@ -875,13 +875,17 @@ export default function AiAddVehiclePage() {
       if (!r.failed.length) break;
       g = pickVideoGallery(verdicts, sharpOf, timeOf, new Set([...exclude, ...failed]));
     }
+    // the final order is picked again from the photos that really were taken and passed the check: a slot whose
+    // newest pick was never taken (out of rounds) is filled by the best checked photo instead of staying empty.
+    // The picker decides the order (slot 1 = the cover); nothing is moved afterwards.
+    g = pickVideoGallery(
+      verdicts.filter((x) => ready.has(x.n)),
+      sharpOf,
+      timeOf,
+      new Set([...exclude, ...failed]),
+    );
     vMissing.current = g.missing;
-    const final = g.picked.filter((x) => ready.has(x.n)).map((x) => ready.get(x.n)!);
-    // the cover is a front ¾ whenever there is one (never a straight-on front)
-    // front right ¾ first, then front left ¾, then a front ¾ of unknown side
-    const heroAngle = FRONT_CORNERS.find((a) => final.some((s) => s.x.angle === a));
-    const hero = heroAngle ? final.findIndex((s) => s.x.angle === heroAngle) : -1;
-    if (hero > 0) final.unshift(...final.splice(hero, 1));
+    const final = g.picked.map((x) => ready.get(x.n)!);
     const out: Photo[] = final.map((s) => ({
       id: nextPhotoId(),
       url: URL.createObjectURL(s.blob),

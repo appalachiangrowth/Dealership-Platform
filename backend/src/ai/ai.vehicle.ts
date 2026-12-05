@@ -198,6 +198,7 @@ RULES
     document: paperwork
     other: anything else (ground, sky, a building, a person, a moment between two shots)
   If you can't tell the side of a front or rear corner, use front_three_quarter or rear_three_quarter; for rear seats you can't place, interior_rear.
+  facing (outside views only, else "none"): where the car's NOSE (front bumper) points in the picture, as you see it: "left" or "right" (also when it points diagonally, as in every corner shot and side profile), "toward" (nose straight at the camera, both headlights equally visible: a straight front) or "away" (tail straight at the camera: a straight rear). Look only at the picture, not at the car's own sides. This is the most important field for corners and profiles: answer it carefully for every outside frame.
   IMPORTANT:
     - An open hood / engine bay is engine; an open rear cargo area is trunk (two different photos).
     - Labels are NEVER listing photos: a door-jamb VIN sticker, barcode label, compliance / emissions decal, tyre-pressure placard, window (Monroney) sticker or windshield VIN plate MUST be vin_label (never a cabin or outside angle). A clean shot of the whole gauge cluster IS a listing photo: instrument_cluster.
@@ -215,7 +216,7 @@ RULES
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
 export const VIDEO_SHAPE =
-  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_right_three_quarter|front_left_three_quarter|front|left_side_profile|rear_left_three_quarter|rear|rear_right_three_quarter|right_side_profile|wheels|instrument_cluster|dashboard_wide|trunk|front_seats|rear_seats_straight|rear_seats_side_angle|engine|front_three_quarter|rear_three_quarter|interior_rear|vin_label|document|other","is_full_view":true,"bottom_edge":"bottom|left|top|right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5,"cover_score":0,"side":"driver|passenger|unknown|none","is_vin_or_gauge":false}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
+  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_right_three_quarter|front_left_three_quarter|front|left_side_profile|rear_left_three_quarter|rear|rear_right_three_quarter|right_side_profile|wheels|instrument_cluster|dashboard_wide|trunk|front_seats|rear_seats_straight|rear_seats_side_angle|engine|front_three_quarter|rear_three_quarter|interior_rear|vin_label|document|other","is_full_view":true,"bottom_edge":"bottom|left|top|right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5,"cover_score":0,"side":"driver|passenger|unknown|none","is_vin_or_gauge":false,"facing":"left|right|toward|away|none"}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
 
 export const CLOSEUP_PROMPT = `Read these close-ups from a car walkaround video very carefully.
 - VIN: the 17-character Vehicle Identification Number on a sticker or plate (it never contains I, O or Q; confusable: 0/D, 1/7, 5/S, 8/B, 2/Z). Copy it character by character. If unsure about a character, give up to 3 full alternatives in candidates.
@@ -300,7 +301,7 @@ export function normFrames(input: any, max: number) {
  * Version of the server side of the video photo pipeline (prompts + rules). Part of the video cache key: change it
  * whenever the video prompts or the frame rules change, so old cached results are not reused.
  */
-export const VIDEO_SERVER_VERSION = 'v7-2026-12-05';
+export const VIDEO_SERVER_VERSION = 'v8-2026-12-05';
 /** the 16 listing angles, in the dealership reference order (slot 1 = front right ¾ hero cover) */
 export const SLOT_ANGLES = [
   'front_right_three_quarter', 'front_left_three_quarter', 'front', 'left_side_profile',
@@ -331,6 +332,25 @@ const LEGACY_ANGLE: Record<string, string> = {
   interior_front: 'front_seats', rear_seats: 'interior_rear', wheel: 'wheels', engine_or_trunk: 'trunk', cargo: 'trunk',
   detail: 'other', damage: 'other',
 };
+/**
+ * Left / right from where the car's nose points in the picture (a plain visual fact the AI gets right far more often
+ * than "which of the car's own sides is this"). Matches the reference grid: front right ¾ = nose to the right, front
+ * left ¾ = nose to the left, rear right ¾ = side runs off to the right (nose right), rear left ¾ = nose left, left side
+ * profile = car faces left, right side profile = car faces right. A "corner" whose nose points straight at the camera
+ * is really the straight front (straight away = the straight rear).
+ */
+export function angleFromFacing(angle: string, facing: string): string {
+  const f = facing === 'left' || facing === 'right' || facing === 'toward' || facing === 'away' ? facing : '';
+  if (!f) return angle;
+  const frontCorner = ['front_right_three_quarter', 'front_left_three_quarter', 'front_three_quarter'].includes(angle);
+  const rearCorner = ['rear_right_three_quarter', 'rear_left_three_quarter', 'rear_three_quarter'].includes(angle);
+  const profile = angle === 'left_side_profile' || angle === 'right_side_profile';
+  if (frontCorner) return f === 'right' ? 'front_right_three_quarter' : f === 'left' ? 'front_left_three_quarter' : f === 'toward' ? 'front' : angle;
+  if (rearCorner) return f === 'right' ? 'rear_right_three_quarter' : f === 'left' ? 'rear_left_three_quarter' : f === 'away' ? 'rear' : angle;
+  if (profile) return f === 'right' ? 'right_side_profile' : f === 'left' ? 'left_side_profile' : angle;
+  return angle;
+}
+
 /** a generic corner with a known side → the left / right corner (left = driver, right = passenger) */
 function sidedCorner(angle: string, side: string): string {
   if (angle === 'front_three_quarter') return side === 'passenger' ? 'front_right_three_quarter' : side === 'driver' ? 'front_left_three_quarter' : angle;
@@ -391,7 +411,9 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     const a = String(x.angle ?? '');
     const sd = String(x.side ?? '').toLowerCase();
     const side0 = sd === 'driver' || sd === 'left' ? 'driver' : sd === 'passenger' || sd === 'right' ? 'passenger' : 'unknown';
-    const angle = sidedCorner(VIDEO_ANGLES.includes(a) ? a : LEGACY_ANGLE[a] || 'other', side0);
+    const facing = String(x.facing ?? '').toLowerCase();
+    // the nose direction (when given) decides left / right over the AI's own side label
+    const angle = angleFromFacing(sidedCorner(VIDEO_ANGLES.includes(a) ? a : LEGACY_ANGLE[a] || 'other', side0), facing);
     let quality = Math.max(1, Math.min(5, Math.trunc(Number(x.quality) || 3)));
     const is_full_view = x.is_full_view !== undefined ? yes(x.is_full_view) : yes(x.full_vehicle);
     const bottom_edge = bottomEdgeOf(x);

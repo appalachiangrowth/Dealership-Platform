@@ -608,7 +608,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p9-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p10-2026-12-05';
 
 const SLICE = 256 * 1024;
 /**
@@ -806,8 +806,10 @@ export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[num
  * 2. The 16 fixed slots in GALLERY_SLOTS order (the reference grid), each with the best-ranked frame of its exact angle:
  *    front right ¾ (cover) · front left ¾ · front · left side · rear left ¾ · rear · rear right ¾ · right side · wheel ·
  *    gauge cluster · dashboard · trunk · front seats · rear seats straight · rear seats from the side · engine bay.
- *    A generic corner / rear-seat answer only fills a matching slot that is still empty. A slot the video has no frame
- *    for is left out; the others keep their order. A clean photo the dealer snapped wins its own slot only.
+ *    Slots 1 + 2 (front corners): #1 = the best front ¾ (front right first when it is as clean), #2 = the opposite corner
+ *    when a clean shot of it exists, else the next best front ¾. Other slots: the exact angle and its generic answers
+ *    are ranked together (cleanest first). A slot the video has no frame for is left out; the others keep their order.
+ *    A clean photo the dealer snapped wins its own slot only.
  * 3. Fewer than 18 photos: filled up to 18 with the next best ranked frames, each at least 1.2 s from every photo
  *    already picked; these extras go after slot 16, best first. Max 20.
  * Every tie is broken by frame number (ascending).
@@ -840,18 +842,41 @@ export function pickVideoGallery(
   const used = new Set<number>();
   const far = (v: VideoFrameVerdict, from: VideoFrameVerdict[]) => from.every((p) => Math.abs(frameTime(v.n) - frameTime(p.n)) >= MIN_GAP_S);
   const filled = new Map<string, VideoFrameVerdict>();
-  // slots 1 → 16 in order; a missing angle just leaves its slot out (the others keep their order)
-  for (const slot of GALLERY_SLOTS) {
-    let v = (byAngle.get(slot) || []).find((x) => !used.has(x.n)) || null;
-    const generic = SLOT_FALLBACK[slot];
-    if (!v && generic) {
-      const partner = filled.get(SLOT_PAIR[slot]);
-      v = (byAngle.get(generic) || []).find((x) => !used.has(x.n) && (!partner || far(x, [partner]))) || null;
-    }
-    if (v) {
-      filled.set(slot, v);
-      used.add(v.n);
-    }
+  const take = (slot: string, v: VideoFrameVerdict | null | undefined) => {
+    if (!v) return;
+    filled.set(slot, v);
+    used.add(v.n);
+  };
+  // the candidates of a slot: its exact angle AND the generic answers for it, ranked together (the tier decides, so a
+  // clean generic shot beats a blurry exact one; on a tie the exact angle wins)
+  const candidates = (slot: string, partner?: VideoFrameVerdict) => {
+    const exact = (byAngle.get(slot) || []).filter((x) => !used.has(x.n));
+    const g = SLOT_FALLBACK[slot];
+    const generic = g ? (byAngle.get(g) || []).filter((x) => !used.has(x.n) && (!partner || far(x, [partner]))) : [];
+    const sc = (x: VideoFrameVerdict) => score(x) + (x.angle === slot ? 500 : 0);
+    return [...exact, ...generic].sort((a, b) => sc(b) - sc(a) || a.n - b.n);
+  };
+
+  // slots 1 + 2: the two front corners. #1 = the cover: the best front ¾ of all (the front RIGHT one wins whenever it is
+  // as clean as the front left one). #2 = the opposite corner if a clean shot of it exists, otherwise the next best
+  // front ¾ (another moment). So a blurry corner never becomes the cover over a clean one.
+  const fronts = pool.filter((x) => FRONT_CORNERS.includes(x.angle));
+  const heroScore = (x: VideoFrameVerdict) => score(x) + (x.angle === 'front_right_three_quarter' ? 150_000 : x.angle === 'front_left_three_quarter' ? 50_000 : 0);
+  const hero = fronts.slice().sort((a, b) => heroScore(b) - heroScore(a) || a.n - b.n)[0];
+  if (hero) {
+    take('front_right_three_quarter', hero);
+    const other = hero.angle === 'front_right_three_quarter' ? 'front_left_three_quarter' : hero.angle === 'front_left_three_quarter' ? 'front_right_three_quarter' : null;
+    const rest = fronts.filter((x) => !used.has(x.n) && far(x, [hero])).sort(rank);
+    const second =
+      rest.find((x) => (other ? x.angle === other : x.angle !== hero.angle) && frameTier(x) <= 1) ||
+      rest.find((x) => frameTier(x) <= 1) ||
+      rest.find((x) => (other ? x.angle === other : true)) ||
+      rest[0];
+    take('front_left_three_quarter', second);
+  }
+  // slots 3 → 16 in order; a missing angle just leaves its slot out (the others keep their order)
+  for (const slot of GALLERY_SLOTS.slice(2)) {
+    take(slot, candidates(slot, filled.get(SLOT_PAIR[slot]))[0]);
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
