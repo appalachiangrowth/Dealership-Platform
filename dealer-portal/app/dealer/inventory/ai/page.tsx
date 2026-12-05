@@ -713,7 +713,7 @@ export default function AiAddVehiclePage() {
 
   const analyzeVideoInParts = async (audio: string) => {
     const v = vid.current!;
-    const size = 10;
+    const size = 11;
     const parts: { off: number; frames: Vid['frames'] }[] = [];
     for (let i = 0; i < v.frames.length; i += size) parts.push({ off: i, frames: v.frames.slice(i, i + size) });
     let done = 0;

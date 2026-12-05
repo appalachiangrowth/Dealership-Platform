@@ -193,30 +193,17 @@ export function grabLandscape(el: HTMLVideoElement, maxSide: number, rotateDeg: 
   // Already horizontal (landscape): return 1:1 at full crispness
   if (uw > uh) return upright;
 
-  // Portrait or square source: frame into a standard 4:3 horizontal dealership canvas
-  const outW = Math.min(maxSide, Math.max(1200, Math.round((uh * 4) / 3)));
-  const outH = Math.round((outW * 3) / 4);
+  // Portrait or square source: clean horizontal 4:3 center-crop (zero blurred padding)
+  const cropW = uw;
+  const cropH = Math.max(1, Math.round(uw * 0.75));
+  const cropY = Math.max(0, Math.min(uh - cropH, Math.round((uh - cropH) * 0.58)));
   const out = document.createElement('canvas');
-  out.width = outW;
-  out.height = outH;
+  out.width = cropW;
+  out.height = cropH;
   const ctx = out.getContext('2d')!;
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-
-  // Subtle blurred cover-fit background (no harsh black pillarbox bars)
-  ctx.save();
-  ctx.filter = 'blur(24px) brightness(0.72)';
-  const coverSc = Math.max(outW / uw, outH / uh) * 1.08;
-  const bgW = uw * coverSc;
-  const bgH = uh * coverSc;
-  ctx.drawImage(upright, (outW - bgW) / 2, (outH - bgH) / 2, bgW, bgH);
-  ctx.restore();
-
-  // Centered upright vehicle
-  const fitSc = Math.min(outW / uw, outH / uh);
-  const fgW = Math.round(uw * fitSc);
-  const fgH = Math.round(uh * fitSc);
-  ctx.drawImage(upright, Math.round((outW - fgW) / 2), Math.round((outH - fgH) / 2), fgW, fgH);
+  ctx.drawImage(upright, 0, cropY, cropW, cropH, 0, 0, cropW, cropH);
   return out;
 }
 
@@ -399,7 +386,9 @@ export function sharpness(el: HTMLVideoElement) {
 }
 
 /** a moment this much softer than its sharpest neighbour is motion blur */
-export const BLUR_RATIO = 0.4;
+export const BLUR_RATIO = 0.62;
+/** minimum absolute Laplacian sharpness floor to reject motion-blurred pans */
+export const MIN_SHARPNESS = 0.15;
 /** signature difference below which two moments show the same view */
 export const DUP_DIFF = 5;
 
@@ -423,7 +412,7 @@ export function chooseCandidates(
   lit.forEach((i) => {
     let near = 0;
     for (let j = Math.max(0, i - 2); j <= Math.min(list.length - 1, i + 2); j++) if (!drop[j] || drop[j] === 'blurry') near = Math.max(near, list[j].sn);
-    if (list[i].sn < near * BLUR_RATIO || list[i].sn < p75 * 0.12) drop[i] = 'blurry';
+    if (list[i].sn < near * BLUR_RATIO || list[i].sn < Math.max(MIN_SHARPNESS, p75 * 0.22)) drop[i] = 'blurry';
   });
   // the sharpest of each group of near-identical views wins
   const bySharp = lit.filter((i) => !drop[i]).sort((a, b) => list[b].sn - list[a].sn);
@@ -479,8 +468,8 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   });
   const dur = el.duration;
   if (!Number.isFinite(dur) || dur < 3) throw new Error('The video is too short. Film at least 30 seconds around the car.');
-  const nc = Math.max(40, Math.min(60, Math.round(dur * 1.2))); // 40–60 candidate timestamps
-  const want = Math.min(nc, Math.max(24, Math.min(30, Math.round(dur / 2)))); // 24–30 frames sent to AI
+  const nc = Math.max(45, Math.min(64, Math.round(dur * 1.3))); // 45–64 candidate timestamps
+  const want = Math.min(nc, Math.max(26, Math.min(32, Math.round(dur / 1.8)))); // up to 32 frames sent to AI
   const startT = 0.3;
   const endT = Math.max(startT + 0.5, dur - 0.2);
   const midT = startT + (endT - startT) * 0.5;
@@ -494,7 +483,6 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   for (let i = 1; i <= secondCount; i++) {
     times.push(midT + ((endT - midT) * i) / secondCount);
   }
-  const avgStep = (endT - startT) / Math.max(1, nc - 1);
   const seen: (FrameStats & { t: number })[] = [];
   for (let i = 0; i < times.length; i++) {
     const t = Math.min(dur - 0.15, times[i]);
@@ -504,9 +492,8 @@ export async function extractFrames(file: Blob, onProgress: (pct: number) => voi
   }
   const { keep, drop } = chooseCandidates(seen, want);
   const frames: VidFrame[] = [];
-  const nudge = Math.min(0.2, avgStep / 3);
   for (let k = 0; k < keep.length; k++) {
-    const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-nudge, 0, nudge], seen[keep[k]].sn);
+    const best = await sharpestAt({ el, dur }, seen[keep[k]].t, [-0.35, -0.17, 0, 0.17, 0.35], seen[keep[k]].sn);
     frames.push({ t: best.t, sc: best.sc, blob: null, data: grab(el, AI_SIDE).toDataURL('image/jpeg', AI_Q).split(',')[1] });
     onProgress(70 + Math.round(((k + 1) / keep.length) * 30));
   }
@@ -556,7 +543,7 @@ export async function bigFrame(
 }
 
 /* ---------- walkaround video: the listing photos ---------- */
-/** listing angles, in dealership order: hero front ¾ → exterior walk-around → dashboard → interior → wheels → engine / trunk */
+/** listing angles, in dealership order: hero front ¾ → exterior walk-around → dashboard → interior → wheels → engine → trunk */
 export const GALLERY_ORDER = [
   'front_three_quarter',
   'front',
@@ -568,7 +555,8 @@ export const GALLERY_ORDER = [
   'interior_front',
   'interior_rear',
   'wheels',
-  'engine_or_trunk',
+  'engine',
+  'trunk',
 ];
 export const EXTERIOR_ANGLES = GALLERY_ORDER.slice(0, 6);
 const MULTI_ANGLE_ALLOW = new Set([
@@ -578,7 +566,8 @@ const MULTI_ANGLE_ALLOW = new Set([
   'side_driver',
   'dashboard',
   'interior_front',
-  'engine_or_trunk',
+  'engine',
+  'trunk',
 ]);
 export type VideoFrameVerdict = {
   n: number;
