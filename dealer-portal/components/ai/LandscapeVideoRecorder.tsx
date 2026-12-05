@@ -170,6 +170,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   const [touch, setTouch] = useState(false);
   useEffect(() => setTouch(isTouchDevice()), []);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const startButtonRef = useRef<HTMLButtonElement | null>(null);
   // rotation lock: the phone is held sideways but the screen stays portrait (OS lock), or it simply stays portrait
   const [tiltSideways, setTiltSideways] = useState(false);
   const [portraitLong, setPortraitLong] = useState(false);
@@ -306,6 +307,20 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   useEffect(() => {
     if (!isPortrait && forceSideways && !recording) setForceSideways(false);
   }, [isPortrait, forceSideways, recording]);
+
+  // the guide on a phone: the moment "Start Recording" unlocks (turned sideways, or opened already sideways, or
+  // "Record Anyway"), scroll the guide down to it once the turn has finished re-laying out the page
+  useEffect(() => {
+    if (!open || stage !== 'guide' || !touch || mustRotate) return;
+    const t = setTimeout(() => {
+      try {
+        startButtonRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch {
+        /* ignore */
+      }
+    }, 120);
+    return () => clearTimeout(t);
+  }, [open, stage, touch, mustRotate]);
 
   /** "Check Again": full screen + landscape lock once more, and read the orientation right now */
   const checkAgain = async () => {
@@ -597,11 +612,29 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
             </div>
           )}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {/* display: contents: these join the card's own column, so the Start Recording bar can stick to the card */}
+          <div style={{ display: 'contents' }}>
             {stage === 'guide' && (
               <>
                 {lockSuspected && <RotationLockCard onCheck={() => void checkAgain()} onForce={() => setForceSideways(true)} />}
+                {/* sticky bar: on a short landscape screen "Start Recording" stays visible, one tap away */}
+                <div
+                  style={{
+                    position: 'sticky',
+                    bottom: -24,
+                    zIndex: 2,
+                    margin: '0 -24px',
+                    padding: '8px 24px',
+                    background: 'rgba(255,255,255,0.95)',
+                    backdropFilter: 'blur(6px)',
+                    WebkitBackdropFilter: 'blur(6px)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
                 <button
+                  ref={startButtonRef}
                   type="button"
                   className="lvr-rec"
                   onClick={() => void startCamera()}
@@ -628,6 +661,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                     📱↻ Turn your phone horizontally to start recording
                   </div>
                 )}
+                </div>
               </>
             )}
 

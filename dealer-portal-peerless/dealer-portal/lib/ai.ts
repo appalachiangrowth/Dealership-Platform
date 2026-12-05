@@ -602,7 +602,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p7-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p8-2026-12-05';
 
 const SLICE = 256 * 1024;
 /**
@@ -780,9 +780,10 @@ export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[num
  *    or, if the AI couldn't tell the side, another corner shot at least 1.2 s away). A clean photo the dealer snapped
  *    with the shutter wins its angle over the video frames.
  * 3. Fewer than 18 photos: filled up to 18 with the next best ranked frames (cleanest first), each at least 1.2 s from every photo
- *    already picked; each extra goes right after the photos of its own angle.
- * 4. Order: high-confidence photos first in dealership order (slot 1 = cover), then every lower-confidence photo
- *    (softer, whole car not confirmed, cut off …) at the very end, best first. Max 20.
+ *    already picked; these extras go after all the slots.
+ * 4. Order: the fixed slots in their canonical order, never re-sorted (slot 1 = the front ¾ cover whenever the
+ *    video has one; a dealer's snap only competes within its own angle's slot), then the fill-up photos at the very
+ *    end, best first. Max 20.
  * Every tie is broken by frame number (ascending).
  */
 export function pickVideoGallery(
@@ -847,36 +848,22 @@ export function pickVideoGallery(
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
-  // fill up to the minimum with the next best ranked frames, never two moments closer than 1.2 s
+  // slots 1–14 stay exactly in the canonical dealership order above, whatever their confidence (a front ¾, if the
+  // video has one, is always #1: nothing is re-sorted ahead of it). Only the extra photos that fill up to the
+  // minimum come after them, best first, so weaker or tight-lot shots end up at the very end.
+  const extras: GalleryPick[] = [];
   if (picked.length < GALLERY_MIN) {
     const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
     for (const v of rest) {
-      if (picked.length >= GALLERY_MIN) break;
-      if (!far(v, picked)) continue;
-      const pos = GALLERY_ORDER.indexOf(v.angle);
-      // right after the last photo of the same angle (or of the angles before it)
-      let at = 0;
-      picked.forEach((p, i) => {
-        if (GALLERY_ORDER.indexOf(p.angle) <= pos) at = i + 1;
-      });
-      picked.splice(at, 0, { ...v, slot: 'extra' });
+      if (picked.length + extras.length >= GALLERY_MIN) break;
+      // never two moments closer than 1.2 s
+      if (!far(v, [...picked, ...extras])) continue;
+      extras.push({ ...v, slot: 'extra' });
       used.add(v.n);
     }
   }
-  // best first, weakest last: the high-confidence photos keep the dealership order (slot 1 = cover); every
-  // lower-confidence photo (softer, whole car not confirmed, cut off in a tight lot …) goes to the very end, best first
-  const hi = picked.filter(isHighConfidence);
-  const lo = picked.filter((p) => !isHighConfidence(p));
-  // no clean front ¾ at all: a softer (tier 1) front ¾ still makes a better cover than a straight-on front
-  if (!hi.some((p) => p.angle === 'front_three_quarter')) {
-    const softHero = lo.find((p) => p.angle === 'front_three_quarter' && frameTier(p) <= 1);
-    if (softHero) {
-      lo.splice(lo.indexOf(softHero), 1);
-      hi.unshift(softHero);
-    }
-  }
-  lo.sort((a, b) => score(b) - score(a) || a.n - b.n);
-  return { picked: [...hi, ...lo].slice(0, GALLERY_MAX), missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
+  extras.sort((a, b) => score(b) - score(a) || a.n - b.n);
+  return { picked: [...picked, ...extras].slice(0, GALLERY_MAX), missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
 }
 
 /** a dealer's own shutter photo that is clean enough to win its angle (not a label, not cut off / blurry / dark) */
