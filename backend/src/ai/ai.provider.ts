@@ -4,9 +4,12 @@
  * Settings (backend .env):
  *   AI_PROVIDER        gemini (default, free tier) | openrouter (free models) | qwen | claude
  *   GEMINI_API_KEY     https://aistudio.google.com/apikey            GEMINI_MODEL      (default gemini-2.5-flash-lite)
- *                      GEMINI_VISION_MODEL (default gemini-3.5-flash): the stronger model for walkaround videos (frame angles,
- *                      framing, blur, labels), the upright / listing check and the VIN / odometer close-ups.
- *                      If the account can't use it, the calls fall back to GEMINI_MODEL by themselves.
+ *                      GEMINI_VISION_MODEL (default gemini-2.5-flash): the model for walkaround videos (frame angles,
+ *                      framing, blur, labels), the upright check and the VIN / odometer close-ups. Best accuracy for the
+ *                      price for this job (gemini-3.5-flash is ~5× the price, gemini-2.5-pro ~4× and slower).
+ *                      If the key can't use it, the calls fall back to GEMINI_MODEL by themselves (logged).
+ *                      GEMINI_VISION_THINKING (default low): none | minimal | low | medium: a little thinking helps framing calls.
+ *   Every vision call logs the model that really answered: pm2 logs → "[ai] analyze-video model=…".
  *   OPENROUTER_API_KEY https://openrouter.ai/keys                    OPENROUTER_MODEL  (default qwen/qwen2.5-vl-72b-instruct:free)
  *   QWEN_API_KEY       + QWEN_BASE_URL                                QWEN_MODEL        (default qwen-vl-max)
  *   ANTHROPIC_API_KEY                                                 CLAUDE_MODEL      (default claude-sonnet-5-5)
@@ -31,7 +34,7 @@ export function aiConfig() {
   const model = String(process.env[p.modelEnv] || '').trim() || p.def;
   const base = id === 'qwen' ? String(process.env.QWEN_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1') : p.base || '';
   // walkaround video photos: framing, blur and label judgements need a stronger vision model than the budget default
-  const visionModel = id === 'gemini' ? String(process.env.GEMINI_VISION_MODEL || '').trim() || 'gemini-3.5-flash' : model;
+  const visionModel = id === 'gemini' ? String(process.env.GEMINI_VISION_MODEL || '').trim() || 'gemini-2.5-flash' : model;
   return { id, name: p.name, keyEnv: p.keyEnv, key, model, visionModel, base, oai: id !== 'claude', maxPerHour: Number(process.env.AI_MAX_PER_HOUR) || 60 };
 }
 
@@ -113,7 +116,7 @@ export async function oaiCall(
   messages: unknown[],
   maxTokens: number,
   json = false,
-  opts: { deterministic?: boolean; vision?: boolean } = {},
+  opts: { deterministic?: boolean; vision?: boolean; tag?: string } = {},
 ): Promise<{ text: string; usage: unknown }> {
   const c0 = aiConfig();
   if (opts.vision && c0.visionModel !== c0.model && !visionDown.has(c0.visionModel)) {
@@ -123,19 +126,23 @@ export async function oaiCall(
       // model not found / not allowed on this key: use the main model from now on (other errors are real errors)
       if (e instanceof AiError && (e.status === 502 || e.status === 503) && /not.?found|not supported|does not exist|permission|is not available|404|403/i.test(e.message)) {
         visionDown.add(c0.visionModel);
+        console.warn(`[ai] vision model ${c0.visionModel} is not available on this key (${e.message.slice(0, 160)}) → using ${c0.model}`);
       } else throw e;
     }
   }
   return oaiCallModel(c0.model, messages, maxTokens, json, opts);
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 async function oaiCallModel(
   model: string,
   messages: unknown[],
   maxTokens: number,
   json: boolean,
-  opts: { deterministic?: boolean },
+  opts: { deterministic?: boolean; vision?: boolean; tag?: string },
 ): Promise<{ text: string; usage: unknown }> {
+  const t0 = Date.now();
   const c = aiConfig();
   if (!c.key) throw new AiError(`AI is not set up yet: add ${c.keyEnv} to the backend .env file.`, 503);
   const headers: Record<string, string> = { Authorization: `Bearer ${c.key}` };
@@ -146,8 +153,12 @@ async function oaiCallModel(
     payload.top_p = 1;
     if (seedOk) payload.seed = 42;
   }
+  // vision calls: a little thinking (GEMINI_VISION_THINKING, default low) helps the framing / orientation calls
+  const think = String(process.env.GEMINI_VISION_THINKING || 'low').trim().toLowerCase();
+  const first: [string | null, boolean][] = opts.vision && think !== 'none' ? [[think, true]] : [];
+  const comboKey = `${model}|${opts.vision ? think : 'none'}`;
   const combos: [string | null, boolean][] =
-    c.id === 'gemini' ? (geminiCombo.has(model) ? [geminiCombo.get(model)!] : [['none', true], ['minimal', true], ['low', true], [null, true], [null, false]]) : [[null, false]];
+    c.id === 'gemini' ? (geminiCombo.has(comboKey) ? [geminiCombo.get(comboKey)!] : [...first, ['none', true], ['minimal', true], ['low', true], [null, true], [null, false]]) : [[null, false]];
 
   let r: Awaited<ReturnType<typeof httpJson>> | null = null;
   for (let i = 0; i < combos.length; i++) {
@@ -156,6 +167,12 @@ async function oaiCallModel(
     if (eff !== null) body.reasoning_effort = eff;
     if (json && jm) body.response_format = { type: 'json_object' };
     r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
+    if (r.code === 429 && opts.vision) {
+      // per-minute limit: one calm retry instead of losing a part of the video
+      console.warn(`[ai] ${opts.tag || 'vision'} model=${model}: rate limited, retrying in 8 s`);
+      await sleep(8000);
+      r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
+    }
     if (r.code === 400 && 'seed' in body && /seed/i.test(String(r.raw || JSON.stringify(r.json || '')))) {
       seedOk = false; // this provider does not take a seed: same request without it
       delete body.seed;
@@ -163,7 +180,7 @@ async function oaiCallModel(
       r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
     }
     if (r.code === 400 && i < combos.length - 1) continue; // setting not supported: try the next one
-    if (c.id === 'gemini' && r.code < 400) geminiCombo.set(model, [eff, jm]);
+    if (c.id === 'gemini' && r.code < 400) geminiCombo.set(comboKey, [eff, jm]);
     break;
   }
   if (!r) throw new AiError('No answer from the AI.');
@@ -177,6 +194,12 @@ async function oaiCallModel(
   let text = j?.choices?.[0]?.message?.content ?? '';
   if (Array.isArray(text)) text = text.map((p: { text?: string }) => p?.text || '').join('');
   if (!String(text).trim()) throw new AiError(`${c.name} returned an empty answer. Try again.`, 502);
+  if (opts.tag) {
+    const u = j?.usage || {};
+    console.log(
+      `[ai] ${opts.tag} model=${j?.model || model}${j?.model && j.model !== model ? ` (asked ${model})` : ''} ms=${Date.now() - t0} tokens=${u.prompt_tokens ?? '?'}/${u.completion_tokens ?? '?'}`,
+    );
+  }
   return { text: String(text), usage: j?.usage ?? null };
 }
 

@@ -720,25 +720,45 @@ export default function AiAddVehiclePage() {
     let done = 0;
     const one = async (p: (typeof parts)[number], k: number) => {
       const body = { frames: p.frames.map((f) => ({ data: f.data })), audio: k === 0 ? audio : '' };
-      for (let tryN = 0; tryN < 2; tryN++) {
+      for (let tryN = 0; tryN < 3; tryN++) {
         try {
           const r = await aiApi('analyze-video', body);
           vstep('ai', 'run', `AI is reading the video (${++done} of ${parts.length} parts done)`);
           return r;
         } catch (e) {
-          if (tryN === 1 || /limit|sign in|not set up/i.test((e as Error).message)) throw e;
-          await new Promise((r) => setTimeout(r, 1500));
+          const m = (e as Error).message;
+          // our own hourly cap, a sign-in or set-up problem: retrying can't help
+          if (tryN === 2 || /hourly limit|sign in|not set up/i.test(m)) throw e;
+          // the AI's per-minute limit: wait it out rather than lose a third of the video
+          await new Promise((r) => setTimeout(r, /limit was reached/i.test(m) ? 12000 : 1500));
         }
       }
     };
     vstep('ai', 'run', `AI is reading the video (0 of ${parts.length} parts done)`);
-    const out = await Promise.allSettled(parts.map(one));
+    // two parts at a time: fewer per-minute limit hits than all at once, still about twice as fast as one by one
+    const out: PromiseSettledResult<any>[] = new Array(parts.length);
+    let next = 0;
+    await Promise.all(
+      [0, 1].map(async () => {
+        while (next < parts.length) {
+          const k = next++;
+          out[k] = await one(parts[k], k).then(
+            (value) => ({ status: 'fulfilled', value }) as PromiseFulfilledResult<any>,
+            (reason) => ({ status: 'rejected', reason }) as PromiseRejectedResult,
+          );
+        }
+      }),
+    );
     const ok = out.map((x, k) => (x.status === 'fulfilled' && x.value ? { r: x.value, off: parts[k].off } : null)).filter(Boolean) as { r: any; off: number }[];
     if (!ok.length) throw (out[0] as PromiseRejectedResult).reason;
     return { findings: mergeVideo(ok), missed: out.length - ok.length };
   };
 
-  const readCloseups = async () => {
+  /**
+   * The VIN / odometer close-ups, captured from the video. Must finish BEFORE the listing photos are captured:
+   * both move the same <video> element, and two captures at once would grab each other's moments.
+   */
+  const captureCloseups = async () => {
     const v = vid.current!;
     const a = aiRef.current;
     const fr: { n: number; angle: string; quality: number }[] = a.frames || [];
@@ -754,8 +774,7 @@ export default function AiAddVehiclePage() {
       const f = v.frames[n - 1];
       if (f) imgs.push({ kind: 'instrument cluster / odometer', data: (await bigFrame(v, f.t, 1800, 0.92)).data });
     }
-    if (!imgs.length) return null;
-    return aiApi('read-closeups', { images: imgs.slice(0, 4) });
+    return imgs.slice(0, 4);
   };
 
   /** angles the video had no good photo of (shown as a filming tip) */
@@ -767,14 +786,16 @@ export default function AiAddVehiclePage() {
    * Slot 1 is always the best full-car front ¾. Every frame is turned upright on its own and the AI looks at it once
    * more (upright? a label, cut off or blurry?); a frame that fails is left out and the next best frame takes its place.
    */
-  const videoPhotos = async () => {
+  const videoPhotos = async (live: () => boolean = () => true) => {
     const v = vid.current!;
     const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
-    // VIN / odometer frames and frames kept only for reading them are never listing photos
+    // never a photo: frames kept only so the AI could read the VIN, and frames listed as showing a VIN sticker that the AI
+    // filed under a door / cabin / bay angle (a door-jamb sticker). Labels, gauges and paperwork are excluded by frameTier.
+    // (vin_frames / odometer_frames themselves mean "visible somewhere": a dashboard or front ¾ shot is still a photo.)
+    const stickerSpots = new Set(['interior_front', 'interior_rear', 'engine', 'trunk', 'wheels']);
     const exclude = new Set<number>([
-      ...(aiRef.current.vin_frames || []),
-      ...(aiRef.current.odometer_frames || []),
       ...v.frames.flatMap((f, i) => (f.soft ? [i + 1] : [])),
+      ...((aiRef.current.vin_frames || []) as number[]).filter((n) => stickerSpots.has(verdicts.find((x) => x.n === n)?.angle || '')),
     ]);
     const sharpOf = (n: number) => v.frames[n - 1]?.sc ?? 0;
     const timeOf = (n: number) => v.frames[n - 1]?.t ?? n;
@@ -816,7 +837,7 @@ export default function AiAddVehiclePage() {
       for (let i = 0; i < list.length; i++) {
         // one at a time: every capture moves the same video element
         const l = seen[i];
-        if (l && l.problem !== 'none') bad.add(list[i]);
+        if (l && (l.problem === 'label' || l.problem === 'blurry')) bad.add(list[i]);
         else if (!l || l.edge === 'bottom') out.push(list[i]);
         else {
           const again = await shoot(list[i].x, combineEdge(list[i].edge, l.edge));
@@ -827,7 +848,7 @@ export default function AiAddVehiclePage() {
       const recheck = await check(fixed);
       fixed.forEach((s, i) => {
         const l = recheck[i];
-        if (l && (l.edge !== 'bottom' || l.problem !== 'none')) bad.add(s);
+        if (l && (l.edge !== 'bottom' || l.problem === 'label' || l.problem === 'blurry')) bad.add(s);
       });
       return { ok: out.filter((s) => !bad.has(s)), failed: [...bad].map((s) => s.x.n) };
     };
@@ -867,7 +888,8 @@ export default function AiAddVehiclePage() {
     }));
     manualOrder.current = false;
     // already in the fixed dealership order with the cover first: not re-sorted
-    setPhotos(out);
+    if (live()) setPhotos(out);
+    else out.forEach((p) => URL.revokeObjectURL(p.url));
     return {
       photos: final.map((s) => ({ n: s.x.n, t: s.t, edge: s.edge, angle: s.x.angle, quality: s.x.quality })),
       missing: g.missing,
@@ -876,7 +898,7 @@ export default function AiAddVehiclePage() {
   };
 
   /** the exact photos of a cached result: same moments, same turn, same order (no AI calls) */
-  const replayPhotos = async (rec: VideoCacheRecord) => {
+  const replayPhotos = async (rec: VideoCacheRecord, live: () => boolean = () => true) => {
     const v = vid.current!;
     const out: Photo[] = [];
     let k = 0;
@@ -886,12 +908,20 @@ export default function AiAddVehiclePage() {
       const shot = await uprightPhoto(v.el, p.edge);
       out.push({ id: nextPhotoId(), url: URL.createObjectURL(shot.blob), file: shot.blob, data: shot.data, t: p.t, angle: p.angle, quality: p.quality });
     }
+    if (!live()) {
+      out.forEach((p) => URL.revokeObjectURL(p.url));
+      return;
+    }
     vMissing.current = rec.missing || [];
     manualOrder.current = false;
     setPhotos(out);
   };
 
+  /** the newest video run: a run that is no longer the newest stops (another video was picked meanwhile) */
+  const videoRun = useRef(0);
   const handleVideo = async (file: File) => {
+    const run = ++videoRun.current;
+    const live = () => run === videoRun.current;
     if (!file.type.startsWith('video/')) {
       setVNotes([{ kind: 'bad', icon: '⚠', html: 'That isn’t a video file.' }]);
       return;
@@ -913,6 +943,11 @@ export default function AiAddVehiclePage() {
       const opened = await openVideo(file);
       const fp = await videoFingerprint(file, opened.el).catch(() => null);
       const rec = fp ? await videoCacheGet(fp) : null;
+      // another video was picked meanwhile: stop before touching the shared video state
+      if (!live()) {
+        URL.revokeObjectURL(opened.url);
+        return;
+      }
       let cl: any = null;
       let portraitNote: Note | null = null;
       const portraitTip: Note = {
@@ -941,16 +976,23 @@ export default function AiAddVehiclePage() {
         vstep('close', 'run');
         cl = rec.closeups;
         vstep('photos', 'run');
-        await replayPhotos(rec);
+        await replayPhotos(rec, live);
+        if (!live()) return;
       } else {
-        vid.current = await extractFrames(file, (pct) => vstep('frames', 'run', `Looking through your video (${pct}%)`), opened);
-        const v = vid.current;
+        const v = await extractFrames(file, (pct) => live() && vstep('frames', 'run', `Looking through your video (${pct}%)`), opened);
+        // only the newest run may set the video the next steps read (an older run finishing late must not replace it)
+        if (!live()) {
+          URL.revokeObjectURL(v.url);
+          return;
+        }
+        vid.current = v;
         portraitNote = v.isPortrait ? portraitTip : null;
         if (portraitNote) setVNotes([portraitNote]);
         const left = [v.stats.blurry && `${v.stats.blurry} blurry`, v.stats.exposure && `${v.stats.exposure} too dark or bright`, v.stats.duplicate && `${v.stats.duplicate} repeats`].filter(Boolean);
         vstep('frames', 'ok', `Checked ${v.cands.length} moments of your ${Math.round(v.dur)} s video and kept the ${v.frames.length} sharpest for AI${left.length ? ` (left out: ${left.join(', ')})` : ''}`);
         vstep('audio', 'run');
         const audio = await extractAudio(file, 150);
+        if (!live()) return;
         vstep(
           'audio',
           audio && (audio.data || audio.silent) ? 'ok' : 'err',
@@ -958,25 +1000,27 @@ export default function AiAddVehiclePage() {
         );
         vstep('ai', 'run');
         const r = await analyzeVideoInParts(audio?.data || '');
+        if (!live()) return;
         setAi(r.findings);
         vstep('ai', 'ok', `AI read the video${r.missed ? ` (${r.missed} part${r.missed > 1 ? 's' : ''} skipped: AI was busy)` : ''}`);
-        // close-ups of the VIN and the odometer go to the AI while the listing photos are chosen
+        if (!live()) return;
+        // VIN / odometer close-ups: captured first (they move the same video element as the photos), then read by the
+        // AI while the listing photos are chosen
         vstep('close', 'run');
-        let clFailed = false;
         let clP: Promise<any> = Promise.resolve(null);
         try {
-          clP = readCloseups().catch(() => {
-            clFailed = true;
-            return null;
-          });
+          const imgs = await captureCloseups();
+          if (imgs.length) clP = aiApi('read-closeups', { images: imgs }).catch(() => null);
         } catch {
           /* no close-ups */
         }
         vstep('photos', 'run');
-        const gal = await videoPhotos();
+        const gal = await videoPhotos(live);
         cl = await clP;
-        // keep the result only when every AI step answered: a re-upload then gives exactly these photos
-        if (fp && !r.missed && !clFailed && gal.complete) {
+        if (!live()) return;
+        // keep the result whenever the photos came out complete (10+), whether or not a VIN / odometer was readable:
+        // a re-upload of the same video then gives exactly these photos
+        if (fp && gal.photos.length >= 10) {
           void videoCachePut(fp, {
             v: VIDEO_PIPELINE_VERSION,
             dur: v.dur,

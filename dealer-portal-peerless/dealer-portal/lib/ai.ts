@@ -372,7 +372,7 @@ export function sharpness(el: HTMLVideoElement) {
 }
 
 /** a moment this much softer than its sharpest neighbour is motion blur */
-export const BLUR_RATIO = 0.68;
+export const BLUR_RATIO = 0.45;
 /** minimum absolute Laplacian sharpness floor to reject motion-blurred pans */
 export const MIN_SHARPNESS = 0.15;
 /** signature difference below which two moments show the same view */
@@ -531,7 +531,7 @@ export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: nu
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p5-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p6-2026-12-05';
 
 const SLICE = 256 * 1024;
 /**
@@ -620,11 +620,11 @@ export const GALLERY_SLOTS = [
   'trunk',
   'wheels',
 ] as const;
-/** at least this many photos when the video has enough clean frames (filled up after the fixed slots; never padded with bad ones) */
-export const GALLERY_MIN = 10;
+/** at least this many photos whenever the video has that many usable moments (filled up after the fixed slots) */
+export const GALLERY_MIN = 12;
 export const GALLERY_MAX = 14;
 /** a fill-up photo / second corner must be at least this far (s) from every other photo in the video */
-export const MIN_GAP_S = 2.0;
+export const MIN_GAP_S = 1.5;
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
@@ -643,6 +643,8 @@ export type VideoFrameVerdict = {
   side?: 'driver' | 'passenger' | 'unknown' | 'none';
   /** VIN sticker / label / decal / gauge close-up: read for data only, never a listing photo */
   is_vin_or_gauge?: boolean;
+  /** the AI's quality before a reject capped it */
+  ai_quality?: number;
   /** replies from older backends */
   current_orientation?: string;
 };
@@ -660,16 +662,38 @@ export function frameBottomEdge(v: Pick<VideoFrameVerdict, 'bottom_edge' | 'rota
 /** labels and gauges are read for data only: never a listing photo, never a fill-up */
 const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
 
+/**
+ * How publishable a frame is (lower = better), so the best available frame fills each slot instead of leaving it empty:
+ * 0 clean (quality 4+, whole car for outside views) · 1 clean but softer (quality 3) or whole car not confirmed ·
+ * 2 framing fallback (a tight-lot outside view with part of the car cut, or zoomed in) · 3 last resort (tilted, dark,
+ * washed out, partly blocked or mildly blurry; severe blur never gets this far, the sharpness filter drops it) ·
+ * 4 never a photo: VIN stickers, labels, decals, gauge / odometer close-ups, paperwork, no car.
+ */
+export function frameTier(v: VideoFrameVerdict): number {
+  if (v.is_vin_or_gauge || NON_GALLERY_ANGLES.has(v.angle) || v.reject === 'not_vehicle') return 4;
+  const reject = v.reject || 'none';
+  if (reject === 'none') {
+    const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
+    const exterior = EXTERIOR_ANGLES.includes(v.angle);
+    if ((v.quality ?? 0) >= 4 && (!exterior || isFull === true)) return 0;
+    if ((v.quality ?? 0) >= 2) return 1;
+    return 3;
+  }
+  if (reject === 'cut_off' || reject === 'too_close') return 2;
+  return 3;
+}
+
 /** a photo picked from the video: the frame's verdict and the slot it fills ('extra' = filled up to the minimum) */
 export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[number] | 'extra' };
 
 /**
  * The listing photos of a video (pure and deterministic: the same verdicts always give the same photos in the same order).
- * 1. Only usable frames: no partial exterior crops, nothing the AI rejected, no VIN / odometer / paperwork frames.
- * 2. The 14 fixed slots in GALLERY_SLOTS order. Slot 1 is ALWAYS the best full-car front ¾ (highest cover_score) when
- *    the video has one; front_three_quarter_alt / rear_three_quarter_alt = the opposite corner (other side of the car,
- *    or, if the AI couldn't tell the side, another corner shot at least 2 s away).
- * 3. Fewer than 10 photos: filled up to 10 with the next best clean frames (quality 4+, whole car for outside views), each at least 2 s from every photo
+ * 1. Every frame that can be a photo is ranked (frameTier: clean first, tight-lot framing fallbacks after); only VIN /
+ *    label / gauge close-ups, paperwork and "no car" frames are excluded.
+ * 2. The 14 fixed slots in GALLERY_SLOTS order, each with the best-ranked frame of its angle. Slot 1 is ALWAYS a front ¾
+ *    (the best-ranked one, a clean full-car one first, by cover_score) whenever the video has one; front_three_quarter_alt / rear_three_quarter_alt = the opposite corner (other side of the car,
+ *    or, if the AI couldn't tell the side, another corner shot at least 1.5 s away).
+ * 3. Fewer than 12 photos: filled up to 12 with the next best ranked frames (cleanest first), each at least 1.5 s from every photo
  *    already picked; each extra goes right after the photos of its own angle.
  * Every tie is broken by frame number (ascending).
  */
@@ -679,23 +703,19 @@ export function pickVideoGallery(
   frameTime: (n: number) => number = (n) => n,
   excludeFrames?: Set<number>,
 ) {
+  // only true non-photos are excluded; everything else is ranked (see frameTier)
   const pool = verdicts
-    .filter((v) => {
-      if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle) || v.is_vin_or_gauge) return false;
-      if (!v.usable || !GALLERY_ORDER.includes(v.angle)) return false;
-      const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
-      // publishable only: quality 4+, and outside views must show the whole car (an unknown answer is not enough)
-      if ((v.quality ?? 0) < 4 || (v.reject && v.reject !== 'none')) return false;
-      return !(EXTERIOR_ANGLES.includes(v.angle) && isFull !== true);
-    })
+    .filter((v) => !excludeFrames?.has(v.n) && GALLERY_ORDER.includes(v.angle) && frameTier(v) < 4)
     .slice()
     .sort((a, b) => a.n - b.n);
   const maxSharp = Math.max(1e-6, ...pool.map((v) => sharp(v.n)));
-  // whole numbers only, so the ranking can't wobble on rounding
+  // whole numbers only, so the ranking can't wobble on rounding; the tier always wins, then the cover score (corners),
+  // then the AI's quality, then the measured sharpness
   const score = (v: VideoFrameVerdict) => {
     const sn = Math.round((sharp(v.n) / maxSharp) * 100);
     const corner = v.angle === 'front_three_quarter' || v.angle === 'rear_three_quarter';
-    return (corner ? Math.round(v.cover_score ?? 0) * 1000 : 0) + v.quality * 200 + sn;
+    const q = Math.max(v.quality ?? 0, v.ai_quality ?? 0);
+    return (3 - frameTier(v)) * 1_000_000 + (corner ? Math.round(v.cover_score ?? 0) * 1000 : 0) + q * 200 + sn;
   };
   const rank = (a: VideoFrameVerdict, b: VideoFrameVerdict) => score(b) - score(a) || a.n - b.n;
   const byAngle = new Map<string, VideoFrameVerdict[]>();
@@ -707,7 +727,18 @@ export function pickVideoGallery(
   const opposite = (best: VideoFrameVerdict, list: VideoFrameVerdict[]) => {
     const rest = list.filter((v) => v.n !== best.n && far(v, [best]));
     const other = best.side === 'driver' ? 'passenger' : best.side === 'passenger' ? 'driver' : null;
-    if (other) return rest.find((v) => v.side === other) || rest.find((v) => v.side === 'unknown' || !v.side) || null;
+    if (other) {
+      // the other side of the car, clean first; a clean shot of an unknown side beats a cut-off one of the other side
+      const clean = (v: VideoFrameVerdict) => frameTier(v) <= 1;
+      const unknown = (v: VideoFrameVerdict) => v.side === 'unknown' || !v.side;
+      return (
+        rest.find((v) => v.side === other && clean(v)) ||
+        rest.find((v) => unknown(v) && clean(v)) ||
+        rest.find((v) => v.side === other) ||
+        rest.find(unknown) ||
+        null
+      );
+    }
     return rest.find((v) => v.side !== best.side || !best.side || best.side === 'unknown') || null;
   };
   const filled = new Map<string, VideoFrameVerdict>();
@@ -726,7 +757,7 @@ export function pickVideoGallery(
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
-  // fill up to the minimum with the next best clean frames, never two moments closer than 2 s
+  // fill up to the minimum with the next best ranked frames, never two moments closer than 1.5 s
   if (picked.length < GALLERY_MIN) {
     const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
     for (const v of rest) {
@@ -746,7 +777,10 @@ export function pickVideoGallery(
 }
 
 /** The sound of a video / voice note as 16 kHz mono WAV (base64). { silent } when nobody talks. */
+/** above this the sound is skipped: decoding reads the whole file into memory, which can crash a phone browser */
+export const MAX_AUDIO_FILE_BYTES = 200 * 1024 * 1024;
 export async function extractAudio(file: Blob, maxSec: number): Promise<{ data?: string; silent?: boolean } | null> {
+  if (file.size > MAX_AUDIO_FILE_BYTES) return null; // "Couldn't read the sound (type your notes instead)"
   const AC: typeof AudioContext | undefined = (window as any).AudioContext || (window as any).webkitAudioContext;
   if (!AC || !(window as any).OfflineAudioContext) return null;
   const ctx = new AC();

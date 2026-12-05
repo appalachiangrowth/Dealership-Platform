@@ -181,7 +181,7 @@ RULES
   IMPORTANT:
     - If any frame shows an open hood / engine bay, classify it as engine (separate from trunk for the rear cargo area). Always include the sharpest engine frame and sharpest trunk frame when present.
     - Labels are NEVER listing photos: any close-up of a door-jamb VIN sticker, barcode label, compliance / emissions decal, tyre-pressure placard, window (Monroney) sticker or windshield VIN plate MUST be labeled vin_label (never interior_front, dashboard, front_three_quarter or any other angle), and any close-up of the instrument cluster, gauges or odometer digits MUST be labeled odometer (dashboard = the whole dashboard with the steering wheel and centre screen).
-  is_full_view = true ONLY if the WHOLE vehicle is inside the frame with margin on every side: for front_three_quarter, side_passenger, rear_three_quarter and side_driver the roof, both bumpers and both wheels on the visible side; for front and rear the whole face from the roof down to the bottom of the tyres, both headlights / tail lights and both front / rear corners. false as soon as ANY part of the roof, hood, windshield, a bumper or a wheel is cut by the frame edge (e.g. only the grille and bumper, a door with half the car, the car sliding out of a pan), and false for every close-up (wheels, interior, dashboard, engine, trunk, odometer, vin_label).
+  is_full_view = true when the whole vehicle is in the frame: for front_three_quarter, side_passenger, rear_three_quarter and side_driver the roof, both bumpers and the wheels on the visible side; for front and rear the whole face from the roof to the bottom of the tyres. Walkarounds are filmed in tight lots, so a bumper or tyre close to the edge, or a mirror tip just touching it, is still a full view. false only when a real part of the car is missing: a whole wheel, a bumper, the roof line or the hood cut off (e.g. only the grille and bumper), and for every close-up (wheels, interior, dashboard, engine, trunk, odometer, vin_label).
   reject = "none" only when the frame is crisp, well-lit and looks like a real dealership listing photo. Otherwise: cut_off (any exterior frame with is_full_view=false MUST be cut_off: roof, hood, bumper or wheels cut off), too_close (zoomed into a single panel, grille, light or badge, except wheels/dashboard/interior/engine/trunk), blocked (a person, hand, finger or pole covers the car), dark, overexposed, tilted (visibly slanted once upright), blurry (ANY motion blur or smearing from walking or panning past the car, soft edges, out of focus: be strict), not_vehicle (no car, a moment between shots, or mostly empty ground / sky with the car pushed to an edge).
   quality 1-5 as a listing photo: 5 = tack sharp, well lit, level, well framed; 4 = sharp and clean, ready to publish; 3 = usable but soft or slightly off; 1-2 = not publishable. Any motion blur is quality 3 or lower. A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
@@ -207,12 +207,10 @@ Unreadable → null. Reply with ONLY this JSON:
 export const UPRIGHT_PROMPT = `These are car listing photos that should all be upright. Judge EACH photo on its own.
 Find the TRUE BOTTOM of the scene: outside the car = the ground / asphalt and the bottom of the tyres (roof and sky are the top); inside the car = floor mats, footwells, seat cushions, the base of the centre console and the bottom of the steering wheel (roof headliner, sun visors and headrest tops are the top; screen text must read normally); engine bay or trunk = the bumper / grille lip or the cargo floor (the open hood or trunk lid is the top).
 bottom_edge = which edge of the photo, as you see it now, the true bottom is on: "bottom" (upright), "left", "top" (upside down) or "right".
-problem = "none" if the photo is fit for a dealership listing, otherwise the main reason (judge it as it will look upright):
+problem = "none" unless one of these is clearly true (a car close to the edge of the photo is fine):
   label: a VIN sticker, door-jamb barcode label, decal, window sticker, tyre placard, paperwork, or a close-up of the gauges / odometer
-  cut_off: an outside view where any part of the roof, hood, windshield, a bumper or a wheel is cut by the edge (e.g. only the grille and bumper), or the car is pushed to an edge with mostly empty ground
-  blurry: any motion blur, smearing or soft focus
-  other: no car, dark, blocked, or not a useful listing photo (a whole dashboard, seats, an open engine bay or trunk, or a clean close-up of a wheel are fine).
-Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right","problem":"none|label|cut_off|blurry|other"}]}`;
+  blurry: so blurred or smeared by motion that the car can't be seen clearly (slight softness is fine)
+Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right","problem":"none|label|blurry"}]}`;
 
 /* ---------- clean-up ---------- */
 const EXT = ['Black', 'White', 'Silver', 'Gray', 'Blue', 'Red', 'Green', 'Brown', 'Beige', 'Gold', 'Orange', 'Yellow', 'Purple'];
@@ -282,7 +280,7 @@ export function normFrames(input: any, max: number) {
  * Version of the server side of the video photo pipeline (prompts + rules). Part of the video cache key: change it
  * whenever the video prompts or the frame rules change, so old cached results are not reused.
  */
-export const VIDEO_SERVER_VERSION = 'v5-2026-12-05';
+export const VIDEO_SERVER_VERSION = 'v6-2026-12-05';
 /** angles a video frame can show; the first 12 can become listing photos (in dealership gallery order: hero front ¾ first) */
 export const VIDEO_ANGLES = [
   'front_three_quarter', 'front', 'side_passenger', 'rear_three_quarter', 'rear', 'side_driver',
@@ -306,6 +304,8 @@ export type VideoFrame = {
   n: number;
   angle: string;
   quality: number;
+  /** the AI's quality before a reject capped it at 2 (ranks fallback frames) */
+  ai_quality: number;
   is_full_view: boolean;
   full_vehicle: boolean;
   /** where the true bottom of the scene is in the frame as filmed */
@@ -326,7 +326,7 @@ export type VideoFrame = {
  * ground at the TOP → 180°, ground on the LEFT → 270° (= −90°: left edge goes to the bottom).
  */
 /** what the second look can still find wrong with a picked photo */
-export const PHOTO_PROBLEMS = ['none', 'label', 'cut_off', 'blurry', 'other'];
+export const PHOTO_PROBLEMS = ['none', 'label', 'blurry'];
 export const EDGE_TO_ROT: Record<BottomEdge, 0 | 90 | 180 | 270> = { bottom: 0, right: 90, top: 180, left: 270 };
 /** older replies: "tilted_left" meant the ground is on the left edge */
 const OLD_ORIENTATION: Record<string, BottomEdge> = { upright: 'bottom', upside_down: 'top', tilted_left: 'left', tilted_right: 'right' };
@@ -356,17 +356,19 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     let reject = REJECTS.includes(String(x.reject)) ? String(x.reject) : 'none';
     if (reject === 'none' && EXTERIOR_ANGLES.includes(angle) && !is_full_view) reject = 'cut_off';
     if (reject === 'none' && angle === 'other') reject = 'not_vehicle';
+    const ai_quality = quality; // before the cap: used to rank fallback frames
     if (reject !== 'none') quality = Math.min(quality, 2);
     const NON_GALLERY = new Set(['vin_label', 'odometer', 'document', 'other']);
     // publishable only: sharp and clean (quality 4+), never a label / gauge close-up
     const is_vin_or_gauge = NON_GALLERY.has(angle) && angle !== 'other' ? true : yes(x.is_vin_or_gauge);
     const usable = !is_vin_or_gauge && !NON_GALLERY.has(angle) && reject === 'none' && quality >= 4 && GALLERY_ANGLES.includes(angle);
     let cover_score = Math.max(0, Math.min(100, Math.round(Number(x.cover_score) || 0)));
-    if (angle !== 'front_three_quarter' || !usable) cover_score = Math.min(cover_score, EXTERIOR_ANGLES.includes(angle) && usable ? 40 : 0);
+    if (angle !== 'front_three_quarter') cover_score = Math.min(cover_score, EXTERIOR_ANGLES.includes(angle) ? 40 : 0);
+    else if (reject !== 'none') cover_score = Math.min(cover_score, 60); // a cut-off / rejected front ¾ ranks below clean ones
     const sd = String(x.side ?? '').toLowerCase();
     const corner = angle === 'front_three_quarter' || angle === 'rear_three_quarter';
     const side = !corner ? 'none' : sd === 'driver' || sd === 'left' ? 'driver' : sd === 'passenger' || sd === 'right' ? 'passenger' : 'unknown';
-    out.set(n, { n, angle, quality, is_full_view, full_vehicle: is_full_view, bottom_edge, rotate_deg, cover_score, side, is_vin_or_gauge, reject, usable });
+    out.set(n, { n, angle, quality, ai_quality, is_full_view, full_vehicle: is_full_view, bottom_edge, rotate_deg, cover_score, side, is_vin_or_gauge, reject, usable });
   }
   return [...out.values()].sort((a, b) => a.n - b.n);
 }

@@ -161,11 +161,11 @@ export class AiService {
     const maxTok = Math.min(6000, 1600 + 90 * frames.length);
     let r: { text: string; usage: unknown };
     try {
-      r = await oaiCall(build(audioUsed), maxTok, true, { deterministic: true, vision: true });
+      r = await oaiCall(build(audioUsed), maxTok, true, { deterministic: true, vision: true, tag: 'analyze-video' });
     } catch (e) {
       if (!audioUsed) throw e;
       audioUsed = false; // the model refused the sound: read the pictures only
-      r = await oaiCall(build(false), maxTok, true, { deterministic: true, vision: true });
+      r = await oaiCall(build(false), maxTok, true, { deterministic: true, vision: true, tag: 'analyze-video' });
     }
     const raw = extractJson(r.text);
     const f = normalize(raw);
@@ -207,7 +207,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: UPRIGHT_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 60 * imgs.length, true, { deterministic: true, vision: true });
+    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 60 * imgs.length, true, { deterministic: true, vision: true, tag: `check-upright (${imgs.length} photos)` });
     const raw = extractJson(r.text);
     const got = new Map<number, unknown>();
     for (const x of Array.isArray(raw?.photos) ? raw.photos : []) {
@@ -229,12 +229,17 @@ export class AiService {
     const fp = String(body?.fingerprint ?? '');
     const ver = String(body?.version ?? '');
     if (!FINGERPRINT_RE.test(fp) || !VERSION_RE.test(ver)) throw new BadRequestException('Bad video fingerprint.');
-    return videoCacheKey(tenantId, fp, ver, VIDEO_SERVER_VERSION, visionModelInUse());
+    // the CONFIGURED vision model: the same key before and after a restart or a fallback (an in-use model would change it)
+    return videoCacheKey(tenantId, fp, ver, VIDEO_SERVER_VERSION, aiConfig().visionModel);
   }
 
   /** the stored result of this exact video (null = not seen before, or older pipeline / model) */
   async videoCacheGet(tenantId: string, body: { fingerprint?: unknown; version?: unknown }) {
-    return { result: await cacheGet(this.videoKey(tenantId, body)) };
+    const result = await cacheGet(this.videoKey(tenantId, body));
+    const fp = String(body.fingerprint).slice(0, 12);
+    const n = (result as { photos?: unknown[] } | null)?.photos?.length;
+    console.log(result ? `[video-cache] HIT ${fp}… (${n} photos)` : `[video-cache] MISS ${fp}…`);
+    return { result };
   }
 
   /** keeps the complete result of a video: the next upload of the same video gives exactly these photos */
@@ -242,7 +247,10 @@ export class AiService {
     const key = this.videoKey(tenantId, body);
     const r = body?.result;
     if (!r || typeof r !== 'object' || Array.isArray(r)) throw new BadRequestException('Nothing to keep.');
-    return { saved: await cachePut(key, r) };
+    const saved = await cachePut(key, r);
+    const n = (r as { photos?: unknown[] }).photos?.length;
+    console.log(saved ? `[video-cache] SAVED ${String(body.fingerprint).slice(0, 12)}… (${n} photos)` : `[video-cache] NOT SAVED (too big)`);
+    return { saved };
   }
 
   async readCloseups(tenantId: string, body: { images?: unknown }) {
@@ -256,7 +264,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: CLOSEUP_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 1500, true, { deterministic: true, vision: true });
+    const r = await oaiCall([{ role: 'user', content: parts }], 1500, true, { deterministic: true, vision: true, tag: 'read-closeups' });
     const raw = extractJson(r.text);
     let vin: { value: string; confidence: string; evidence: string; valid: boolean } | null = null;
     if (raw?.vin && typeof raw.vin === 'object') {
