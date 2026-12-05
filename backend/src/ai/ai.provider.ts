@@ -90,13 +90,29 @@ export function extractJson(text: string): any {
 // Gemini: JSON mode + little or no "thinking" is fastest. Models accept different values,
 // so the combinations are tried once and the first that works is remembered (per process).
 let geminiCombo: [string | null, boolean] | null = null;
+/** false once the provider refused `seed` (remembered per process) */
+let seedOk = true;
 
-export async function oaiCall(messages: unknown[], maxTokens: number, json = false): Promise<{ text: string; usage: unknown }> {
+/**
+ * deterministic: temperature 0, top_p 1 and a fixed seed, so the same pictures get the same answer
+ * (walkaround video photos: the same video gives the same photos). A provider that refuses `seed` is asked again without it.
+ */
+export async function oaiCall(
+  messages: unknown[],
+  maxTokens: number,
+  json = false,
+  opts: { deterministic?: boolean } = {},
+): Promise<{ text: string; usage: unknown }> {
   const c = aiConfig();
   if (!c.key) throw new AiError(`AI is not set up yet: add ${c.keyEnv} to the backend .env file.`, 503);
   const headers: Record<string, string> = { Authorization: `Bearer ${c.key}` };
   if (c.base.includes('openrouter.ai')) headers['X-Title'] = 'Dealer Portal AI Quick Add';
   const payload: Record<string, unknown> = { model: c.model, max_tokens: maxTokens, temperature: 0.1, messages };
+  if (opts.deterministic) {
+    payload.temperature = 0;
+    payload.top_p = 1;
+    if (seedOk) payload.seed = 42;
+  }
   const combos: [string | null, boolean][] =
     c.id === 'gemini' ? (geminiCombo ? [geminiCombo] : [['none', true], ['minimal', true], ['low', true], [null, true], [null, false]]) : [[null, false]];
 
@@ -107,6 +123,12 @@ export async function oaiCall(messages: unknown[], maxTokens: number, json = fal
     if (eff !== null) body.reasoning_effort = eff;
     if (json && jm) body.response_format = { type: 'json_object' };
     r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
+    if (r.code === 400 && 'seed' in body && /seed/i.test(String(r.raw || JSON.stringify(r.json || '')))) {
+      seedOk = false; // this provider does not take a seed: same request without it
+      delete body.seed;
+      delete payload.seed;
+      r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
+    }
     if (r.code === 400 && i < combos.length - 1) continue; // setting not supported: try the next one
     if (c.id === 'gemini' && r.code < 400) geminiCombo = [eff, jm];
     break;

@@ -160,11 +160,11 @@ export class AiService {
     const maxTok = Math.min(6000, 1600 + 90 * frames.length);
     let r: { text: string; usage: unknown };
     try {
-      r = await oaiCall(build(audioUsed), maxTok, true);
+      r = await oaiCall(build(audioUsed), maxTok, true, { deterministic: true });
     } catch (e) {
       if (!audioUsed) throw e;
       audioUsed = false; // the model refused the sound: read the pictures only
-      r = await oaiCall(build(false), maxTok, true);
+      r = await oaiCall(build(false), maxTok, true, { deterministic: true });
     }
     const raw = extractJson(r.text);
     const f = normalize(raw);
@@ -205,7 +205,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: UPRIGHT_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 40 * imgs.length, true);
+    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 40 * imgs.length, true, { deterministic: true });
     const raw = extractJson(r.text);
     const got = new Map<number, unknown>();
     for (const x of Array.isArray(raw?.photos) ? raw.photos : []) {
@@ -232,7 +232,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: CLOSEUP_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 1500, true);
+    const r = await oaiCall([{ role: 'user', content: parts }], 1500, true, { deterministic: true });
     const raw = extractJson(r.text);
     let vin: { value: string; confidence: string; evidence: string; valid: boolean } | null = null;
     if (raw?.vin && typeof raw.vin === 'object') {

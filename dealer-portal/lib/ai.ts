@@ -398,7 +398,7 @@ export function chooseCandidates(
     if (list[i].sn < near * BLUR_RATIO || list[i].sn < Math.max(MIN_SHARPNESS, p75 * 0.22)) drop[i] = 'blurry';
   });
   // the sharpest of each group of near-identical views wins
-  const bySharp = lit.filter((i) => !drop[i]).sort((a, b) => list[b].sn - list[a].sn);
+  const bySharp = lit.filter((i) => !drop[i]).sort((a, b) => list[b].sn - list[a].sn || a - b);
   const kept: number[] = [];
   for (const i of bySharp) {
     if (kept.some((j) => sigDiff(list[i].sig, list[j].sig) < DUP_DIFF)) drop[i] = 'duplicate';
@@ -406,14 +406,14 @@ export function chooseCandidates(
   }
   // too few left: take back the sharpest blurry ones (never the badly lit ones)
   if (kept.length < min) {
-    const back = lit.filter((i) => drop[i] === 'blurry').sort((a, b) => list[b].sn - list[a].sn);
+    const back = lit.filter((i) => drop[i] === 'blurry').sort((a, b) => list[b].sn - list[a].sn || a - b);
     for (const i of back) {
       if (kept.length >= min) break;
       drop[i] = '';
       kept.push(i);
     }
   }
-  let keep = kept.slice().sort((a, b) => list[a].t - list[b].t);
+  let keep = kept.slice().sort((a, b) => list[a].t - list[b].t || a - b);
   if (keep.length > want) {
     // one per slice of the video first (covers every side of the car), then the sharpest of the rest
     const t0 = list[0]?.t ?? 0;
@@ -423,7 +423,7 @@ export function chooseCandidates(
       const inB = keep.filter((i) => Math.min(want - 1, Math.floor(((list[i].t - t0) / span) * want)) === b);
       if (inB.length) pick.add(inB.reduce((x, y) => (list[y].sn > list[x].sn ? y : x)));
     }
-    for (const i of keep.slice().sort((a, b) => list[b].sn - list[a].sn)) {
+    for (const i of keep.slice().sort((a, b) => list[b].sn - list[a].sn || a - b)) {
       if (pick.size >= want) break;
       pick.add(i);
     }
@@ -508,7 +508,7 @@ export async function bigFrame(vid: Pick<Vid, 'el' | 'dur'>, t: number, side: nu
 }
 
 /* ---------- walkaround video: the listing photos ---------- */
-/** listing angles, in deterministic dealership order: hero front ¾ → exterior walk-around → dashboard → interior → engine → trunk → wheels */
+/** the angles a video frame can be (dealership order: hero front ¾ → exterior walk-around → dashboard → interior → engine → trunk → wheels) */
 export const GALLERY_ORDER = [
   'front_three_quarter',
   'front',
@@ -524,15 +524,31 @@ export const GALLERY_ORDER = [
   'wheels',
 ];
 export const EXTERIOR_ANGLES = GALLERY_ORDER.slice(0, 6);
-const MULTI_ANGLE_ALLOW = new Set([
+/**
+ * The 14 fixed photo slots, in this exact order. The *_alt slots are the opposite corner of the car
+ * (both front corners and both rear corners, like a dealer's walk-around).
+ */
+export const GALLERY_SLOTS = [
+  'front_three_quarter',
+  'front_three_quarter_alt',
+  'front',
   'side_passenger',
   'rear_three_quarter',
+  'rear_three_quarter_alt',
+  'rear',
   'side_driver',
   'dashboard',
   'interior_front',
+  'interior_rear',
   'engine',
   'trunk',
-]);
+  'wheels',
+] as const;
+/** at least this many photos when the video has enough good frames (filled up after the fixed slots) */
+export const GALLERY_MIN = 12;
+export const GALLERY_MAX = 14;
+/** two photos of the same angle must be at least this far apart in the video */
+export const MIN_GAP_S = 1.5;
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
@@ -547,6 +563,8 @@ export type VideoFrameVerdict = {
   rotate_deg?: RotationDeg;
   /** 0-100: how close to a full-car front ¾ dealership cover photo */
   cover_score?: number;
+  /** front / rear ¾ corner: which side of the car is visible */
+  side?: 'driver' | 'passenger' | 'unknown' | 'none';
   /** replies from older backends */
   current_orientation?: string;
 };
@@ -561,79 +579,89 @@ export function frameBottomEdge(v: Pick<VideoFrameVerdict, 'bottom_edge' | 'rota
   return r === 90 ? 'right' : r === 180 ? 'top' : r === 270 ? 'left' : 'bottom';
 }
 
-/**
- * Selects a deterministic dealership-grade gallery (up to 15 photos) in standardized order:
- * front_three_quarter (full-car hero cover, highest cover_score) → front → passenger side → rear ¾ → rear → driver side →
- * dashboard → interior_front → interior_rear → engine → trunk → wheels.
- * Hard-rejects partial exterior crops (is_full_view === false), frames the AI rejected and VIN/odometer/document frames.
- * picked[0] is a full-car front ¾ whenever the video has a usable one: no other angle can come before it.
- */
 const NON_GALLERY_ANGLES = new Set(['vin_label', 'odometer', 'document', 'other']);
 
+/** a photo picked from the video: the frame's verdict and the slot it fills ('extra' = filled up to the minimum) */
+export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[number] | 'extra' };
+
+/**
+ * The listing photos of a video (pure and deterministic: the same verdicts always give the same photos in the same order).
+ * 1. Only usable frames: no partial exterior crops, nothing the AI rejected, no VIN / odometer / paperwork frames.
+ * 2. The 14 fixed slots in GALLERY_SLOTS order. Slot 1 is ALWAYS the best full-car front ¾ (highest cover_score) when
+ *    the video has one; front_three_quarter_alt / rear_three_quarter_alt = the opposite corner (other side of the car,
+ *    or, if the AI couldn't tell the side, another corner shot at least 1.5 s away).
+ * 3. Fewer than 12 photos: filled up to 12 with the next best usable frames, each at least 1.5 s from every photo
+ *    already picked; each extra goes right after the photos of its own angle.
+ * Every tie is broken by frame number (ascending).
+ */
 export function pickVideoGallery(
   verdicts: VideoFrameVerdict[],
   sharp: (n: number) => number,
-  frameTime?: (n: number) => number,
+  frameTime: (n: number) => number = (n) => n,
   excludeFrames?: Set<number>,
 ) {
-  const maxSharp = Math.max(1e-6, ...verdicts.map((v) => sharp(v.n)));
-  const byAngle = new Map<string, VideoFrameVerdict[]>();
-  for (const v of verdicts) {
-    if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle)) continue;
-    if (!v.usable || !GALLERY_ORDER.includes(v.angle)) continue;
-    const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
-    if (EXTERIOR_ANGLES.includes(v.angle) && isFull === false) continue;
-    const list = byAngle.get(v.angle) || [];
-    list.push(v);
-    byAngle.set(v.angle, list);
-  }
+  const pool = verdicts
+    .filter((v) => {
+      if (excludeFrames?.has(v.n) || NON_GALLERY_ANGLES.has(v.angle)) return false;
+      if (!v.usable || !GALLERY_ORDER.includes(v.angle)) return false;
+      const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
+      return !(EXTERIOR_ANGLES.includes(v.angle) && isFull === false);
+    })
+    .slice()
+    .sort((a, b) => a.n - b.n);
+  const maxSharp = Math.max(1e-6, ...pool.map((v) => sharp(v.n)));
+  // whole numbers only, so the ranking can't wobble on rounding
   const score = (v: VideoFrameVerdict) => {
-    const sn = sharp(v.n) / maxSharp;
-    const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
-    if (v.angle === 'front_three_quarter') {
-      return (v.cover_score ?? 0) * 10 + (isFull !== false ? 50 : 0) + sn * 30 + (v.quality / 5) * 20;
-    }
-    return v.quality * 100 + sn * 25 + (isFull ? 10 : 0);
+    const sn = Math.round((sharp(v.n) / maxSharp) * 100);
+    const corner = v.angle === 'front_three_quarter' || v.angle === 'rear_three_quarter';
+    return (corner ? Math.round(v.cover_score ?? 0) * 1000 : 0) + v.quality * 200 + sn;
   };
-  for (const list of byAngle.values()) {
-    list.sort((a, b) => score(b) - score(a) || a.n - b.n);
-  }
-  const picked: VideoFrameVerdict[] = [];
-  const primaryOnly: VideoFrameVerdict[] = [];
-  const secondaryPool: { angleIdx: number; frame: VideoFrameVerdict }[] = [];
+  const rank = (a: VideoFrameVerdict, b: VideoFrameVerdict) => score(b) - score(a) || a.n - b.n;
+  const byAngle = new Map<string, VideoFrameVerdict[]>();
+  for (const v of pool) byAngle.set(v.angle, [...(byAngle.get(v.angle) || []), v]);
+  for (const l of byAngle.values()) l.sort(rank);
 
-  GALLERY_ORDER.forEach((angle, angleIdx) => {
-    const list = byAngle.get(angle);
-    if (!list?.length) return;
-    const first = list[0];
-    primaryOnly.push(first);
-    if (MULTI_ANGLE_ALLOW.has(angle) && list.length > 1) {
-      const t1 = frameTime ? frameTime(first.n) : first.n;
-      const second = list.find((cand) => {
-        if (cand.quality < 3) return false;
-        const t2 = frameTime ? frameTime(cand.n) : cand.n;
-        return frameTime ? Math.abs(t2 - t1) >= 2.5 : Math.abs(cand.n - first.n) >= 3;
-      });
-      if (second) secondaryPool.push({ angleIdx, frame: second });
+  const used = new Set<number>();
+  const far = (v: VideoFrameVerdict, from: VideoFrameVerdict[]) => from.every((p) => Math.abs(frameTime(v.n) - frameTime(p.n)) >= MIN_GAP_S);
+  const opposite = (best: VideoFrameVerdict, list: VideoFrameVerdict[]) => {
+    const rest = list.filter((v) => v.n !== best.n && far(v, [best]));
+    const other = best.side === 'driver' ? 'passenger' : best.side === 'passenger' ? 'driver' : null;
+    if (other) return rest.find((v) => v.side === other) || rest.find((v) => v.side === 'unknown' || !v.side) || null;
+    return rest.find((v) => v.side !== best.side || !best.side || best.side === 'unknown') || null;
+  };
+  const filled = new Map<string, VideoFrameVerdict>();
+  for (const slot of GALLERY_SLOTS) {
+    const base = slot.endsWith('_alt') ? slot.slice(0, -4) : slot;
+    const list = byAngle.get(base) || [];
+    let v: VideoFrameVerdict | null = null;
+    if (slot.endsWith('_alt')) {
+      const first = filled.get(base);
+      v = first ? opposite(first, list) : null;
+    } else v = list[0] || null;
+    if (v && !used.has(v.n)) {
+      filled.set(slot, v);
+      used.add(v.n);
     }
-  });
-
-  const maxTotal = 15;
-  const extrasByAngle = new Map<string, VideoFrameVerdict>();
-  for (const item of secondaryPool) {
-    if (primaryOnly.length + extrasByAngle.size >= maxTotal) break;
-    extrasByAngle.set(item.frame.angle, item.frame);
   }
+  const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
-  for (const p of primaryOnly) {
-    picked.push(p);
-    const extra = extrasByAngle.get(p.angle);
-    if (extra) picked.push(extra);
+  // fill up to the minimum with the next best frames, never two moments closer than 1.5 s
+  if (picked.length < GALLERY_MIN) {
+    const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
+    for (const v of rest) {
+      if (picked.length >= GALLERY_MIN) break;
+      if (!far(v, picked)) continue;
+      const pos = GALLERY_ORDER.indexOf(v.angle);
+      // right after the last photo of the same angle (or of the angles before it)
+      let at = 0;
+      picked.forEach((p, i) => {
+        if (GALLERY_ORDER.indexOf(p.angle) <= pos) at = i + 1;
+      });
+      picked.splice(at, 0, { ...v, slot: 'extra' });
+      used.add(v.n);
+    }
   }
-
-  // the next best front ¾ frames, in case the cover fails the upright check
-  const heroBackups = (byAngle.get('front_three_quarter') || []).slice(1, 3);
-  return { picked, heroBackups, missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
+  return { picked: picked.slice(0, GALLERY_MAX), missing: EXTERIOR_ANGLES.filter((a) => !byAngle.has(a)) };
 }
 
 /** The sound of a video / voice note as 16 kHz mono WAV (base64). { silent } when nobody talks. */

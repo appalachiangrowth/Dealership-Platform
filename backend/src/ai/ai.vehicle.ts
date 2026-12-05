@@ -185,6 +185,7 @@ RULES
   reject = "none" when the frame is crisp, well-lit, and looks like a real dealership listing photo. Reject ONLY for genuine defects: cut_off (partial exterior crop where major body sections/roof/bumpers are cut off — any exterior shot with is_full_view=false MUST be rejected as cut_off), too_close (zoomed into a single door/panel/badge with no context, except wheels/dashboard/interior/engine/trunk/odometer/vin_label), blocked (a person, hand, finger, or pole covers the car), dark (pitch-dark or unreadable), overexposed (severely washed out), tilted (severely slanted horizon after accounting for upright/upside_down/tilted_left/tilted_right), blurry (clearly motion-blurred or out of focus), not_vehicle (no car, or a transition moment between shots).
   quality 1-5 as a listing photo (5 = sharp, well lit, level and well framed; 3-4 = good, usable dealership photo). A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
+  side (front_three_quarter and rear_three_quarter only, else "none"): which side of the car is visible next to the front or back: "driver" (the car's left side) or "passenger" (the car's right side); "unknown" if you can't tell. The two front corners and the two rear corners of a walkaround are different photos.
   cover_score 0-100: how well the frame (once upright) matches a dealership hero COVER photo: the whole car from a front three-quarter view at about 35°-45° (grille, headlights and front bumper plus one full side down to the rear wheel), nothing cut off, breathing room around the car, sharp, level and well lit = 90-100. A straight-on front, a side profile, a rear view or a cropped car is at most 40; interiors, wheels, engine, trunk and close-ups are 0.
   Interiors: reject as cut_off or too_close when the seats or dashboard are barely visible or cramped, and as tilted when the cabin is visibly slanted once upright.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
@@ -193,7 +194,7 @@ RULES
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
 export const VIDEO_SHAPE =
-  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine|trunk|odometer|vin_label|document|other","is_full_view":true,"bottom_edge":"bottom|left|top|right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5,"cover_score":0}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
+  '{"vin_in_video":{"value":"string or null","confidence":"high|medium|low","evidence":""},"seen_vehicle":"string or null","exterior_color":{"value":"Black|White|Silver|Gray|Blue|Red|Green|Brown|Beige|Gold|Orange|Yellow|Purple|null","confidence":"","evidence":""},"transmission":{"value":"Automatic|Manual|null","confidence":"","evidence":""},"odometer_miles":{"value":"integer or null","confidence":"","evidence":""},"features":[{"name":"","confidence":"","evidence":""}],"safety_features":[{"name":"","confidence":"","evidence":""}],"visible_condition_notes":[{"note":"","evidence":""}],"frames":[{"n":1,"angle":"front_three_quarter|front|side_driver|side_passenger|rear_three_quarter|rear|wheels|interior_front|dashboard|interior_rear|engine|trunk|odometer|vin_label|document|other","is_full_view":true,"bottom_edge":"bottom|left|top|right","reject":"none|cut_off|too_close|blocked|dark|overexposed|tilted|blurry|not_vehicle","quality":5,"cover_score":0,"side":"driver|passenger|unknown|none"}],"vin_frames":[],"odometer_frames":[],"spoken_notes":[]}';
 
 export const CLOSEUP_PROMPT = `Read these close-ups from a car walkaround video very carefully.
 - VIN: the 17-character Vehicle Identification Number on a sticker or plate (it never contains I, O or Q; confusable: 0/D, 1/7, 5/S, 8/B, 2/Z). Copy it character by character. If unsure about a character, give up to 3 full alternatives in candidates.
@@ -301,6 +302,8 @@ export type VideoFrame = {
   /** clockwise turn that puts the true bottom at the bottom */
   rotate_deg: 0 | 90 | 180 | 270;
   cover_score: number;
+  /** front / rear ¾ corner: which side of the car is visible */
+  side: 'driver' | 'passenger' | 'unknown' | 'none';
   reject: string;
   usable: boolean;
 };
@@ -343,7 +346,10 @@ export function normVideoFrames(input: any, max: number): VideoFrame[] {
     const usable = !NON_GALLERY.has(angle) && reject === 'none' && quality >= 3 && GALLERY_ANGLES.includes(angle);
     let cover_score = Math.max(0, Math.min(100, Math.round(Number(x.cover_score) || 0)));
     if (angle !== 'front_three_quarter' || !usable) cover_score = Math.min(cover_score, EXTERIOR_ANGLES.includes(angle) && usable ? 40 : 0);
-    out.set(n, { n, angle, quality, is_full_view, full_vehicle: is_full_view, bottom_edge, rotate_deg, cover_score, reject, usable });
+    const sd = String(x.side ?? '').toLowerCase();
+    const corner = angle === 'front_three_quarter' || angle === 'rear_three_quarter';
+    const side = !corner ? 'none' : sd === 'driver' || sd === 'left' ? 'driver' : sd === 'passenger' || sd === 'right' ? 'passenger' : 'unknown';
+    out.set(n, { n, angle, quality, is_full_view, full_vehicle: is_full_view, bottom_edge, rotate_deg, cover_score, side, reject, usable });
   }
-  return [...out.values()];
+  return [...out.values()].sort((a, b) => a.n - b.n);
 }

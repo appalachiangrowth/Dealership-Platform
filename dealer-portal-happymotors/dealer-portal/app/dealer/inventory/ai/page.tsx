@@ -760,25 +760,21 @@ export default function AiAddVehiclePage() {
   /** angles the video had no good photo of (shown as a filming tip) */
   const vMissing = useRef<string[]>([]);
   /**
-   * Listing photos from the video: the best usable frame of each angle (the AI rejected cut-off, too-close, blocked,
-   * dark, tilted and blurry frames), in dealership order with the best full-car front ¾ as the cover. No padding.
-   * Every frame is turned upright on its own (its own bottom_edge: phones get turned mid-video), then the AI checks
-   * the turned photos once more; a photo that still isn't upright after one correction is left out.
+   * Listing photos from the video, the same every time for the same video:
+   * the 14 fixed slots (both front ¾ corners, front, passenger side, both rear ¾ corners, rear, driver side, dashboard,
+   * front seats, back seats, engine, trunk, wheel), filled up to at least 12 when the video has enough good frames.
+   * Slot 1 is always the best full-car front ¾. Every frame is turned upright on its own and checked by the AI once
+   * more; a frame that fails is left out and the next best frame takes its place.
    */
   const videoPhotos = async () => {
     const v = vid.current!;
     const verdicts = ((aiRef.current.frames || []) as VideoFrameVerdict[]).filter((x) => v.frames[x.n - 1]);
     const exclude = new Set<number>([...(aiRef.current.vin_frames || []), ...(aiRef.current.odometer_frames || [])]);
-    const { picked, heroBackups, missing } = pickVideoGallery(
-      verdicts,
-      (n) => v.frames[n - 1]?.sc ?? 0,
-      (n) => v.frames[n - 1]?.t ?? n,
-      exclude,
-    );
-    vMissing.current = missing;
+    const sharpOf = (n: number) => v.frames[n - 1]?.sc ?? 0;
+    const timeOf = (n: number) => v.frames[n - 1]?.t ?? n;
     type Shot = { x: VideoFrameVerdict; edge: BottomEdge; blob: Blob; data: string; t: number };
     const shoot = async (x: VideoFrameVerdict, edge: BottomEdge): Promise<Shot> => {
-      const t = v.frames[x.n - 1].t;
+      const t = timeOf(x.n);
       await seek(v.el, t);
       const p = await uprightPhoto(v.el, edge);
       return { x, edge, t, blob: p.blob, data: p.data };
@@ -798,7 +794,7 @@ export default function AiAddVehiclePage() {
         return list.map(() => null);
       }
     };
-    /** turned upright, checked, corrected once and checked again; returns the photos that are upright */
+    /** checked, corrected once and checked again: the upright photos, and the frames that failed */
     const settle = async (list: Shot[]) => {
       const seen = await check(list);
       const fixed: Shot[] = [];
@@ -815,28 +811,34 @@ export default function AiAddVehiclePage() {
       }
       const recheck = await check(fixed);
       const bad = new Set(fixed.filter((_, i) => recheck[i] && recheck[i] !== 'bottom'));
-      return out.filter((s) => !bad.has(s));
+      return { ok: out.filter((s) => !bad.has(s)), failed: [...bad].map((s) => s.x.n) };
     };
 
-    let shots: Shot[] = [];
-    let k = 0;
-    for (const x of picked) {
-      vstep('photos', 'run', `Choosing the best photos (${++k} of ${picked.length})`);
-      shots.push(await shoot(x, frameBottomEdge(x)));
-    }
-    vstep('photos', 'run', 'Checking that every photo is upright');
-    shots = await settle(shots);
-    // the cover must be an upright full-car front ¾: if the best one failed the check, try the next best
-    if (picked[0]?.angle === 'front_three_quarter' && shots[0]?.x !== picked[0]) {
-      for (const b of heroBackups) {
-        const [ok] = await settle([await shoot(b, frameBottomEdge(b))]);
-        if (ok) {
-          shots.unshift(ok);
-          break;
-        }
+    const ready = new Map<number, Shot>();
+    const failed = new Set<number>();
+    let g = pickVideoGallery(verdicts, sharpOf, timeOf, exclude);
+    // a frame that fails the upright check is replaced by the next best one; repeats until the set is stable
+    for (let round = 0; round < 4; round++) {
+      const todo = g.picked.filter((x) => !ready.has(x.n));
+      if (!todo.length) break;
+      const shots: Shot[] = [];
+      for (const x of todo) {
+        vstep('photos', 'run', `Choosing the best photos (${ready.size + shots.length + 1} of ${g.picked.length})`);
+        shots.push(await shoot(x, frameBottomEdge(x)));
       }
+      vstep('photos', 'run', 'Checking that every photo is upright');
+      const r = await settle(shots);
+      r.ok.forEach((s) => ready.set(s.x.n, s));
+      r.failed.forEach((n) => failed.add(n));
+      if (!r.failed.length) break;
+      g = pickVideoGallery(verdicts, sharpOf, timeOf, new Set([...exclude, ...failed]));
     }
-    const out: Photo[] = shots.map((s) => ({
+    vMissing.current = g.missing;
+    const final = g.picked.filter((x) => ready.has(x.n)).map((x) => ready.get(x.n)!);
+    // the cover is a front ¾ whenever there is one (never a straight-on front)
+    const hero = final.findIndex((s) => s.x.angle === 'front_three_quarter');
+    if (hero > 0) final.unshift(...final.splice(hero, 1));
+    const out: Photo[] = final.map((s) => ({
       id: nextPhotoId(),
       url: URL.createObjectURL(s.blob),
       file: s.blob,
@@ -846,7 +848,7 @@ export default function AiAddVehiclePage() {
       quality: s.x.quality,
     }));
     manualOrder.current = false;
-    // already in dealership order with the cover first: not re-sorted
+    // already in the fixed dealership order with the cover first: not re-sorted
     setPhotos(out);
   };
 
