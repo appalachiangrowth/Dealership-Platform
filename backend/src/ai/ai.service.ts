@@ -15,7 +15,7 @@ import {
 } from './ai.actions.js';
 import { aiAllowed, aiConfig, AiError, aiText, claudeCall, claudeText, extractJson, httpJson, oaiCall, visionModelInUse } from './ai.provider.js';
 import { FINGERPRINT_RE, VERSION_RE, videoCacheGet as cacheGet, videoCacheKey, videoCachePut as cachePut } from './ai.video-cache.js';
-import { bottomEdgeOf, CLOSEUP_PROMPT, EDGE_TO_ROT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, PHOTO_PROBLEMS, UPRIGHT_PROMPT, VIDEO_RULES, VIDEO_SERVER_VERSION, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
+import { bottomEdgeOf, CHECK_FACING, CHECK_VIEWS, CLOSEUP_PROMPT, EDGE_TO_ROT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, PHOTO_PROBLEMS, UPRIGHT_PROMPT, VIDEO_RULES, VIDEO_SERVER_VERSION, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
 
 type Img = { data?: string; media_type?: string; kind?: string };
 
@@ -207,7 +207,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: UPRIGHT_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 60 * imgs.length, true, { deterministic: true, vision: true, tag: `check-upright (${imgs.length} photos)` });
+    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 90 * imgs.length, true, { deterministic: true, vision: true, tag: `check-upright (${imgs.length} photos)` });
     const raw = extractJson(r.text);
     const got = new Map<number, unknown>();
     for (const x of Array.isArray(raw?.photos) ? raw.photos : []) {
@@ -218,8 +218,22 @@ export class AiService {
       photos: imgs.map((_, i) => {
         const x = got.get(i + 1);
         const edge = x ? bottomEdgeOf(x) : 'bottom';
-        const pr = String((x as { problem?: unknown } | undefined)?.problem ?? 'none').toLowerCase();
-        return { n: i + 1, bottom_edge: edge, rotate_deg: EDGE_TO_ROT[edge], problem: PHOTO_PROBLEMS.includes(pr) ? pr : 'none', checked: !!x };
+        const o = (x || {}) as { problem?: unknown; view?: unknown; facing?: unknown; whole_car?: unknown };
+        const pr = String(o.problem ?? 'none').toLowerCase();
+        const view = String(o.view ?? '').toLowerCase();
+        const facing = String(o.facing ?? '').toLowerCase();
+        return {
+          n: i + 1,
+          bottom_edge: edge,
+          rotate_deg: EDGE_TO_ROT[edge],
+          problem: PHOTO_PROBLEMS.includes(pr) ? pr : 'none',
+          // what the upright photo really shows: the portal re-slots outside photos by this
+          view: CHECK_VIEWS.includes(view) ? view : null,
+          facing: CHECK_FACING.includes(facing) ? facing : null,
+          // outside photo that is only a close-up / badly cropped part of the car: ranked below full-car shots
+          whole_car: o.whole_car === true || o.whole_car === 'true' ? true : o.whole_car === false || o.whole_car === 'false' ? false : null,
+          checked: !!x,
+        };
       }),
     };
   }

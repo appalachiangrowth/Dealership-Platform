@@ -203,8 +203,8 @@ RULES
     - An open hood / engine bay is engine; an open rear cargo area is trunk (two different photos).
     - Labels are NEVER listing photos: a door-jamb VIN sticker, barcode label, compliance / emissions decal, tyre-pressure placard, window (Monroney) sticker or windshield VIN plate MUST be vin_label (never a cabin or outside angle). A clean shot of the whole gauge cluster IS a listing photo: instrument_cluster.
   is_full_view = true when the whole vehicle is in the frame: for the four corners and the two side profiles the roof, both bumpers and the wheels on the visible side; for front and rear the whole face from the roof to the bottom of the tyres. Walkarounds are filmed in tight lots, so a bumper or tyre close to the edge, or a mirror tip just touching it, is still a full view. false only when a real part of the car is missing: a whole wheel, a bumper, the roof line or the hood cut off (e.g. only the grille and bumper), and for every close-up and cabin / engine / trunk frame.
-  reject = "none" only when the frame is crisp, well-lit and looks like a real dealership listing photo. Otherwise: cut_off (any exterior frame with is_full_view=false MUST be cut_off: roof, hood, bumper or wheels cut off), too_close (zoomed into a single panel, grille, light or badge, except wheels/dashboard/interior/engine/trunk), blocked (a person, hand, finger or pole covers the car), dark, overexposed, tilted (visibly slanted once upright), blurry (ANY motion blur or smearing from walking or panning past the car, soft edges, out of focus: be strict), not_vehicle (no car, a moment between shots, or mostly empty ground / sky with the car pushed to an edge).
-  quality 1-5 as a listing photo: 5 = tack sharp, well lit, level, well framed; 4 = sharp and clean, ready to publish; 3 = usable but soft or slightly off; 1-2 = not publishable. Any motion blur is quality 3 or lower. A frame with a reject reason is quality 2 or lower.
+  reject = "none" only when the frame is crisp, well-lit and looks like a real dealership listing photo. Otherwise: cut_off (any exterior frame with is_full_view=false MUST be cut_off: roof, hood, bumper or wheels cut off), too_close (zoomed into a single panel, grille, light or badge, except wheels/dashboard/interior/engine/trunk), blocked (a person, hand, finger or pole covers the car), dark, overexposed, tilted (visibly slanted once upright), blurry (clearly motion-blurred or out of focus, so details are smeared; the slight softness of a phone video frame is NOT blurry), not_vehicle (no car, a moment between shots, or mostly empty ground / sky with the car pushed to an edge).
+  quality 1-5 as a listing photo: 5 = tack sharp, well lit, level, well framed; 4 = sharp and clean, ready to publish; 3 = usable but soft or slightly off; 1-2 = not publishable. Clear motion blur is quality 2 or lower; slight phone-video softness is quality 3-4. A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
   side (corners only, else "none"): the car side you see, "driver" (= left) or "passenger" (= right); it must agree with the angle you chose (front_right / rear_right = passenger, front_left / rear_left = driver).
   is_vin_or_gauge = true ONLY for a frame that mainly shows a label: a VIN sticker or plate, a door-jamb / barcode label, a compliance or emissions decal, a tyre placard, a window sticker or paperwork, whatever angle you gave it. Such frames are read for data only. Gauges are NOT labels (false).
@@ -231,7 +231,10 @@ bottom_edge = which edge of the photo, as you see it now, the true bottom is on:
 problem = "none" unless one of these is clearly true (a car close to the edge of the photo is fine):
   label: a VIN sticker, door-jamb barcode label, decal, window sticker, tyre placard or paperwork (a gauge cluster is NOT a label: it is a listing photo)
   blurry: so blurred or smeared by motion that the car can't be seen clearly (slight softness is fine)
-Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right","problem":"none|label|blurry"}]}`;
+view = what the photo shows, judged as it will look upright: "front_corner" (the front AND one side, at an angle), "front" (straight-on front: grille centred, both headlights about equally big), "side" (side profile), "rear_corner" (the back AND one side, at an angle), "rear" (straight-on back: both tail lights about equally big), or "other" (wheel, cabin, gauges, trunk, engine, a close-up, anything else).
+facing = where the car's NOSE (front bumper) points in the photo: "left" or "right" (also diagonally, as in corner shots and side profiles), "toward" (straight at the camera) or "away" (straight away from it); "none" for "other".
+whole_car (outside views only, else null): true when the whole car is in the photo (roof to tyres, both ends; a bumper or tyre just touching the edge in a tight lot is fine); false when it is a close-up of part of the car (only a bumper, grille, headlight, door or one wheel area) or a big part is cut off.
+Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right","problem":"none|label|blurry","view":"front_corner|front|side|rear_corner|rear|other","facing":"left|right|toward|away|none","whole_car":true}]}`;
 
 /* ---------- clean-up ---------- */
 const EXT = ['Black', 'White', 'Silver', 'Gray', 'Blue', 'Red', 'Green', 'Brown', 'Beige', 'Gold', 'Orange', 'Yellow', 'Purple'];
@@ -301,7 +304,7 @@ export function normFrames(input: any, max: number) {
  * Version of the server side of the video photo pipeline (prompts + rules). Part of the video cache key: change it
  * whenever the video prompts or the frame rules change, so old cached results are not reused.
  */
-export const VIDEO_SERVER_VERSION = 'v8-2026-12-05';
+export const VIDEO_SERVER_VERSION = 'v10-2026-12-05';
 /** the 16 listing angles, in the dealership reference order (slot 1 = front right ¾ hero cover) */
 export const SLOT_ANGLES = [
   'front_right_three_quarter', 'front_left_three_quarter', 'front', 'left_side_profile',
@@ -387,6 +390,9 @@ export type VideoFrame = {
  */
 /** what the second look can still find wrong with a picked photo */
 export const PHOTO_PROBLEMS = ['none', 'label', 'blurry'];
+/** the second look's view of an upright photo (it decides the outside angle: see the portal's verifiedAngle) */
+export const CHECK_VIEWS = ['front_corner', 'front', 'side', 'rear_corner', 'rear', 'other'];
+export const CHECK_FACING = ['left', 'right', 'toward', 'away', 'none'];
 export const EDGE_TO_ROT: Record<BottomEdge, 0 | 90 | 180 | 270> = { bottom: 0, right: 90, top: 180, left: 270 };
 /** older replies: "tilted_left" meant the ground is on the left edge */
 const OLD_ORIENTATION: Record<string, BottomEdge> = { upright: 'bottom', upside_down: 'top', tilted_left: 'left', tilted_right: 'right' };

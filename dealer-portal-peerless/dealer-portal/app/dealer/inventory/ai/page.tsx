@@ -35,8 +35,8 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
-  VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, withSnapsFingerprint,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, verifiedAngle, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
 
@@ -810,18 +810,18 @@ export default function AiAddVehiclePage() {
       return { x, edge, t, blob: p.blob, data: p.data };
     };
     let unchecked = 0; // photos the second look gave no answer for (then the result is not cached)
-    type Look = { edge: BottomEdge; problem: string } | null;
+    type Look = { edge: BottomEdge; problem: string; view?: string | null; facing?: string | null; whole_car?: boolean | null } | null;
     /** second look: where the AI sees the true bottom of each photo now, and anything that makes it unfit (null = no answer) */
     const check = async (list: Shot[]): Promise<Look[]> => {
       if (!list.length) return [];
       try {
-        const r = await aiApi<{ photos: { n: number; bottom_edge: BottomEdge; problem?: string; checked?: boolean }[] }>('check-upright', {
+        const r = await aiApi<{ photos: { n: number; bottom_edge: BottomEdge; problem?: string; view?: string | null; facing?: string | null; whole_car?: boolean | null; checked?: boolean }[] }>('check-upright', {
           images: list.map((s) => ({ media_type: 'image/jpeg', data: s.data })),
         });
         return list.map((_, i) => {
           const p = (r.photos || []).find((y) => y.n === i + 1);
           if (!(p && p.checked !== false)) unchecked++;
-          return p && p.checked !== false ? { edge: p.bottom_edge, problem: p.problem || 'none' } : null;
+          return p && p.checked !== false ? { edge: p.bottom_edge, problem: p.problem || 'none', view: p.view, facing: p.facing, whole_car: p.whole_car } : null;
         });
       } catch {
         unchecked += list.length;
@@ -832,6 +832,16 @@ export default function AiAddVehiclePage() {
      * checked, corrected once and checked again: the upright, publishable photos, and the frames that failed
      * (still not upright, or a label / gauge close-up, cut-off car or blurry frame the first look let through)
      */
+    /** frame → the outside angle the second look saw on the upright photo (it re-slots the photo) */
+    const relabel = new Map<number, string>();
+    /** outside photos the second look saw as a close-up / cropped part of the car: ranked below full-car shots */
+    const cropped = new Set<number>();
+    const noteAngle = (s: Shot, l: Look) => {
+      if (!l) return;
+      const a = verifiedAngle(s.x.angle, l.view, l.facing);
+      if (a !== s.x.angle) relabel.set(s.x.n, a);
+      if (l.whole_car === false && l.view && l.view !== 'other') cropped.add(s.x.n);
+    };
     const settle = async (list: Shot[]) => {
       const seen = await check(list);
       const fixed: Shot[] = [];
@@ -841,8 +851,10 @@ export default function AiAddVehiclePage() {
         // one at a time: every capture moves the same video element
         const l = seen[i];
         if (l && (l.problem === 'label' || l.problem === 'blurry')) bad.add(list[i]);
-        else if (!l || l.edge === 'bottom') out.push(list[i]);
-        else {
+        else if (!l || l.edge === 'bottom') {
+          noteAngle(list[i], l);
+          out.push(list[i]);
+        } else {
           const again = await shoot(list[i].x, combineEdge(list[i].edge, l.edge));
           fixed.push(again);
           out.push(again);
@@ -852,9 +864,19 @@ export default function AiAddVehiclePage() {
       fixed.forEach((s, i) => {
         const l = recheck[i];
         if (l && (l.edge !== 'bottom' || l.problem === 'label' || l.problem === 'blurry')) bad.add(s);
+        else noteAngle(s, l);
       });
       return { ok: out.filter((s) => !bad.has(s)), failed: [...bad].map((s) => s.x.n) };
     };
+    /** the AI's verdicts with the second look's angles applied (a re-slotted corner loses its cover score) */
+    const current = () =>
+      verdicts.map((v) => {
+        const a = relabel.get(v.n);
+        let x = a ? { ...v, angle: a, side: undefined, cover_score: FRONT_CORNERS.includes(a) ? v.cover_score : Math.min(v.cover_score ?? 0, 40) } : v;
+        // a close-up / cropped outside shot: cut off (lowest outside rank), and never a cover over a full-car shot
+        if (cropped.has(v.n)) x = { ...x, reject: 'cut_off', is_full_view: false, full_vehicle: false, cover_score: Math.min(x.cover_score ?? 0, 30) };
+        return x;
+      });
 
     const ready = new Map<number, Shot>();
     const failed = new Set<number>();
@@ -869,23 +891,26 @@ export default function AiAddVehiclePage() {
         shots.push(await shoot(x, frameBottomEdge(x)));
       }
       vstep('photos', 'run', 'Checking that every photo is upright');
+      const before = relabel.size + cropped.size;
       const r = await settle(shots);
       r.ok.forEach((s) => ready.set(s.x.n, s));
       r.failed.forEach((n) => failed.add(n));
-      if (!r.failed.length) break;
-      g = pickVideoGallery(verdicts, sharpOf, timeOf, new Set([...exclude, ...failed]));
+      // done when nothing failed and the second look moved no photo to another angle
+      if (!r.failed.length && relabel.size + cropped.size === before) break;
+      g = pickVideoGallery(current(), sharpOf, timeOf, new Set([...exclude, ...failed]));
     }
     // the final order is picked again from the photos that really were taken and passed the check: a slot whose
     // newest pick was never taken (out of rounds) is filled by the best checked photo instead of staying empty.
     // The picker decides the order (slot 1 = the cover); nothing is moved afterwards.
     g = pickVideoGallery(
-      verdicts.filter((x) => ready.has(x.n)),
+      current().filter((x) => ready.has(x.n)),
       sharpOf,
       timeOf,
       new Set([...exclude, ...failed]),
     );
     vMissing.current = g.missing;
-    const final = g.picked.map((x) => ready.get(x.n)!);
+    // the photos carry the checked angle (labels on the tiles, cached result)
+    const final = g.picked.map((x) => ({ ...ready.get(x.n)!, x }));
     const out: Photo[] = final.map((s) => ({
       id: nextPhotoId(),
       url: URL.createObjectURL(s.blob),

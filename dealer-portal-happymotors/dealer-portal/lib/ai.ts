@@ -608,7 +608,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p10-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p12-2026-12-05';
 
 const SLICE = 256 * 1024;
 /**
@@ -725,6 +725,31 @@ const OLD_ANGLE: Record<string, string> = {
   side_driver: 'left_side_profile', side_passenger: 'right_side_profile', dashboard: 'dashboard_wide', odometer: 'instrument_cluster',
   interior_front: 'front_seats', console: 'dashboard_wide', wheel: 'wheels', engine_or_trunk: 'trunk',
 };
+/**
+ * The outside angle as the second look sees the finished, upright photo (higher resolution than the first pass, and
+ * never sideways): straight front / front corner / side / rear corner / straight rear, plus where the nose points.
+ * Left / right follow the reference grid (front right ¾ = nose to the right, left side profile = car faces left …).
+ * Only outside photos are re-slotted; a cabin, wheel, trunk or engine photo keeps its angle.
+ */
+export function verifiedAngle(original: string, view?: string | null, facing?: string | null): string {
+  if (!EXTERIOR_ANGLES.includes(original) || !view || view === 'other') return original;
+  const f = facing || 'none';
+  switch (view) {
+    case 'front':
+      return 'front';
+    case 'rear':
+      return 'rear';
+    case 'front_corner':
+      return f === 'right' ? 'front_right_three_quarter' : f === 'left' ? 'front_left_three_quarter' : f === 'toward' ? 'front' : FRONT_CORNERS.includes(original) ? original : 'front_three_quarter';
+    case 'rear_corner':
+      return f === 'right' ? 'rear_right_three_quarter' : f === 'left' ? 'rear_left_three_quarter' : f === 'away' ? 'rear' : original.startsWith('rear_') && original.endsWith('three_quarter') ? original : 'rear_three_quarter';
+    case 'side':
+      return f === 'right' ? 'right_side_profile' : f === 'left' ? 'left_side_profile' : original.endsWith('_side_profile') ? original : original;
+    default:
+      return original;
+  }
+}
+
 export function canonicalAngle(angle: string, side?: string): string {
   const a = OLD_ANGLE[angle] || angle;
   if (a === 'front_three_quarter') return side === 'passenger' ? 'front_right_three_quarter' : side === 'driver' ? 'front_left_three_quarter' : a;
@@ -778,8 +803,8 @@ const NON_GALLERY_ANGLES = new Set(['vin_label', 'document', 'other']);
 /**
  * How publishable a frame is (lower = better), so the best available frame fills each slot instead of leaving it empty:
  * 0 clean (quality 4+, whole car for outside views) · 1 clean but softer (quality 3) or whole car not confirmed ·
- * 2 framing fallback (a tight-lot outside view with part of the car cut, or zoomed in) · 3 last resort (tilted, dark,
- * washed out, partly blocked or mildly blurry; severe blur never gets this far, the sharpness filter drops it) ·
+ * 2 / 3 fallbacks: for outside views a soft, dark or tilted shot of the whole car (2) beats a cut-off / zoomed-in one (3);
+ * inside the car it is the other way round (severe blur never gets this far, the sharpness filter drops it) ·
  * 4 never a photo: VIN stickers, labels, decals, gauge / odometer close-ups, paperwork, no car.
  */
 export function frameTier(v: VideoFrameVerdict): number {
@@ -792,8 +817,11 @@ export function frameTier(v: VideoFrameVerdict): number {
     if ((v.quality ?? 0) >= 2) return 1;
     return 3;
   }
-  if (reject === 'cut_off' || reject === 'too_close') return 2;
-  return 3;
+  const framing = reject === 'cut_off' || reject === 'too_close';
+  // outside photos: a slightly soft / dark shot of the WHOLE car beats a close-up of a bumper or a half car, so a
+  // framing problem ranks below the others there (inside the car a tight shot is still a useful photo)
+  if (EXTERIOR_ANGLES.includes(v.angle)) return framing ? 3 : 2;
+  return framing ? 2 : 3;
 }
 
 /** a photo picked from the video: the frame's verdict and the slot it fills ('extra' = filled up to the minimum) */
@@ -806,8 +834,8 @@ export type GalleryPick = VideoFrameVerdict & { slot: (typeof GALLERY_SLOTS)[num
  * 2. The 16 fixed slots in GALLERY_SLOTS order (the reference grid), each with the best-ranked frame of its exact angle:
  *    front right ¾ (cover) · front left ¾ · front · left side · rear left ¾ · rear · rear right ¾ · right side · wheel ·
  *    gauge cluster · dashboard · trunk · front seats · rear seats straight · rear seats from the side · engine bay.
- *    Slots 1 + 2 (front corners): #1 = the best front ¾ (front right first when it is as clean), #2 = the opposite corner
- *    when a clean shot of it exists, else the next best front ¾. Other slots: the exact angle and its generic answers
+ *    Slots 1 + 2 (front corners): #1 = the best front ¾ (front right first when it is as clean), #2 = the cleanest
+ *    remaining front ¾, the opposite corner first among equally clean ones. Other slots: the exact angle and its generic answers
  *    are ranked together (cleanest first). A slot the video has no frame for is left out; the others keep their order.
  *    A clean photo the dealer snapped wins its own slot only.
  * 3. Fewer than 18 photos: filled up to 18 with the next best ranked frames, each at least 1.2 s from every photo
@@ -866,12 +894,13 @@ export function pickVideoGallery(
   if (hero) {
     take('front_right_three_quarter', hero);
     const other = hero.angle === 'front_right_three_quarter' ? 'front_left_three_quarter' : hero.angle === 'front_left_three_quarter' ? 'front_right_three_quarter' : null;
-    const rest = fronts.filter((x) => !used.has(x.n) && far(x, [hero])).sort(rank);
-    const second =
-      rest.find((x) => (other ? x.angle === other : x.angle !== hero.angle) && frameTier(x) <= 1) ||
-      rest.find((x) => frameTier(x) <= 1) ||
-      rest.find((x) => (other ? x.angle === other : true)) ||
-      rest[0];
+    // #2: the cleanest remaining front ¾; within the same quality level the opposite corner comes first (so a
+    // full-car shot of the same side still beats a close-up of the other side)
+    const opp = (x: VideoFrameVerdict) => (other ? x.angle === other : x.angle !== hero.angle) ? 0 : 1;
+    const rest = fronts
+      .filter((x) => !used.has(x.n) && far(x, [hero]))
+      .sort((a, b) => Math.min(frameTier(a), 2) - Math.min(frameTier(b), 2) || frameTier(a) - frameTier(b) || opp(a) - opp(b) || rank(a, b));
+    const second = rest[0];
     take('front_left_three_quarter', second);
   }
   // slots 3 → 16 in order; a missing angle just leaves its slot out (the others keep their order)
