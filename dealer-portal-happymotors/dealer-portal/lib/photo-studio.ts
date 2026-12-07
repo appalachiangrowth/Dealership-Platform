@@ -10,9 +10,18 @@ import { api } from './api';
  */
 const KEY = 'autoWhiteStudio';
 
+/**
+ * Photo Studio / AI Enhance / background replacement is turned OFF for this portal (Peerless and Happy Motors).
+ * With this false: no Photo Studio buttons, toggles, wand icons or modal are shown, the "Studio background on
+ * upload" switch is always off, and no upload, photo link or CSV import ever asks the server to replace a background.
+ * The main portal (dealer-portal/) keeps its own copy of this file with the feature on.
+ */
+export const PHOTO_STUDIO_ENABLED = false;
+
 export function useStudioSwitch(): [boolean, (v: boolean) => void] {
-  const [on, setOn] = useState(true);
+  const [on, setOn] = useState(PHOTO_STUDIO_ENABLED);
   useEffect(() => {
+    if (!PHOTO_STUDIO_ENABLED) return; // feature off: always off, whatever this browser remembered
     try {
       const v = localStorage.getItem(KEY);
       if (v === '0') setOn(false);
@@ -21,6 +30,7 @@ export function useStudioSwitch(): [boolean, (v: boolean) => void] {
     }
   }, []);
   const set = (v: boolean) => {
+    if (!PHOTO_STUDIO_ENABLED) return;
     setOn(v);
     try {
       localStorage.setItem(KEY, v ? '1' : '0');
@@ -35,9 +45,11 @@ export type StudioStatus = { available: boolean; reason: string } | null;
 
 let cached: Promise<StudioStatus> | null = null;
 /** Is the enhancer installed on the server? null while loading (or when an older server does not know it). */
+const DISABLED_STATUS: StudioStatus = { available: false, reason: 'Photo Studio is turned off for this portal' };
 export function useStudioStatus(): StudioStatus {
-  const [st, setSt] = useState<StudioStatus>(null);
+  const [st, setSt] = useState<StudioStatus>(PHOTO_STUDIO_ENABLED ? null : DISABLED_STATUS);
   useEffect(() => {
+    if (!PHOTO_STUDIO_ENABLED) return;
     cached ??= api<{ available: boolean; reason?: string }>('/dealer/media/enhancer')
       .then((r) => ({ available: !!r.available, reason: r.reason || '' }))
       .catch(() => {
@@ -77,6 +89,7 @@ let infoCache: Promise<StudioInfo | null> | null = null;
 export function useStudioInfo(): StudioInfo | null {
   const [info, setInfo] = useState<StudioInfo | null>(null);
   useEffect(() => {
+    if (!PHOTO_STUDIO_ENABLED) return;
     infoCache ??= api<StudioInfo>('/dealer/media/studio').catch(() => {
       infoCache = null;
       return null;
@@ -117,11 +130,13 @@ const body = (source: string, c: StudioChoice) => ({ source, background: c.id, c
 
 export type StudioPreview = { ok: true; before: string; after: string; width: number; height: number; cached: boolean } | { ok: false; reason: string };
 /** before / after images for one photo on one background (nothing is saved) */
-export const studioPreview = (source: string, c: StudioChoice) => api<StudioPreview>('/dealer/media/studio/preview', { body: body(source, c) });
+export const studioPreview = (source: string, c: StudioChoice): Promise<StudioPreview> =>
+  !PHOTO_STUDIO_ENABLED ? Promise.resolve({ ok: false, reason: 'Photo Studio is turned off' }) : api<StudioPreview>('/dealer/media/studio/preview', { body: body(source, c) });
 
 export type StudioApplied = { ok: true; url: string; width: number; height: number } | { ok: false; reason: string };
 /** the full-size photo on the background, saved as a new photo of the dealer */
-export const studioApply = (source: string, c: StudioChoice) => api<StudioApplied>('/dealer/media/studio/apply', { body: body(source, c) });
+export const studioApply = (source: string, c: StudioChoice): Promise<StudioApplied> =>
+  !PHOTO_STUDIO_ENABLED ? Promise.resolve({ ok: false, reason: 'Photo Studio is turned off' }) : api<StudioApplied>('/dealer/media/studio/apply', { body: body(source, c) });
 
 /** query string for uploads that go straight onto the chosen background */
 export const studioUploadQuery = (c: StudioChoice) =>

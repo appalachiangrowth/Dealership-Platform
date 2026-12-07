@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronsLeftRight, ImagePlus, Layers, Minus, Plus, RefreshCw, Replace, Sparkles, Upload, X } from 'lucide-react';
 import { API_URL, mediaUrl } from '@/lib/api';
-import { type StudioChoice, type StudioPreview, studioApply, studioPreview, useStudioChoice, useStudioInfo } from '@/lib/photo-studio';
+import { PHOTO_STUDIO_ENABLED, type StudioChoice, type StudioPreview, studioApply, studioPreview, useStudioChoice, useStudioInfo } from '@/lib/photo-studio';
 import { uploadFiles } from './ImageUploader';
 import { useToast } from './toast';
 import { Button, Spinner, cx } from './ui';
@@ -22,7 +22,20 @@ type Status = 'waiting' | 'working' | 'done' | 'kept' | 'failed';
 const CHECKER =
   'linear-gradient(45deg,#e2e8f0 25%,transparent 25%),linear-gradient(-45deg,#e2e8f0 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#e2e8f0 75%),linear-gradient(-45deg,transparent 75%,#e2e8f0 75%)';
 
-export function PhotoStudio({
+type PhotoStudioProps = {
+  photos: string[];
+  start?: number;
+  onClose: () => void;
+  onDone: (results: StudioResult[], mode: 'replace' | 'new') => void;
+};
+
+/** Photo Studio is turned off for this portal (lib/photo-studio.ts): the modal can never open. */
+export function PhotoStudio(props: PhotoStudioProps) {
+  if (!PHOTO_STUDIO_ENABLED) return null;
+  return <PhotoStudioModal {...props} />;
+}
+
+function PhotoStudioModal({
   photos,
   start = 0,
   onClose,

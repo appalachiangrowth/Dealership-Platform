@@ -7,7 +7,7 @@ import { rotateImageSource } from '@/lib/ai';
 import { PhotoGrid, type PendingPhoto } from './PhotoGrid';
 import { UploadProgress } from './UploadProgress';
 import { STUDIO_CONCURRENCY, UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
-import { type StudioChoice, studioUploadQuery, useStudioChoice, useStudioInfo, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
+import { PHOTO_STUDIO_ENABLED, type StudioChoice, studioUploadQuery, useStudioChoice, useStudioInfo, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
 import { PhotoStudio, type StudioResult } from './PhotoStudio';
 import { useToast } from './toast';
 import { Button, Input, Spinner, Toggle, cx } from './ui';
@@ -47,7 +47,11 @@ export const PHOTO_ACCEPT = 'image/*,.jpg,.jpeg,.png,.webp,.avif,.heic,.heif,.gi
 
 /** A pasted web photo link → downloaded by the server and saved as one of the dealer's own .jpeg photos. */
 export async function photoFromLink(link: string, enhance: boolean, background?: string): Promise<{ url: string; enhanced: boolean; note: string }> {
-  const r = await api<{ url: string; enhanced?: boolean; enhanceNote?: string }>('/dealer/media/from-url', { body: { url: link, enhance, background } });
+  // Photo Studio off for this portal: never ask the server to put a linked photo on a studio background
+  const useStudio = PHOTO_STUDIO_ENABLED && enhance;
+  const r = await api<{ url: string; enhanced?: boolean; enhanceNote?: string }>('/dealer/media/from-url', {
+    body: { url: link, enhance: useStudio, background: useStudio ? background : undefined },
+  });
   return { url: r.url, enhanced: !!r.enhanced, note: r.enhanceNote || '' };
 }
 
@@ -91,6 +95,8 @@ export async function uploadFiles(files: FileList | File[], folder?: string): Pr
  * (enhanced = false + note why). One photo per request, so no request waits too long.
  */
 export async function uploadStudioPhoto(file: File, choice?: StudioChoice): Promise<{ url: string; enhanced: boolean; note: string }> {
+  // Photo Studio off for this portal: a plain upload, never a background replacement
+  if (!PHOTO_STUDIO_ENABLED) return { url: await uploadPhoto(file), enhanced: false, note: '' };
   const form = new FormData();
   form.append('files', await optimizePhoto(file, file.name));
   const r = await api<{ files: { url: string; enhanced?: boolean; enhanceNote?: string }[]; errors: { file: string; error: string }[] }>(
@@ -106,7 +112,9 @@ export async function uploadStudioPhoto(file: File, choice?: StudioChoice): Prom
  * Ordered photo list for a vehicle or post. First photo = cover.
  * studio: show the "Auto White Studio Background" switch (vehicle photos) — on by default, remembered in this browser.
  */
-export function ImageUploader({ value, onChange, max = 60, studio = false }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean }) {
+export function ImageUploader({ value, onChange, max = 60, studio: studioProp = false }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean }) {
+  // Photo Studio / Enhance / "Studio background on upload" are turned off for this portal (lib/photo-studio.ts)
+  const studio = studioProp && PHOTO_STUDIO_ENABLED;
   const ref = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [url, setUrl] = useState('');
@@ -420,7 +428,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
           </Button>
         </div>
       </div>
-      {studioOpen && studioOpen.photos.length > 0 && (
+      {studio && studioOpen && studioOpen.photos.length > 0 && (
         <PhotoStudio photos={studioOpen.photos} start={studioOpen.start} onClose={() => setStudioOpen(null)} onDone={studioDone} />
       )}
     </div>
