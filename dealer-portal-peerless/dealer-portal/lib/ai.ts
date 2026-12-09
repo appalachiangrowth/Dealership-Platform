@@ -658,7 +658,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p14-2026-12-09';
+export const VIDEO_PIPELINE_VERSION = 'p15-2026-12-09';
 
 const SLICE = 256 * 1024;
 /**
@@ -839,6 +839,13 @@ export const MIN_GAP_S = 1.2;
 export const EXTRA_GAP_S = 2.5;
 /** at most this many photos of one inside / detail angle (wheel, seats, dash…) in the whole gallery */
 export const EXTRA_PER_ANGLE = 2;
+/** second fill pass (still under GALLERY_MIN after the strict pass): shorter gap, one more photo per angle */
+export const EXTRA_GAP_RELAXED_S = 1.0;
+export const EXTRA_PER_ANGLE_RELAXED = 3;
+/** two photos whose signatures differ less than this look almost the same: never both in the gallery, in ANY slots */
+export const NEAR_DUP_DIFF = 10;
+/** and never two photos closer than this in the video (s), whatever their angles */
+export const MIN_ANY_GAP_S = 0.8;
 /** a generic answer → the slot family it counts against (interior_rear counts as rear seats) */
 const SLOT_FALLBACK_REV: Record<string, string> = {
   interior_rear: 'rear_seats_straight',
@@ -946,12 +953,25 @@ export function pickVideoGallery(
   sharp: (n: number) => number,
   frameTime: (n: number) => number = (n) => n,
   excludeFrames?: Set<number>,
+  /** the picture signature of a frame (what the AI saw): near-identical frames never fill two slots */
+  sigOf?: (n: number) => Float32Array | null | undefined,
 ) {
   // only true non-photos are excluded; everything else is ranked (see frameTier). Older answers get the 16-slot names.
+  // Outside angles: a cut-off / too-close frame (tier 3: bumper, bed end, roof or a wheel cut by the edge) is never a
+  // photo; a slot with no uncropped frame is left out rather than showing a cropped car.
   const pool = verdicts
     .map((v) => ({ ...v, angle: canonicalAngle(v.angle, v.side) }))
-    .filter((v) => !excludeFrames?.has(v.n) && GALLERY_ORDER.includes(v.angle) && frameTier(v) < 4)
+    .filter((v) => !excludeFrames?.has(v.n) && GALLERY_ORDER.includes(v.angle) && frameTier(v) < 4 && !(EXTERIOR_ANGLES.includes(v.angle) && frameTier(v) >= 3))
     .sort((a, b) => a.n - b.n);
+  /** every photo picked so far (slots and extras): each new one must look different and be another moment */
+  const chosen: VideoFrameVerdict[] = [];
+  const distinct = (v: VideoFrameVerdict) =>
+    chosen.every((p) => {
+      if (Math.abs(frameTime(v.n) - frameTime(p.n)) < MIN_ANY_GAP_S) return false;
+      const a = sigOf?.(v.n);
+      const b = sigOf?.(p.n);
+      return !a || !b || sigDiff(a, b) >= NEAR_DUP_DIFF;
+    });
   const maxSharp = Math.max(1e-6, ...pool.map((v) => sharp(v.n)));
   // whole numbers only, so the ranking can't wobble on rounding; a clean dealer snap first, then the tier, then the
   // cover score (corners), then the AI's quality, then the measured sharpness
@@ -974,6 +994,7 @@ export function pickVideoGallery(
     if (!v) return;
     filled.set(slot, v);
     used.add(v.n);
+    chosen.push(v);
   };
   // the candidates of a slot: its exact angle AND the generic answers for it, ranked together (the tier decides, so a
   // clean generic shot beats a blurry exact one; on a tie the exact angle wins)
@@ -998,14 +1019,14 @@ export function pickVideoGallery(
     // full-car shot of the same side still beats a close-up of the other side)
     const opp = (x: VideoFrameVerdict) => (other ? x.angle === other : x.angle !== hero.angle) ? 0 : 1;
     const rest = fronts
-      .filter((x) => !used.has(x.n) && far(x, [hero]))
+      .filter((x) => !used.has(x.n) && far(x, [hero]) && distinct(x))
       .sort((a, b) => Math.min(frameTier(a), 2) - Math.min(frameTier(b), 2) || frameTier(a) - frameTier(b) || opp(a) - opp(b) || rank(a, b));
     const second = rest[0];
     take('front_left_three_quarter', second);
   }
   // slots 3 → 16 in order; a missing angle just leaves its slot out (the others keep their order)
   for (const slot of GALLERY_SLOTS.slice(2)) {
-    take(slot, candidates(slot, filled.get(SLOT_PAIR[slot]))[0]);
+    take(slot, candidates(slot, filled.get(SLOT_PAIR[slot])).find(distinct));
   }
   const picked: GalleryPick[] = GALLERY_SLOTS.filter((s) => filled.has(s)).map((s) => ({ ...filled.get(s)!, slot: s }));
 
@@ -1020,16 +1041,24 @@ export function pickVideoGallery(
     const family = (a: string) => SLOT_FALLBACK_REV[a] || a;
     const count = new Map<string, number>();
     for (const p of picked) count.set(family(p.angle), (count.get(family(p.angle)) || 0) + 1);
-    const rest = pool.filter((v) => !used.has(v.n) && frameTier(v) <= 1).sort(rank);
-    for (const v of rest) {
-      if (picked.length + extras.length >= GALLERY_MIN) break;
-      if ((count.get(family(v.angle)) || 0) >= EXTRA_PER_ANGLE) continue;
-      // never two moments closer than EXTRA_GAP_S
-      if (!farFrom(v, [...picked, ...extras], EXTRA_GAP_S)) continue;
-      extras.push({ ...v, slot: 'extra' });
-      count.set(family(v.angle), (count.get(family(v.angle)) || 0) + 1);
-      used.add(v.n);
-    }
+    // pass 1 (strict): sharp (tier 0-1), ≥ EXTRA_GAP_S apart, max EXTRA_PER_ANGLE per angle.
+    // pass 2 (only if still short): ≥ EXTRA_GAP_RELAXED_S apart, max EXTRA_PER_ANGLE_RELAXED per angle, and a slightly
+    // soft whole-car / cabin frame may be used after every sharp one. Both passes keep the near-duplicate check and never
+    // take a cropped outside frame (not in the pool).
+    const fill = (maxTier: number, gap: number, cap: number) => {
+      const rest = pool.filter((v) => !used.has(v.n) && frameTier(v) <= maxTier).sort(rank);
+      for (const v of rest) {
+        if (picked.length + extras.length >= GALLERY_MIN) break;
+        if ((count.get(family(v.angle)) || 0) >= cap) continue;
+        if (!farFrom(v, [...picked, ...extras], gap) || !distinct(v)) continue;
+        extras.push({ ...v, slot: 'extra' });
+        count.set(family(v.angle), (count.get(family(v.angle)) || 0) + 1);
+        used.add(v.n);
+        chosen.push(v);
+      }
+    };
+    fill(1, EXTRA_GAP_S, EXTRA_PER_ANGLE);
+    if (picked.length + extras.length < GALLERY_MIN) fill(2, EXTRA_GAP_RELAXED_S, EXTRA_PER_ANGLE_RELAXED);
   }
   extras.sort((a, b) => score(b) - score(a) || a.n - b.n);
   // cover first, then each group: its core slots in slot order, then its extras (best first)

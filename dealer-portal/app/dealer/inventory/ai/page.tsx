@@ -910,7 +910,11 @@ export default function AiAddVehiclePage() {
 
     const ready = new Map<number, Shot>();
     const failed = new Set<number>();
-    let g = pickVideoGallery(verdicts, sharpOf, timeOf, exclude);
+    // each frame's picture signature: two near-identical frames never fill two slots (a front ¾ and a "front" that are
+    // the same shot a fraction of a second apart)
+    for (const x of verdicts) await sampleOf(x.n);
+    const sigOfN = (n: number) => samples.get(n) ?? null;
+    let g = pickVideoGallery(verdicts, sharpOf, timeOf, exclude, sigOfN);
     // a frame that fails the upright check is replaced by the next best one; repeats until the set is stable
     for (let round = 0; round < 5; round++) {
       const todo = g.picked.filter((x) => !ready.has(x.n));
@@ -939,7 +943,7 @@ export default function AiAddVehiclePage() {
       for (const [n, s] of [...ready]) if (s.edge !== edgeFor[groupOf(n)]) ready.delete(n);
       // done when nothing failed, nothing was turned and the second look moved no photo to another angle
       if (fresh.length === shots.length && !r.failed.length && !r.turned.size && relabel.size + cropped.size === before) break;
-      g = pickVideoGallery(current(), sharpOf, timeOf, new Set([...exclude, ...failed]));
+      g = pickVideoGallery(current(), sharpOf, timeOf, new Set([...exclude, ...failed]), sigOfN);
     }
     // the final order is picked again from the photos that really were taken and passed the check: a slot whose
     // newest pick was never taken (out of rounds) is filled by the best checked photo instead of staying empty.
@@ -949,6 +953,7 @@ export default function AiAddVehiclePage() {
       sharpOf,
       timeOf,
       new Set([...exclude, ...failed]),
+      sigOfN,
     );
     vMissing.current = g.missing;
     // the photos carry the checked angle (labels on the tiles, cached result)

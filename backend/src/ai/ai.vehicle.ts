@@ -233,7 +233,7 @@ problem = "none" unless one of these is clearly true (a car close to the edge of
   blurry: so blurred or smeared by motion that the car can't be seen clearly (slight softness is fine)
 view = what the photo shows, judged as it will look upright: "front_corner" (the front AND one side, at an angle), "front" (straight-on front: grille centred, both headlights about equally big), "side" (side profile), "rear_corner" (the back AND one side, at an angle), "rear" (straight-on back: both tail lights about equally big), "wheel" (a wheel / tyre close-up), "gauges" (instrument cluster), "dashboard" (dashboard, centre screen, steering wheel), "seats" (front or rear seats, door panels inside), "cargo" (trunk or truck bed), "engine" (engine bay), or "other" (anything else).
 facing = where the car's NOSE (front bumper) points in the photo: "left" or "right" (also diagonally, as in corner shots and side profiles), "toward" (straight at the camera) or "away" (straight away from it); "none" for "other".
-whole_car (outside views only, else null): true ONLY when both bumpers (or the bumper and the end of the truck bed), the roof and the tyres are completely inside the photo with some space to the edge; false when the photo edge cuts through any of them (even a little) or it is a close-up of part of the car.
+whole_car (outside views only, else null): true ONLY when both bumpers (or the bumper and the end of the truck bed), the roof and the tyres are completely inside the photo with some space to the edge; false when the photo edge cuts through any of them (even a little) or it is a close-up of part of the car. Side profiles too: the front bumper AND the rear end (rear bumper or the end of the truck bed) must both be inside the photo.
 framing (outside views only, else null): 1-10, how well the whole car sits in the photo: 10 = whole car centred with comfortable margins, 6 = whole car but tight to an edge, 1-5 = something cut off or a close-up.
 Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right","problem":"none|label|blurry","view":"front_corner|front|side|rear_corner|rear|wheel|gauges|dashboard|seats|cargo|engine|other","facing":"left|right|toward|away|none","whole_car":true,"framing":8}]}`;
 
@@ -305,7 +305,7 @@ export function normFrames(input: any, max: number) {
  * Version of the server side of the video photo pipeline (prompts + rules). Part of the video cache key: change it
  * whenever the video prompts or the frame rules change, so old cached results are not reused.
  */
-export const VIDEO_SERVER_VERSION = 'v12-2026-12-09b';
+export const VIDEO_SERVER_VERSION = 'v13-2026-12-09c';
 /** the 16 listing angles, in the dealership reference order (slot 1 = front right ¾ hero cover) */
 export const SLOT_ANGLES = [
   'front_right_three_quarter', 'front_left_three_quarter', 'front', 'left_side_profile',
