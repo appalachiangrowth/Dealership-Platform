@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { aiAllowed, aiConfig, AiError, extractJson, oaiCall } from './ai.provider.js';
 import { AiService } from './ai.service.js';
 import { normalize, vinOk } from './ai.vehicle.js';
-import { audioWav, chooseMoments, EDGE_TURN, ffmpegMissing, FFMPEG, frameJpeg, grayStats, imageJpeg, probe, run, scan, type Edge, type Moment } from './ai.walkaround.media.js';
+import { audioWav, chooseMoments, EDGE_TURN, photoJpeg, skyEdge, snapPhotoJpeg, ffmpegMissing, FFMPEG, frameJpeg, grayStats, imageJpeg, probe, run, scan, type Edge, type Moment } from './ai.walkaround.media.js';
 import { outsideGeometry, readBox, type Geometry } from './ai.walkaround.geometry.js';
 import { ORIENT_PROMPT, WALK_KINDS, WALK_RULES, WALK_SHAPE } from './ai.walkaround.prompts.js';
-import { selectWalkaround, SLOT_LABEL, smoothEdges, walkScore, type Pick as WalkPick, type WalkAngle, type WalkFrame } from './ai.walkaround.select.js';
+import { selectWalkaround, SLOT_LABEL, smoothTallies, walkScore, type EdgeTally, type Pick as WalkPick, type WalkAngle, type WalkFrame } from './ai.walkaround.select.js';
 
 /**
  * Walkaround video → listing photos, done ONCE on the server and stored by content:
@@ -22,7 +22,7 @@ import { selectWalkaround, SLOT_LABEL, smoothEdges, walkScore, type Pick as Walk
  * Storage: AI_WALKAROUND_DIR or backend/storage/walkaround/<key>/ (kept 60 days, at most 400 videos). The key also holds
  * WALK_VERSION and the vision model, so a new version or model never reuses an old result.
  */
-export const WALK_VERSION = 'w3-2026-12-09';
+export const WALK_VERSION = 'w4-2026-12-09';
 const ROOT = process.env.AI_WALKAROUND_DIR || join(process.cwd(), 'storage', 'walkaround');
 export const WALK_TMP = join(ROOT, '_upload');
 const KEY_RE = /^[a-f0-9]{64}$/;
@@ -30,8 +30,15 @@ const PHOTO_RE = /^p\d{2}\.jpg$/;
 const KEEP_MS = 60 * 24 * 3600 * 1000;
 const KEEP_MAX = 400;
 /** frames per AI call */
-const ORIENT_BATCH = 24;
+const ORIENT_BATCH = 8;
 const CLASSIFY_BATCH = 12;
+/** a frame darker than this (mean brightness 0-255) gets the dim-light enhancement */
+const DIM_LUMA = 85;
+/**
+ * a whole car's box is always wider than tall when the frame is upright (measured: even a tight straight front of a tall
+ * truck in an upright portrait frame is 1.06 wide per 1 tall); below this the frame is still turned 90°
+ */
+const TALL = 0.95;
 
 type Job = { status: 'queued' | 'running' | 'done' | 'error'; step: string; detail: string; error?: string; at: number };
 export type WalkPhoto = { file: string; n: number; t: number; angle: string; label: string; slot: string; group: number; score: number; manual?: boolean };
@@ -150,7 +157,7 @@ export class WalkaroundService implements OnModuleInit {
       step('frames', `Checked ${moments.length} moments of your ${Math.round(p.dur)} s video, kept ${cands.length} sharp frames`);
 
       // the frames to judge: the video's candidates in time order, then the dealer's shutter photos
-      type Src = { n: number; t: number; m: Pick<Moment, 'sharp' | 'sig'>; snap?: string };
+      type Src = { n: number; t: number; m: Pick<Moment, 'sharp' | 'sig' | 'edges' | 'luma'>; snap?: string };
       const src: Src[] = cands.map((m, i) => ({ n: i + 1, t: m.t, m }));
       const snapFiles = (await readdir(dir)).filter((f) => /^snap\d{2}\.bin$/.test(f)).sort();
       for (let i = 0; i < snapFiles.length; i++) {
@@ -167,18 +174,119 @@ export class WalkaroundService implements OnModuleInit {
       step('orient', 'Finding which way is up in every frame');
       const thumbs = await mapLimit(src, 4, (s) => jpg(s, 0, 512, 5));
       const votes = await this.orient(thumbs, (k, n) => step('orient', `Finding which way is up (${k} of ${n} parts)`));
+      // each frame: the AI's answer + the sky test (outside frames only: the sky is the brightest edge outdoors). On
+      // three real walkarounds the sky test named the true bottom of 62 of 64 outside frames, so for an outside frame
+      // with a clear sky it outweighs a single AI answer (the AI once called a whole run of sideways frames upright).
+      const aiPart = (v: (typeof votes)[number]) => (v.answered ? (v.sure ? 2 : 0.7) * (v.outside ? 1.5 : 1) : 0);
+      const tallies: EdgeTally[] = src.map((s) => {
+        const v = votes[s.n - 1];
+        const t: EdgeTally = {};
+        if (v.answered) t[v.edge] = aiPart(v);
+        const sky = skyEdge(s.m.edges);
+        const skyW = v.answered ? (v.outside ? (sky.strength >= 12 ? 3.5 : 1.5) : 0) : sky.strength >= 12 ? 1.5 : 0.5;
+        if (skyW) t[sky.edge] = (t[sky.edge] || 0) + skyW;
+        return t;
+      });
       const vid = src.filter((s) => !s.snap);
-      const smooth = smoothEdges(vid.map((s) => votes[s.n - 1]));
+      const smooth = smoothTallies(vid.map((s) => tallies[s.n - 1]));
       const edge = new Map<number, Edge>();
       vid.forEach((s, i) => edge.set(s.n, smooth[i]));
-      src.filter((s) => s.snap).forEach((s) => edge.set(s.n, votes[s.n - 1].edge));
-      const turned = src.filter((s) => edge.get(s.n) !== 'bottom').length;
+      src.filter((s) => s.snap).forEach((s) => edge.set(s.n, smoothTallies([tallies[s.n - 1]])[0]));
 
       // AI step 2 (upright frames): the vehicle facts and what every frame is worth
       step('ai', 'AI is reading the video');
       const upright = await mapLimit(src, 4, (s) => jpg(s, EDGE_TURN[edge.get(s.n)!], 768, 4));
       const audio = p.hasAudio ? await audioWav(file, 150) : null;
       const cls = await this.classify(upright, audio, (k, n) => step('ai', `AI is reading the video (${k} of ${n} parts)`));
+
+      // the shape check: a whole car is always wider than tall. A whole-car box that is clearly taller than wide means
+      // the frame is still turned 90° (the AI's first answer was wrong): those frames get a strong vote for the other
+      // way (which of the two sides is the ground: the sky test on that axis), the turns are smoothed again, and every
+      // frame whose turn changed is taken again and judged again.
+      const dims = (turn: number) => (turn % 180 === 90 ? { W: p.h, H: p.w } : { W: p.w, H: p.h });
+      let reshaped = 0;
+      const overturned = new Map<number, number>();
+      const flips = new Map<string, number>();
+      for (const s of src) {
+        const g = cls.geo.get(s.n);
+        if (!g || g.closeup || g.touches.length > 1 || !g.boxW || !g.boxH) continue;
+        const turn = EDGE_TURN[edge.get(s.n)!];
+        const { W, H } = dims(turn);
+        if ((g.boxW * W) / (g.boxH * H) >= TALL) continue;
+        // the frame must be turned a quarter more: of the two edges across the current one, the darker is the ground
+        const cur = edge.get(s.n)!;
+        const across: Edge[] = cur === 'bottom' || cur === 'top' ? ['left', 'right'] : ['top', 'bottom'];
+        const e = s.m.edges; // top, right, bottom, left as stored
+        const lum: Record<Edge, number> = { top: e[0], right: e[1], bottom: e[2], left: e[3] };
+        const ground = lum[across[0]] <= lum[across[1]] ? across[0] : across[1];
+        tallies[s.n - 1][ground] = (tallies[s.n - 1][ground] || 0) + 6;
+        reshaped++;
+        const v = votes[s.n - 1];
+        if (v.answered && v.edge !== ground) {
+          overturned.set(v.batch, (overturned.get(v.batch) || 0) + 1);
+          flips.set(v.edge, (flips.get(v.edge) || 0) + 1);
+        }
+      }
+      // the AI wrong the same way 3+ times across the video (80 % of the overturns): it is blind on this video, so every
+      // frame where it gave that same answer without the sky test agreeing drops the AI's answer
+      const flipTotal = [...flips.values()].reduce((a, b) => a + b, 0);
+      const [blind, blindN] = [...flips.entries()].sort((a, b) => b[1] - a[1])[0] || ['', 0];
+      if (flipTotal >= 3 && blindN >= 0.8 * flipTotal) {
+        let dropped = 0;
+        src.forEach((s) => {
+          const v = votes[s.n - 1];
+          const sky = skyEdge(s.m.edges);
+          if (!v.answered || v.edge !== blind || (v.outside && sky.edge === blind && sky.strength >= 12)) return;
+          const t = tallies[s.n - 1];
+          t[v.edge] = Math.max(0, (t[v.edge] || 0) - aiPart(v));
+          if (!t[v.edge]) delete t[v.edge];
+          dropped++;
+        });
+        console.warn(`[walkaround] the AI said "${blind}" wrongly ${blindN} times: its unconfirmed "${blind}" answers (${dropped}) dropped`);
+      }
+      // an AI batch the shape check overturned twice or more can't be trusted on ANY of its frames (cabin frames have no
+      // shape check): its answers are dropped, those frames follow the sky test, the shape check and their neighbours
+      for (const [b, k] of overturned) {
+        if (k < 2) continue;
+        src.forEach((s) => {
+          const v = votes[s.n - 1];
+          if (v.answered && v.batch === b && tallies[s.n - 1][v.edge]) {
+            tallies[s.n - 1][v.edge] = Math.max(0, tallies[s.n - 1][v.edge]! - aiPart(v));
+            if (!tallies[s.n - 1][v.edge]) delete tallies[s.n - 1][v.edge];
+          }
+        });
+        console.warn(`[walkaround] orientation part ${b + 1}: ${k} answers contradicted by the car shape, its answers dropped`);
+      }
+      if (reshaped) {
+        const again = smoothTallies(vid.map((s) => tallies[s.n - 1]));
+        const changed = vid.filter((s, i) => again[i] !== edge.get(s.n));
+        vid.forEach((s, i) => edge.set(s.n, again[i]));
+        if (changed.length) {
+          console.warn(`[walkaround] shape check: ${reshaped} car boxes taller than wide → ${changed.length} frames turned again`);
+          step('ai', `Turning ${changed.length} frames the other way and reading them again`);
+          const imgs = await mapLimit(changed, 4, (s) => jpg(s, EDGE_TURN[edge.get(s.n)!], 768, 4));
+          const fix = await this.classify(imgs, null, () => null).catch(() => null);
+          changed.forEach((s, k) => {
+            const n = k + 1;
+            cls.frames.delete(s.n);
+            cls.geo.delete(s.n);
+            if (fix?.frames.has(n)) cls.frames.set(s.n, fix.frames.get(n)!);
+            if (fix?.geo.has(n)) cls.geo.set(s.n, fix.geo.get(n)!);
+            if (fix?.raw.has(n)) cls.raw.set(s.n, fix.raw.get(n));
+          });
+        }
+      }
+      const turnedFinal = src.filter((s) => edge.get(s.n) !== 'bottom').length;
+      // safety net: an outside photo whose whole-car box is STILL taller than wide is sideways: never published
+      for (const s of src) {
+        const g = cls.geo.get(s.n);
+        if (!g || g.closeup || g.touches.length > 1 || !g.boxW || !g.boxH) continue;
+        const { W, H } = dims(EDGE_TURN[edge.get(s.n)!]);
+        if ((g.boxW * W) / (g.boxH * H) < TALL) {
+          cls.frames.delete(s.n);
+          console.warn(`[walkaround] frame ${s.n} left out: its car is taller than wide (still turned)`);
+        }
+      }
 
       // the choice and the order
       step('photos', 'Choosing and ordering the photos');
@@ -191,7 +299,7 @@ export class WalkaroundService implements OnModuleInit {
         t: s.t,
         ...(s.snap ? { snap: true } : {}),
         turn: EDGE_TURN[edge.get(s.n)!],
-        orient: votes[s.n - 1],
+        orient: { ai: votes[s.n - 1], sky: skyEdge(s.m.edges), tally: tallies[s.n - 1] },
         sharp_measured: Math.round(s.m.sharp * 100) / 100,
         ai_raw: cls.raw.get(s.n) ?? null,
         angle: frames[i].ai?.angle ?? null,
@@ -207,7 +315,11 @@ export class WalkaroundService implements OnModuleInit {
         const ph: WalkPick = sel.photos[k];
         const s = src[ph.n - 1];
         const name = `p${String(k + 1).padStart(2, '0')}.jpg`;
-        await writeFile(join(dir, name), await jpg(s, EDGE_TURN[edge.get(s.n)!], 1920, 2));
+        // the final photo: upright, enhanced (upscale, denoise, levels, shadow lift, colour, sharpen), JPEG quality 92
+        const turn = EDGE_TURN[edge.get(s.n)!];
+        const opts = { dim: s.m.luma < DIM_LUMA, cover: k === 0 };
+        const out = s.snap ? await snapPhotoJpeg(s.snap, turn, await probe(s.snap).then((q) => Math.max(q.w, q.h)).catch(() => 1920), opts) : await photoJpeg(file, s.t, turn, Math.max(p.w, p.h), opts);
+        await writeFile(join(dir, name), out);
         step('photos', `Saving the photos (${k + 1} of ${sel.photos.length})`);
         photos.push({ file: name, n: ph.n, t: s.t, angle: ph.angle, label: SLOT_LABEL[ph.angle] || ph.angle, slot: ph.slot, group: ph.group, score: ph.score, ...(s.snap ? { manual: true } : {}) });
       }
@@ -238,12 +350,12 @@ export class WalkaroundService implements OnModuleInit {
         closeups,
         photos,
         missing: sel.missing,
-        turned,
+        turned: turnedFinal,
       };
       await writeFile(join(dir, 'result.json'), JSON.stringify(result));
       await unlink(file).catch(() => null);
       for (const f of snapFiles) await unlink(join(dir, f)).catch(() => null);
-      console.log(`[walkaround] ${id.slice(0, 12)} ${photos.length} photos from ${src.length} frames (${turned} turned upright), ${Math.round(p.dur)} s video`);
+      console.log(`[walkaround] ${id.slice(0, 12)} ${photos.length} photos from ${src.length} frames (${turnedFinal} turned upright), ${Math.round(p.dur)} s video`);
       job.status = 'done';
       job.step = 'done';
       job.detail = '';
@@ -257,30 +369,41 @@ export class WalkaroundService implements OnModuleInit {
     }
   }
 
-  /** AI step 1 on the frames as stored: their true bottom, how sure, and whether it is an outside shot */
+  /**
+   * AI step 1 on the frames as stored: their true bottom, how sure, and whether it is an outside shot. Asked 8 frames
+   * at a time; frames left without an answer (a failed or incomplete reply) are asked again in a second round, so one
+   * bad reply can't leave a run of frames unturned. A frame still unanswered is decided by the sky test and its
+   * neighbours.
+   */
   private async orient(imgs: Buffer[], progress: (k: number, n: number) => void) {
-    const out: { edge: Edge; weight: number }[] = imgs.map(() => ({ edge: 'bottom', weight: 0.1 }));
-    const parts = chunk(imgs.map((b, i) => ({ b, i })), ORIENT_BATCH);
-    let done = 0;
-    await mapLimit(parts, 2, async (part) => {
+    type Vote = { edge: Edge; sure: boolean; outside: boolean; answered: boolean; batch: number };
+    const out: Vote[] = imgs.map(() => ({ edge: 'bottom', sure: false, outside: false, answered: false, batch: -1 }));
+    const ask = async (part: { b: Buffer; i: number }[], batch: number) => {
       const content: unknown[] = [];
       part.forEach(({ b }, k) => {
         content.push({ type: 'text', text: `Frame ${k + 1}` });
         content.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${b.toString('base64')}` } });
       });
       content.push({ type: 'text', text: ORIENT_PROMPT });
-      // a part the AI could not answer keeps its weak default: the neighbouring frames decide for those frames
-      const raw = await retry(async () => extractJson((await oaiCall([{ role: 'user', content }], 300 + 40 * part.length, true, { deterministic: true, vision: true, tag: `walkaround orient (${part.length})` })).text)).catch(() => null);
+      const raw = await retry(async () => extractJson((await oaiCall([{ role: 'user', content }], 400 + 60 * part.length, true, { deterministic: true, vision: true, tag: `walkaround orient (${part.length})` })).text)).catch(() => null);
       for (const x of Array.isArray(raw?.frames) ? raw.frames : []) {
         const k = Math.trunc(Number(x?.n)) - 1;
         const e = String(x?.bottom_edge || '').toLowerCase();
         if (k < 0 || k >= part.length || !['bottom', 'left', 'top', 'right'].includes(e)) continue;
-        const sure = x?.sure === true || x?.sure === 'true';
-        const outside = x?.outside === true || x?.outside === 'true';
-        out[part[k].i] = { edge: e as Edge, weight: (sure ? 2 : 0.7) * (outside ? 1.5 : 1) };
+        out[part[k].i] = { edge: e as Edge, sure: x?.sure === true || x?.sure === 'true', outside: x?.outside === true || x?.outside === 'true', answered: true, batch };
       }
+    };
+    const parts = chunk(imgs.map((b, i) => ({ b, i })), ORIENT_BATCH);
+    let done = 0;
+    await mapLimit(parts, 3, async (part, pi) => {
+      await ask(part, pi);
       progress(++done, parts.length);
     });
+    const missing = imgs.map((b, i) => ({ b, i })).filter(({ i }) => !out[i].answered);
+    if (missing.length) {
+      console.warn(`[walkaround] orientation: ${missing.length} frames unanswered, asking again`);
+      await mapLimit(chunk(missing, 4), 3, (part, k) => ask(part, parts.length + k));
+    }
     return out;
   }
 

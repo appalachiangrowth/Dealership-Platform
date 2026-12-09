@@ -259,3 +259,37 @@ export function smoothEdges(votes: EdgeVote[]): EdgeVote['edge'][] {
     return best;
   });
 }
+
+/**
+ * Same smoothing with several weighted votes per frame (the AI's answer and the sky test): each frame takes the edge
+ * with the most weight over itself (×1.5) and its neighbours (±2 frames); a tie keeps the frame's own leader.
+ */
+export type EdgeTally = Partial<Record<EdgeVote['edge'], number>>;
+export function smoothTallies(tallies: EdgeTally[]): EdgeVote['edge'][] {
+  const lead = (t: EdgeTally): EdgeVote['edge'] => (Object.entries(t).sort((a, b) => b[1]! - a[1]!)[0]?.[0] as EdgeVote['edge']) || 'bottom';
+  // a frame with no vote at all takes the votes of the nearest frame that has some (the phone is held the same way
+  // for long stretches)
+  const has = (t: EdgeTally) => Object.values(t).some((w) => (w || 0) > 0);
+  // (the nearest six frames with votes, on both sides, the closer the more weight: one fooled frame can't decide)
+  tallies = tallies.map((t, i) => {
+    if (has(t)) return t;
+    const near = tallies
+      .map((x, j) => ({ x, d: Math.abs(i - j) }))
+      .filter(({ x, d }) => d > 0 && has(x))
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 6);
+    const sum: EdgeTally = {};
+    for (const { x, d } of near) for (const [e, w] of Object.entries(x)) sum[e as EdgeVote['edge']] = (sum[e as EdgeVote['edge']] || 0) + w! / d;
+    return sum;
+  });
+  return tallies.map((own, i) => {
+    const sum: EdgeTally = {};
+    for (let j = Math.max(0, i - 2); j <= Math.min(tallies.length - 1, i + 2); j++)
+      for (const [e, w] of Object.entries(tallies[j])) sum[e as EdgeVote['edge']] = (sum[e as EdgeVote['edge']] || 0) + w! * (j === i ? 1.5 : 1);
+    const mine = lead(own);
+    let best = mine;
+    let most = sum[mine] || 0;
+    for (const [e, w] of Object.entries(sum)) if (w! > most + 1e-9) [best, most] = [e as EdgeVote['edge'], w!];
+    return best;
+  });
+}

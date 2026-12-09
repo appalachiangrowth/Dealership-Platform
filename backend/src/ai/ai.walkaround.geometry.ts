@@ -49,6 +49,9 @@ export type Geometry = {
   /** average gap to the four edges: the room around the car (a classic listing photo has it on every side) */
   room: number;
   area: number;
+  /** the car box's width and height (shares of the frame): its shape tells a frame that is still turned 90° */
+  boxW: number;
+  boxH: number;
   closeup: boolean;
   /** how the angle was decided (for the debug file) */
   why: string;
@@ -72,7 +75,7 @@ export type Geometry = {
 export function outsideGeometry(car: Box | null, front: Box | null, rear: Box | null, view?: string): Geometry {
   if (!car) {
     const a: WalkAngle = view === 'closeup' ? 'exterior_detail' : view === 'front' ? 'front' : view === 'rear' ? 'rear' : view === 'front_corner' ? 'front_three_quarter' : view === 'rear_corner' ? 'rear_three_quarter' : view === 'side' ? 'side' : 'exterior_detail';
-    return { angle: a, framing: 3, touches: [], margin: 0, room: 0, area: 0, closeup: a === 'exterior_detail', why: 'no car box: AI view only' };
+    return { angle: a, framing: 3, touches: [], margin: 0, room: 0, area: 0, boxW: 0, boxH: 0, closeup: a === 'exterior_detail', why: 'no car box: AI view only' };
   }
   const gaps: [string, number][] = [
     ['left', car.x0],
@@ -91,7 +94,9 @@ export function outsideGeometry(car: Box | null, front: Box | null, rear: Box | 
   if (!touches.length && area < 0.04) framing -= 3;
   else if (!touches.length && area < 0.08) framing -= 2;
   framing = Math.max(1, Math.min(10, framing));
-  if (closeup) return { angle: 'exterior_detail', framing: 1, touches, margin: r3(margin), room, area: r3(area), closeup, why: `close-up: touches ${touches.join('+')}, fills ${Math.round(area * 100)}%` };
+  const boxW = r3(cw);
+  const boxH = r3(ch);
+  if (closeup) return { angle: 'exterior_detail', framing: 1, touches, margin: r3(margin), room, area: r3(area), boxW, boxH, closeup, why: `close-up: touches ${touches.join('+')}, fills ${Math.round(area * 100)}%` };
 
   // end boxes must overlap the car box (a box drawn on another car is ignored)
   const inside = (b: Box | null) => (b && b.x1 > car.x0 && b.x0 < car.x1 && b.y1 > car.y0 && b.y0 < car.y1 ? b : null);
@@ -127,5 +132,5 @@ export function outsideGeometry(car: Box | null, front: Box | null, rear: Box | 
     angle = view === 'front' ? 'front' : view === 'rear' ? 'rear' : view === 'front_corner' ? 'front_three_quarter' : view === 'rear_corner' ? 'rear_three_quarter' : 'side';
     why = `no end boxes: AI view "${view || '?'}"`;
   }
-  return { angle, framing, touches, margin: r3(margin), room, area: r3(area), closeup: false, why };
+  return { angle, framing, touches, margin: r3(margin), room, area: r3(area), boxW, boxH, closeup: false, why };
 }

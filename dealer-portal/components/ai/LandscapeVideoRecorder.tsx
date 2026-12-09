@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isPortraitView, readOrientation, Snap } from '@/lib/ai';
+import { DistanceGate, detectCar, distanceOf, loadCarDetector, WalkProgress } from './walkGuide';
 
 type Props = {
   open: boolean;
@@ -190,6 +191,26 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   const [flash, setFlash] = useState(0);
   const [snapToast, setSnapToast] = useState(false);
   const snapsRef = useRef<Snap[]>([]);
+  /** live guidance: a red "too close" / "too far" warning (nothing when the distance is fine) and the 2-round ring */
+  const [dist, setDist] = useState<'close' | 'far' | null>(null);
+  const [ring, setRing] = useState(0);
+  const [ringLabel, setRingLabel] = useState('Exterior 360° • Round 1 (50%)');
+  const progressRef = useRef<WalkProgress>(new WalkProgress());
+  const carInViewRef = useRef<boolean | null>(null);
+  /** the recorded video waiting for "Use Video" (the camera stays open after Stop, for more photos) */
+  const [pending, setPending] = useState<{ file: File; sideways: boolean; seconds: number } | null>(null);
+  const recSecondsRef = useRef(0);
+  /**
+   * Exterior / interior mode: the distance warnings are for the outside walk only. Automatic: exterior during round 1,
+   * interior once round 1 is complete or while a close-up fills the whole frame (engine bay, bed, door, seats); the
+   * dealer can override it with the mode pill (e.g. filming the interior first).
+   */
+  const [manualMode, setManualMode] = useState<'exterior' | 'interior' | null>(null);
+  const manualModeRef = useRef<'exterior' | 'interior' | null>(null);
+  const [mode, setMode] = useState<'exterior' | 'interior'>('exterior');
+  const closeupRef = useRef(false);
+  /** the 2-round instruction card on the camera screen (gone on "Got it" or Start Recording) */
+  const [introOpen, setIntroOpen] = useState(true);
   const recStartRef = useRef(0);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -281,6 +302,89 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     if (toastTimer.current) clearTimeout(toastTimer.current);
   }, [stopStream, unlockOrientation]);
 
+  /** exterior / interior now: the dealer's choice if any, else interior after round 1 or during a close-up */
+  const currentMode = (): 'exterior' | 'interior' =>
+    manualModeRef.current ?? (progressRef.current.round1() >= 1 || closeupRef.current ? 'interior' : 'exterior');
+  const toggleMode = () => {
+    const next = currentMode() === 'exterior' ? 'interior' : 'exterior';
+    manualModeRef.current = next;
+    setManualMode(next);
+    setMode(next);
+    if (next === 'interior') setDist(null);
+  };
+
+  // live guidance while the camera is open: the car detector (≈30 checks a second, never blocking the recording), the
+  // compass for round 1 of the ring, and the ring itself while recording
+  useEffect(() => {
+    if (!open || stage !== 'camera') return;
+    let stop = false;
+    let raf = 0;
+    let last = 0;
+    const gate = new DistanceGate();
+    let fillSince = -1;
+    let okSince = -1;
+    void loadCarDetector().then((det) => {
+      if (stop || !det) return;
+      const loop = (now: number) => {
+        if (stop) return;
+        const v = videoRef.current;
+        if (v && v.readyState >= 2 && now - last >= 33) {
+          last = now;
+          try {
+            const box = detectCar(det, v, now);
+            carInViewRef.current = !!box;
+            const fills = !!box && box.x1 - box.x0 >= 0.97 && box.y1 - box.y0 >= 0.85;
+            // a part of the car filling the whole frame is a close-up (engine bay, bed, door), not "too close" — unless
+            // the dealer set Exterior mode by hand
+            const d = fills && manualModeRef.current !== 'exterior' ? 'none' : distanceOf(box);
+            // close-up phase: a part of the car fills the whole frame for 1.5 s (engine bay, bed, door, seats); back to
+            // the outside walk once the whole car is seen at a normal distance for 1.5 s
+            fillSince = fills ? (fillSince < 0 ? now : fillSince) : -1;
+            okSince = d === 'ok' ? (okSince < 0 ? now : okSince) : -1;
+            if (fillSince >= 0 && now - fillSince >= 1500) closeupRef.current = true;
+            if (okSince >= 0 && now - okSince >= 1500) closeupRef.current = false;
+            const m = currentMode();
+            setMode((x) => (x === m ? x : m));
+            // the distance warnings exist only in exterior mode (switching to interior clears one at once)
+            if (m === 'interior') gate.clear();
+            const shown = m === 'exterior' ? gate.push(d, now) : null;
+            setDist((x) => (x === shown ? x : shown));
+          } catch {
+            /* a skipped frame */
+          }
+        }
+        raf = requestAnimationFrame(loop);
+      };
+      raf = requestAnimationFrame(loop);
+    });
+    const onOrient = (e: DeviceOrientationEvent) => {
+      const ios = (e as DeviceOrientationEvent & { webkitCompassHeading?: number }).webkitCompassHeading;
+      progressRef.current.heading(typeof ios === 'number' ? ios : e.alpha);
+    };
+    window.addEventListener('deviceorientation', onOrient);
+    return () => {
+      stop = true;
+      cancelAnimationFrame(raf);
+      window.removeEventListener('deviceorientation', onOrient);
+      setDist(null);
+    };
+  }, [open, stage]);
+  useEffect(() => {
+    if (!recording) return;
+    let prev = performance.now();
+    const t = setInterval(() => {
+      const now = performance.now();
+      progressRef.current.tick((now - prev) / 1000, carInViewRef.current);
+      prev = now;
+      setRing(progressRef.current.ring());
+      setRingLabel(progressRef.current.label());
+      const m = currentMode();
+      setMode((x) => (x === m ? x : m));
+      if (m === 'interior') setDist(null);
+    }, 250);
+    return () => clearInterval(t);
+  }, [recording]);
+
   // the recorder's onstop runs later: it reads the "Record Anyway" choice from a ref
   const forcedRef = useRef(false);
   useEffect(() => {
@@ -331,6 +435,10 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   };
 
   const handleClose = () => {
+    setPending(null);
+    setIntroOpen(true);
+    manualModeRef.current = null;
+    setManualMode(null);
     resetSnaps();
     exitFullscreen();
     setForceSideways(false);
@@ -400,7 +508,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
   /** a sharp photo from the live camera, without stopping the recording */
   const capturePhoto = () => {
     const el = videoRef.current;
-    if (!el || !recording || !el.videoWidth) return;
+    if (!el || !el.videoWidth) return;
     const sc = Math.min(1, 1920 / Math.max(el.videoWidth, el.videoHeight));
     const c = document.createElement('canvas');
     c.width = Math.round(el.videoWidth * sc);
@@ -409,7 +517,8 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     if (!ctx) return;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(el, 0, 0, c.width, c.height);
-    const t = Math.max(0, (performance.now() - recStartRef.current) / 1000);
+    // the moment in the video: 0 before recording, the live time while recording, the end after Stop
+    const t = recording ? Math.max(0, (performance.now() - recStartRef.current) / 1000) : pending ? pending.seconds : 0;
     setFlash((f) => f + 1);
     c.toBlob(
       (b) => {
@@ -433,7 +542,12 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
     const stream = streamRef.current;
     if (!stream || recording || mustRotate) return;
     chunksRef.current = [];
-    resetSnaps();
+    setPending(null);
+    setIntroOpen(false);
+    closeupRef.current = false;
+    progressRef.current = new WalkProgress();
+    setRing(0);
+    setRingLabel(progressRef.current.label());
     const mimeType = pickRecorderMime();
     const rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
     rec.ondataavailable = (ev) => {
@@ -446,20 +560,14 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
       if (blob.size > 0) {
         const ext = type.includes('mp4') ? 'mp4' : 'webm';
         const file = new File([blob], `walkaround-${Date.now()}.${ext}`, { type });
-        const snaps = snapsRef.current.slice();
-        const sideways = forcedRef.current;
-        stopStream();
-        unlockOrientation();
-        exitFullscreen();
-        resetSnaps();
-        setForceSideways(false);
-        onClose();
-        onVideoReady(sideways ? new File([file], file.name.replace('walkaround-', 'walkaround-rot90-'), { type: file.type }) : file, snaps, { sidewaysLocked: sideways });
+        // the camera stays open: the dealer can still snap photos, then taps "Use Video" (or records again)
+        setPending({ file, sideways: forcedRef.current, seconds: recSecondsRef.current });
       }
     };
     recorderRef.current = rec;
     rec.start(500);
     recStartRef.current = performance.now();
+    recSecondsRef.current = 0;
     setRecording(true);
     setElapsed(0);
     timerRef.current = setInterval(() => setElapsed((s) => s + 1), 1000);
@@ -471,7 +579,24 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    recSecondsRef.current = Math.max(0, (performance.now() - recStartRef.current) / 1000);
     recorderRef.current.stop();
+    setRecording(false);
+  };
+
+  /** "Use Video": the recorded video and every photo snapped before, during and after it go to the photo pipeline */
+  const useVideo = () => {
+    if (!pending) return;
+    const { file, sideways } = pending;
+    const snaps = snapsRef.current.slice().sort((a, b) => a.t - b.t);
+    stopStream();
+    unlockOrientation();
+    exitFullscreen();
+    resetSnaps();
+    setForceSideways(false);
+    setPending(null);
+    onClose();
+    onVideoReady(sideways ? new File([file], file.name.replace('walkaround-', 'walkaround-rot90-'), { type: file.type }) : file, snaps, { sidewaysLocked: sideways });
   };
 
   const handleNativeFile = (file?: File | null) => {
@@ -741,7 +866,214 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               +1 Photo Captured{snapCount > 1 ? ` (${snapCount})` : ''}
             </div>
           )}
-          <style>{'@keyframes lvrFlash{from{opacity:.85}to{opacity:0}}'}</style>
+          <style>{'@keyframes lvrFlash{from{opacity:.85}to{opacity:0}}@keyframes lvrWarn{0%,100%{box-shadow:inset 0 0 0 4px rgba(239,68,68,.95),inset 0 0 38px 10px rgba(239,68,68,.55)}50%{box-shadow:inset 0 0 0 2px rgba(239,68,68,.55),inset 0 0 18px 4px rgba(239,68,68,.25)}}'}</style>
+
+          {/* distance warning: only when too close / too far (the view stays clean otherwise); recording never stops */}
+          {dist && (
+            <>
+              <div aria-hidden style={{ position: 'absolute', inset: 0, zIndex: 4, pointerEvents: 'none', animation: 'lvrWarn 1.1s ease-in-out infinite' }} />
+              <div
+                role="alert"
+                style={{
+                  position: 'absolute',
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                  bottom: 'calc(max(26px, env(safe-area-inset-bottom)) + 84px)',
+                  zIndex: 6,
+                  background: 'rgba(220,38,38,0.94)',
+                  color: '#fff',
+                  borderRadius: 999,
+                  padding: '9px 20px',
+                  fontSize: 15,
+                  fontWeight: 800,
+                  letterSpacing: 0.3,
+                  whiteSpace: 'nowrap',
+                  pointerEvents: 'none',
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+                }}
+              >
+                {dist === 'close' ? '⚠️ TOO CLOSE — STEP BACK' : '⚠️ TOO FAR — MOVE CLOSER'}
+              </div>
+            </>
+          )}
+
+          {/* the 2-round progress ring (top right): round 1 = the outside 360°, round 2 = interior & details */}
+          <div
+            aria-label={`Walkaround progress ${Math.round(ring * 100)}%: ${ringLabel}`}
+            style={{
+              position: 'absolute',
+              top: 'calc(max(12px, env(safe-area-inset-top)) + 52px)',
+              right: 'max(16px, env(safe-area-inset-right))',
+              zIndex: 5,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              pointerEvents: 'none',
+            }}
+          >
+            <span style={{ background: 'rgba(15,23,42,0.6)', color: '#E2E8F0', fontSize: 11.5, fontWeight: 600, padding: '4px 10px', borderRadius: 999, whiteSpace: 'nowrap' }}>{ringLabel}</span>
+            <svg width={54} height={54} viewBox="0 0 54 54" aria-hidden>
+              <circle cx={27} cy={27} r={22} fill="rgba(15,23,42,0.55)" stroke="rgba(255,255,255,0.25)" strokeWidth={5} />
+              <circle
+                cx={27}
+                cy={27}
+                r={22}
+                fill="none"
+                stroke={ring >= 0.5 ? '#38BDF8' : '#F8FAFC'}
+                strokeWidth={5}
+                strokeLinecap="round"
+                strokeDasharray={`${(2 * Math.PI * 22 * ring).toFixed(1)} ${(2 * Math.PI * 22).toFixed(1)}`}
+                transform="rotate(-90 27 27)"
+                style={{ transition: 'stroke-dasharray .3s ease' }}
+              />
+              <text x={27} y={31} textAnchor="middle" fontSize={12} fontWeight={800} fill="#fff">{`${Math.round(ring * 100)}%`}</text>
+            </svg>
+          </div>
+
+          {/* exterior / interior mode pill (under the ring): automatic, or the dealer's choice */}
+          <button
+            type="button"
+            onClick={toggleMode}
+            aria-pressed={mode === 'interior'}
+            title="Distance warnings are on in Exterior mode only. Tap to switch."
+            style={{
+              position: 'absolute',
+              top: 'calc(max(12px, env(safe-area-inset-top)) + 112px)',
+              right: 'max(16px, env(safe-area-inset-right))',
+              zIndex: 6,
+              border: '1px solid rgba(255,255,255,0.35)',
+              background: mode === 'exterior' ? 'rgba(15,23,42,0.7)' : 'rgba(14,116,144,0.85)',
+              color: '#fff',
+              borderRadius: 999,
+              padding: '5px 12px',
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {mode === 'exterior' ? '🚗 Exterior mode' : '💺 Interior mode'}
+            <span style={{ opacity: 0.7, fontWeight: 600 }}>{manualMode ? ' · manual' : ' · auto'}</span>
+          </button>
+
+          {/* before recording: how the 2 rounds work (gone on "Got it" or Start Recording) */}
+          {introOpen && !recording && !pending && (
+            <div
+              role="dialog"
+              aria-label="How to film the walkaround"
+              style={{
+                position: 'absolute',
+                left: '50%',
+                top: '50%',
+                transform: 'translate(-50%, -56%)',
+                zIndex: 7,
+                width: 'min(460px, calc(100vw - 180px))',
+                maxHeight: 'calc(100% - 190px)',
+                overflowY: 'auto',
+                background: 'rgba(15,23,42,0.82)',
+                backdropFilter: 'blur(6px)',
+                WebkitBackdropFilter: 'blur(6px)',
+                color: '#F8FAFC',
+                border: '1px solid rgba(255,255,255,0.2)',
+                borderRadius: 14,
+                padding: '14px 16px',
+                boxShadow: '0 16px 40px rgba(0,0,0,0.45)',
+                fontSize: 13.5,
+                lineHeight: 1.45,
+              }}
+            >
+              <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 8 }}>Film in 2 rounds</div>
+              <div style={{ display: 'flex', gap: 10, marginBottom: 8 }}>
+                <span style={{ flexShrink: 0, width: 26, height: 26, borderRadius: '50%', background: '#F8FAFC', color: '#0F172A', fontWeight: 800, display: 'grid', placeItems: 'center', fontSize: 12 }}>1</span>
+                <div>
+                  <b>Round 1 · 0% → 50% — Exterior 360°</b>
+                  <br />
+                  Walk a full circle around the car at a normal distance, keeping the whole car in the frame. A red border
+                  appears only if you are too close or too far.
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
+                <span style={{ flexShrink: 0, width: 26, height: 26, borderRadius: '50%', background: '#38BDF8', color: '#0F172A', fontWeight: 800, display: 'grid', placeItems: 'center', fontSize: 12 }}>2</span>
+                <div>
+                  <b>Round 2 · 50% → 100% — Interior &amp; details</b>
+                  <br />
+                  Step in and open the doors, hood and trunk / bed: film the dashboard, seats, trunk / bed and engine bay
+                  up close. Distance warnings switch off here.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIntroOpen(false)}
+                style={{ width: '100%', border: 0, borderRadius: 10, background: '#F8FAFC', color: '#0F172A', fontWeight: 800, fontSize: 14, padding: '9px 0', cursor: 'pointer' }}
+              >
+                Got it
+              </button>
+            </div>
+          )}
+
+          {/* Capture Photo: right side, just above the bottom-right controls — before, during and after recording */}
+          <div
+            style={{
+              position: 'absolute',
+              right: 'max(18px, env(safe-area-inset-right))',
+              bottom: 'calc(max(26px, env(safe-area-inset-bottom)) + 76px)',
+              zIndex: 6,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            {lastSnapUrl && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={lastSnapUrl}
+                alt={`${snapCount} photo${snapCount > 1 ? 's' : ''} captured`}
+                style={{ width: 64, height: 40, objectFit: 'cover', borderRadius: 8, border: '2px solid #fff', boxShadow: '0 4px 12px rgba(0,0,0,0.4)' }}
+              />
+            )}
+            <button
+              type="button"
+              onClick={capturePhoto}
+              aria-label={recording ? 'Capture photo (the video keeps recording)' : 'Capture photo'}
+              title={recording ? 'Capture photo: the video keeps recording' : 'Capture photo'}
+              style={{
+                position: 'relative',
+                width: 64,
+                height: 64,
+                borderRadius: '50%',
+                border: '4px solid #fff',
+                background: 'rgba(255,255,255,0.22)',
+                color: '#fff',
+                fontSize: 24,
+                cursor: 'pointer',
+                boxShadow: '0 6px 20px rgba(0,0,0,0.45)',
+                touchAction: 'manipulation',
+              }}
+            >
+              📸
+              {snapCount > 0 && (
+                <span
+                  style={{
+                    position: 'absolute',
+                    top: -6,
+                    right: -6,
+                    minWidth: 22,
+                    height: 22,
+                    borderRadius: 999,
+                    background: '#2563EB',
+                    border: '2px solid #fff',
+                    fontSize: 12,
+                    fontWeight: 800,
+                    lineHeight: '18px',
+                    padding: '0 5px',
+                  }}
+                >
+                  {snapCount}
+                </span>
+              )}
+            </button>
+          </div>
 
           {/* Top bar: close, REC status, and shot guide */}
           <div
@@ -794,10 +1126,10 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                     width: 10,
                     height: 10,
                     borderRadius: '50%',
-                    background: recording ? '#EF4444' : '#94A3B8',
+                    background: recording ? '#EF4444' : pending ? '#22C55E' : '#94A3B8',
                   }}
                 />
-                {recording ? `REC ${fmtSec(elapsed)}` : 'LANDSCAPE READY (16:9)'}
+                {recording ? `REC ${fmtSec(elapsed)}` : pending ? `RECORDED ${fmtSec(Math.round(pending.seconds))}` : 'LANDSCAPE READY (16:9)'}
               </div>
             </div>
 
@@ -890,7 +1222,44 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               background: 'linear-gradient(0deg, rgba(2,6,23,0.82) 0%, rgba(2,6,23,0) 100%)',
             }}
           >
-            {!recording ? (
+            {pending && !recording ? (
+              <>
+                <button
+                  type="button"
+                  onClick={startRecording}
+                  disabled={mustRotate}
+                  style={{
+                    border: '2px solid rgba(255,255,255,0.8)',
+                    background: 'rgba(15,23,42,0.7)',
+                    color: '#fff',
+                    borderRadius: 999,
+                    padding: '12px 20px',
+                    fontSize: 14,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ↺ Record Again
+                </button>
+                <button
+                  type="button"
+                  onClick={useVideo}
+                  style={{
+                    border: '3px solid #fff',
+                    background: '#16A34A',
+                    color: '#fff',
+                    borderRadius: 999,
+                    padding: '12px 28px',
+                    fontSize: 15,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    boxShadow: '0 6px 20px rgba(22,163,74,0.45)',
+                  }}
+                >
+                  ✓ Use Video{snapCount ? ` + ${snapCount} photo${snapCount > 1 ? 's' : ''}` : ''}
+                </button>
+              </>
+            ) : !recording ? (
               <button
                 type="button"
                 className="lvr-rec"
@@ -910,75 +1279,23 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                 ● Start Recording
               </button>
             ) : (
-              <>
-              <button
-                type="button"
-                onClick={capturePhoto}
-                aria-label="Capture photo (the video keeps recording)"
-                title="Capture photo: the video keeps recording"
-                style={{
-                  position: 'relative',
-                  width: 64,
-                  height: 64,
-                  borderRadius: '50%',
-                  border: '4px solid #fff',
-                  background: 'rgba(255,255,255,0.22)',
-                  color: '#fff',
-                  fontSize: 24,
-                  cursor: 'pointer',
-                  boxShadow: '0 6px 20px rgba(0,0,0,0.45)',
-                  touchAction: 'manipulation',
-                  flexShrink: 0,
-                }}
-              >
-                📸
-                {snapCount > 0 && (
-                  <span
-                    style={{
-                      position: 'absolute',
-                      top: -6,
-                      right: -6,
-                      minWidth: 22,
-                      height: 22,
-                      borderRadius: 999,
-                      background: '#2563EB',
-                      border: '2px solid #fff',
-                      fontSize: 12,
-                      fontWeight: 800,
-                      lineHeight: '18px',
-                      padding: '0 5px',
-                    }}
-                  >
-                    {snapCount}
-                  </span>
-                )}
-              </button>
               <button
                 type="button"
                 onClick={stopRecording}
                 style={{
                   border: '3px solid #fff',
-                  background: '#16A34A',
+                  background: '#DC2626',
                   color: '#fff',
                   borderRadius: 999,
                   padding: '12px 28px',
                   fontSize: 15,
                   fontWeight: 700,
                   cursor: 'pointer',
-                  boxShadow: '0 6px 20px rgba(22,163,74,0.45)',
+                  boxShadow: '0 6px 20px rgba(220,38,38,0.45)',
                 }}
               >
-                ■ Stop & Extract Photos ({fmtSec(elapsed)})
+                ■ Stop ({fmtSec(elapsed)})
               </button>
-              {lastSnapUrl && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={lastSnapUrl}
-                  alt={`${snapCount} photo${snapCount > 1 ? 's' : ''} captured`}
-                  style={{ width: 64, height: 40, objectFit: 'cover', borderRadius: 8, border: '2px solid #fff', flexShrink: 0 }}
-                />
-              )}
-              </>
             )}
           </div>
         </div>
