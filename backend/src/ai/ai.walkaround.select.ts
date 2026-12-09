@@ -109,12 +109,27 @@ export type RepeatRule = { minGap: number; sameAngleDiff: number };
 export const STRICT: RepeatRule = { minGap: 3, sameAngleDiff: 14 };
 const RELAXED: RepeatRule[] = [{ minGap: 2, sameAngleDiff: 12 }, { minGap: 1.2, sameAngleDiff: 10 }];
 const CROSS_DIFF = 10;
+const STILL = new Set<string>(['wheel', 'engine', 'instrument_cluster', 'trunk', 'dashboard', 'front_seats', 'rear_seats', 'rear_seats_side', 'interior_detail']);
 const CROSS_GAP = 1.5;
 /** cabin angles that are one view when filmed within SCENE_GAP seconds of each other */
 const SCENE: Record<string, string> = { dashboard: 'front_cabin', front_seats: 'front_cabin', rear_seats: 'rear_cabin', rear_seats_side: 'rear_cabin' };
 const SCENE_GAP = 2.5;
 /** never two photos this close in time, whatever they show */
 const MIN_ANY_GAP = 0.5;
+
+/**
+ * The rank of a frame (whole numbers): outside shots mostly by framing (whole car with margin first), inside shots
+ * mostly by sharpness; the measured sharpness breaks ties of the AI's scores. A clean dealer snapshot gets a small
+ * bonus within its own angle. Close-ups of details rank below every proper shot.
+ */
+export function walkScore(f: WalkFrame, maxSharp: number) {
+  if (!f.ai) return 0;
+  const m = Math.round((f.sharp / Math.max(1e-9, maxSharp)) * 10);
+  const fr = Math.max(1, Math.min(10, Math.round(f.ai.framing || 1)));
+  const sh = Math.max(1, Math.min(10, Math.round(f.ai.sharpness || 1)));
+  const base = EXTERIOR.has(f.ai.angle) ? fr * 12 + sh * 6 + m * 3 : fr * 5 + sh * 10 + m * 4;
+  return base + (f.manual && sh >= 6 ? 15 : 0) - (DETAIL.has(f.ai.angle) ? 200 : 0);
+}
 
 export function selectWalkaround(frames: WalkFrame[]): { photos: Pick[]; missing: string[] } {
   const maxSharp = Math.max(1e-9, ...frames.map((f) => f.sharp));
@@ -130,13 +145,7 @@ export function selectWalkaround(frames: WalkFrame[]): { photos: Pick[]; missing
    * scores. A clean dealer snapshot gets a small bonus within its own angle. Close-ups of details rank below every
    * proper shot.
    */
-  const score = (f: P) => {
-    const m = Math.round((f.sharp / maxSharp) * 10);
-    const fr = Math.max(1, Math.min(10, Math.round(f.ai!.framing || 1)));
-    const sh = Math.max(1, Math.min(10, Math.round(f.ai!.sharpness || 1)));
-    const base = EXTERIOR.has(f.angle) ? fr * 12 + sh * 6 + m * 3 : fr * 5 + sh * 10 + m * 4;
-    return base + (f.manual && sh >= 6 ? 15 : 0) - (DETAIL.has(f.angle) ? 200 : 0);
-  };
+  const score = (f: P) => walkScore(f, maxSharp);
   const rank = (a: P, b: P) => score(b) - score(a) || a.n - b.n;
   const chosen: { f: P; angle: string }[] = [];
   const clash = (f: P, rule: RepeatRule) =>
@@ -144,7 +153,10 @@ export function selectWalkaround(frames: WalkFrame[]): { photos: Pick[]; missing
       const dt = Math.abs(f.t - g.t);
       if (dt < MIN_ANY_GAP || f.n === g.n) return true;
       const d = diff(f.c, g.c);
-      if (fam(angle) === fam(f.angle)) return dt < rule.minGap || d < rule.sameAngleDiff;
+      // a still subject (wheel, engine, gauges, bed, cabin) filmed twice within seconds is the same photo: the strict
+      // rule always applies to it; only outside angles (the view changes as the dealer walks) may be relaxed
+      const r = STILL.has(f.angle) ? STRICT : rule;
+      if (fam(angle) === fam(f.angle)) return dt < r.minGap || d < r.sameAngleDiff;
       // one open-door cabin view panned for a moment: "dashboard" and "front seats" (or the two rear-seat angles) of
       // the same few seconds are the same photo to a buyer, however different the pixels
       if (SCENE[angle] && SCENE[angle] === SCENE[f.angle] && dt < SCENE_GAP) return true;

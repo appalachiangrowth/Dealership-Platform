@@ -7,8 +7,9 @@ import { aiAllowed, aiConfig, AiError, extractJson, oaiCall } from './ai.provide
 import { AiService } from './ai.service.js';
 import { normalize, vinOk } from './ai.vehicle.js';
 import { audioWav, chooseMoments, EDGE_TURN, ffmpegMissing, FFMPEG, frameJpeg, grayStats, imageJpeg, probe, run, scan, type Edge, type Moment } from './ai.walkaround.media.js';
-import { ORIENT_PROMPT, WALK_RULES, WALK_SHAPE } from './ai.walkaround.prompts.js';
-import { EXTERIOR, selectWalkaround, SLOT_LABEL, smoothEdges, WALK_ANGLES, type Pick as WalkPick, type WalkAngle, type WalkFrame } from './ai.walkaround.select.js';
+import { outsideGeometry, readBox, type Geometry } from './ai.walkaround.geometry.js';
+import { ORIENT_PROMPT, WALK_KINDS, WALK_RULES, WALK_SHAPE } from './ai.walkaround.prompts.js';
+import { selectWalkaround, SLOT_LABEL, smoothEdges, walkScore, type Pick as WalkPick, type WalkAngle, type WalkFrame } from './ai.walkaround.select.js';
 
 /**
  * Walkaround video → listing photos, done ONCE on the server and stored by content:
@@ -21,7 +22,7 @@ import { EXTERIOR, selectWalkaround, SLOT_LABEL, smoothEdges, WALK_ANGLES, type 
  * Storage: AI_WALKAROUND_DIR or backend/storage/walkaround/<key>/ (kept 60 days, at most 400 videos). The key also holds
  * WALK_VERSION and the vision model, so a new version or model never reuses an old result.
  */
-export const WALK_VERSION = 'w1-2026-12-09';
+export const WALK_VERSION = 'w2-2026-12-09';
 const ROOT = process.env.AI_WALKAROUND_DIR || join(process.cwd(), 'storage', 'walkaround');
 export const WALK_TMP = join(ROOT, '_upload');
 const KEY_RE = /^[a-f0-9]{64}$/;
@@ -183,6 +184,24 @@ export class WalkaroundService implements OnModuleInit {
       step('photos', 'Choosing and ordering the photos');
       const frames: WalkFrame[] = src.map((s) => ({ n: s.n, t: s.t, sharp: s.m.sharp, sig: s.m.sig, manual: !!s.snap, ai: cls.frames.get(s.n) || null }));
       const sel = selectWalkaround(frames);
+      // every frame's raw AI answer, the measured geometry and its score, next to the result (for checking any frame)
+      const maxSharp = Math.max(1e-9, ...frames.map((f) => f.sharp));
+      const debug = src.map((s, i) => ({
+        n: s.n,
+        t: s.t,
+        ...(s.snap ? { snap: true } : {}),
+        turn: EDGE_TURN[edge.get(s.n)!],
+        orient: votes[s.n - 1],
+        sharp_measured: Math.round(s.m.sharp * 100) / 100,
+        ai_raw: cls.raw.get(s.n) ?? null,
+        angle: frames[i].ai?.angle ?? null,
+        framing: frames[i].ai?.framing ?? null,
+        sharpness: frames[i].ai?.sharpness ?? null,
+        geometry: cls.geo.get(s.n) ?? null,
+        score: walkScore(frames[i], maxSharp),
+        photo: sel.photos.findIndex((p) => p.n === s.n) + 1 || null,
+      }));
+      await writeFile(join(dir, 'frames.json'), JSON.stringify({ v: WALK_VERSION, id, frames: debug }, null, 1));
       const photos: WalkPhoto[] = [];
       for (let k = 0; k < sel.photos.length; k++) {
         const ph: WalkPick = sel.photos[k];
@@ -284,7 +303,7 @@ export class WalkaroundService implements OnModuleInit {
         content.push({ type: 'text', text: prompt + (withAudio ? '' : '\n(No audio in this part: spoken_notes must be [].)') });
         return [{ role: 'user', content }];
       };
-      const maxTok = Math.min(8000, 1800 + 120 * part.length);
+      const maxTok = Math.min(10000, 1800 + 200 * part.length);
       let withAudio = pi === 0 && !!audio;
       const raw = await retry(async () => {
         try {
@@ -299,6 +318,8 @@ export class WalkaroundService implements OnModuleInit {
       return { part, raw, withAudio };
     });
     const frames = new Map<number, WalkFrame['ai'] & {}>();
+    const rawOf = new Map<number, unknown>();
+    const geo = new Map<number, Geometry>();
     const vinFrames: number[] = [];
     const odoFrames: number[] = [];
     const facts: any[] = [];
@@ -317,15 +338,20 @@ export class WalkaroundService implements OnModuleInit {
       for (const x of Array.isArray(r.raw?.frames) ? r.raw.frames : []) {
         const k = Math.trunc(Number(x?.n)) - 1;
         if (k < 0 || k >= r.part.length) continue;
+        const n = r.part[k].i + 1;
+        rawOf.set(n, x);
         const v = frameVerdict(x);
-        if (v) frames.set(r.part[k].i + 1, v);
+        if (v) {
+          frames.set(n, v.ai);
+          if (v.geometry) geo.set(n, v.geometry);
+        }
       }
       const nums = (a: unknown) => (Array.isArray(a) ? a : []).map((n) => Math.trunc(Number(n)) - 1).filter((k) => k >= 0 && k < r.part.length).map((k) => r.part[k].i + 1);
       vinFrames.push(...nums(r.raw?.vin_frames));
       odoFrames.push(...nums(r.raw?.odometer_frames));
     }
     if (!facts.length) throw new AiError('The AI could not read this video right now. Please try again in a minute.', 503);
-    return { findings: mergeFacts(facts), frames, vinFrames: [...new Set(vinFrames)], odoFrames: [...new Set(odoFrames)] };
+    return { findings: mergeFacts(facts), frames, raw: rawOf, geo, vinFrames: [...new Set(vinFrames)], odoFrames: [...new Set(odoFrames)] };
   }
 
   /** results older than 60 days, and the oldest beyond 400 videos, are removed */
@@ -349,23 +375,23 @@ export class WalkaroundService implements OnModuleInit {
   }
 }
 
-/** one frame's AI verdict, cleaned up: the angle from the allowed list, left / right from where the nose points */
-export function frameVerdict(x: any): WalkFrame['ai'] {
-  let angle = String(x?.angle || '').toLowerCase() as WalkAngle;
-  if (!(WALK_ANGLES as readonly string[]).includes(angle)) return null;
-  const facing = String(x?.facing || '').toLowerCase();
-  // left / right of corners and sides follow the nose direction (the most reliable cue in the picture)
-  if (EXTERIOR.has(angle) && (facing === 'left' || facing === 'right')) {
-    const r = facing === 'right';
-    if (angle.startsWith('front_') && angle.endsWith('three_quarter')) angle = r ? 'front_right_three_quarter' : 'front_left_three_quarter';
-    else if (angle.startsWith('rear_') && angle.endsWith('three_quarter')) angle = r ? 'rear_right_three_quarter' : 'rear_left_three_quarter';
-    else if (angle === 'side' || angle === 'left_side' || angle === 'right_side') angle = r ? 'right_side' : 'left_side';
-  }
-  const num = (v: unknown) => {
+/**
+ * One frame's AI answer → its verdict. Outside shots: angle, framing, cropping and close-ups come from the three boxes
+ * (outsideGeometry), not from the AI's words. Every other kind keeps the AI's kind and framing score.
+ */
+export function frameVerdict(x: any): { ai: NonNullable<WalkFrame['ai']>; geometry: Geometry | null } | null {
+  const kind = String(x?.kind || '').toLowerCase();
+  if (!(WALK_KINDS as readonly string[]).includes(kind)) return null;
+  const num = (v: unknown, d: number) => {
     const n = Math.round(Number(v));
-    return Number.isFinite(n) ? Math.max(1, Math.min(10, n)) : 5;
+    return v != null && v !== '' && Number.isFinite(n) ? Math.max(1, Math.min(10, n)) : d;
   };
-  return { angle, framing: num(x?.framing), sharpness: num(x?.sharpness) };
+  const sharpness = num(x?.sharpness, 5);
+  if (kind === 'exterior') {
+    const g = outsideGeometry(readBox(x?.car_box), readBox(x?.front_box), readBox(x?.rear_box), String(x?.view || '').toLowerCase());
+    return { ai: { angle: g.angle, framing: g.framing, sharpness }, geometry: g };
+  }
+  return { ai: { angle: kind as WalkAngle, framing: num(x?.framing, 5), sharpness }, geometry: null };
 }
 
 /** the facts of several parts as one: the most confident value per field, lists joined without repeats */
