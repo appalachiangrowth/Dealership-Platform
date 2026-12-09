@@ -207,7 +207,7 @@ export class AiService {
       parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${im.data}` } });
     });
     parts.push({ type: 'text', text: UPRIGHT_PROMPT });
-    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 90 * imgs.length, true, { deterministic: true, vision: true, tag: `check-upright (${imgs.length} photos)` });
+    const r = await oaiCall([{ role: 'user', content: parts }], 400 + 110 * imgs.length, true, { deterministic: true, vision: true, tag: `check-upright (${imgs.length} photos)` });
     const raw = extractJson(r.text);
     const got = new Map<number, unknown>();
     for (const x of Array.isArray(raw?.photos) ? raw.photos : []) {
@@ -218,7 +218,8 @@ export class AiService {
       photos: imgs.map((_, i) => {
         const x = got.get(i + 1);
         const edge = x ? bottomEdgeOf(x) : 'bottom';
-        const o = (x || {}) as { problem?: unknown; view?: unknown; facing?: unknown; whole_car?: unknown };
+        const o = (x || {}) as { problem?: unknown; view?: unknown; facing?: unknown; whole_car?: unknown; framing?: unknown };
+        const fr = Math.round(Number(o.framing));
         const pr = String(o.problem ?? 'none').toLowerCase();
         const view = String(o.view ?? '').toLowerCase();
         const facing = String(o.facing ?? '').toLowerCase();
@@ -232,6 +233,8 @@ export class AiService {
           facing: CHECK_FACING.includes(facing) ? facing : null,
           // outside photo that is only a close-up / badly cropped part of the car: ranked below full-car shots
           whole_car: o.whole_car === true || o.whole_car === 'true' ? true : o.whole_car === false || o.whole_car === 'false' ? false : null,
+          // 1-10: how well the whole car sits in the photo (outside views); null when not given
+          framing: Number.isFinite(fr) && fr >= 1 && fr <= 10 ? fr : null,
           checked: !!x,
         };
       }),

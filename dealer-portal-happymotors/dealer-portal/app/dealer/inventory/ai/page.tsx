@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, seekVerified, sigOfData, slotKindMismatch, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
   VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, verifiedAngle, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
@@ -807,27 +807,35 @@ export default function AiAddVehiclePage() {
     const tally = (snap: boolean) => consensusEdge(verdicts.filter((x) => isSnap(x.n) === snap && frameTier(x) < 4).map(frameBottomEdge));
     const edgeFor: Record<'video' | 'snap', BottomEdge> = { video: tally(false), snap: tally(true) };
     const timeOf = (n: number) => v.frames[n - 1]?.t ?? n;
-    type Shot = { x: VideoFrameVerdict; edge: BottomEdge; blob: Blob; data: string; t: number };
+    type Shot = { x: VideoFrameVerdict; edge: BottomEdge; blob: Blob; data: string; t: number; stale?: boolean };
+    /** the picture each frame showed the AI: every photo is checked against it (never the previous moment's picture) */
+    const samples = new Map<number, Float32Array | null>();
+    const sampleOf = async (n: number) => {
+      if (!samples.has(n)) samples.set(n, v.frames[n - 1]?.data ? await sigOfData(v.frames[n - 1].data) : null);
+      return samples.get(n) ?? null;
+    };
+    let verifyOn = true;
     const shoot = async (x: VideoFrameVerdict, edge: BottomEdge): Promise<Shot> => {
       const t = timeOf(x.n);
       const img = v.frames[x.n - 1]?.img; // a shutter photo: taken from the photo itself, not the video
-      if (!img) await seek(v.el, t);
+      let stale = false;
+      if (!img) stale = !(await seekVerified(v.el, t, verifyOn ? await sampleOf(x.n) : null));
       const p = await uprightPhoto(img || v.el, edge);
-      return { x, edge, t, blob: p.blob, data: p.data };
+      return { x, edge, t, blob: p.blob, data: p.data, stale };
     };
     let unchecked = 0; // photos the second look gave no answer for (then the result is not cached)
-    type Look = { edge: BottomEdge; problem: string; view?: string | null; facing?: string | null; whole_car?: boolean | null } | null;
+    type Look = { edge: BottomEdge; problem: string; view?: string | null; facing?: string | null; whole_car?: boolean | null; framing?: number | null } | null;
     /** second look: where the AI sees the true bottom of each photo now, and anything that makes it unfit (null = no answer) */
     const check = async (list: Shot[]): Promise<Look[]> => {
       if (!list.length) return [];
       try {
-        const r = await aiApi<{ photos: { n: number; bottom_edge: BottomEdge; problem?: string; view?: string | null; facing?: string | null; whole_car?: boolean | null; checked?: boolean }[] }>('check-upright', {
+        const r = await aiApi<{ photos: { n: number; bottom_edge: BottomEdge; problem?: string; view?: string | null; facing?: string | null; whole_car?: boolean | null; framing?: number | null; checked?: boolean }[] }>('check-upright', {
           images: list.map((s) => ({ media_type: 'image/jpeg', data: s.data })),
         });
         return list.map((_, i) => {
           const p = (r.photos || []).find((y) => y.n === i + 1);
           if (!(p && p.checked !== false)) unchecked++;
-          return p && p.checked !== false ? { edge: p.bottom_edge, problem: p.problem || 'none', view: p.view, facing: p.facing, whole_car: p.whole_car } : null;
+          return p && p.checked !== false ? { edge: p.bottom_edge, problem: p.problem || 'none', view: p.view, facing: p.facing, whole_car: p.whole_car, framing: p.framing } : null;
         });
       } catch {
         unchecked += list.length;
@@ -846,7 +854,9 @@ export default function AiAddVehiclePage() {
       if (!l) return;
       const a = verifiedAngle(s.x.angle, l.view, l.facing);
       if (a !== s.x.angle) relabel.set(s.x.n, a);
-      if (l.whole_car === false && l.view && l.view !== 'other') cropped.add(s.x.n);
+      // an outside photo with anything cut off by the edge (or framed tight, 5/10 or less) ranks below whole-car shots
+      const outside = ['front_corner', 'front', 'side', 'rear_corner', 'rear'].includes(l.view || '');
+      if (outside && (l.whole_car === false || (l.framing != null && l.framing <= 5))) cropped.add(s.x.n);
     };
     const settle = async (list: Shot[]) => {
       const seen = await check(list);
@@ -868,9 +878,11 @@ export default function AiAddVehiclePage() {
         // one at a time: every capture moves the same video element
         const l = seen[i];
         const k = groupOf(list[i].x.n);
-        if (l && (l.problem === 'label' || l.problem === 'blurry')) bad.add(list[i]);
+        // strict label lock: a photo that shows another kind of thing than its slot (tyre ≠ gauges, bed ≠ seats) is out
+        if (l && (l.problem === 'label' || l.problem === 'blurry' || slotKindMismatch(list[i].x.angle, l.view))) bad.add(list[i]);
         else if (turned.has(k)) {
           const again = await shoot(list[i].x, edgeFor[k]);
+          if (again.stale) bad.add(again);
           fixed.push(again);
           out.push(again);
         } else if (!l || l.edge === 'bottom') {
@@ -881,7 +893,7 @@ export default function AiAddVehiclePage() {
       const recheck = await check(fixed);
       fixed.forEach((s, i) => {
         const l = recheck[i];
-        if (l && (l.edge !== 'bottom' || l.problem === 'label' || l.problem === 'blurry')) bad.add(s);
+        if (l && (l.edge !== 'bottom' || l.problem === 'label' || l.problem === 'blurry' || slotKindMismatch(s.x.angle, l.view))) bad.add(s);
         else noteAngle(s, l);
       });
       return { ok: out.filter((s) => !bad.has(s)), failed: [...bad].map((s) => s.x.n), turned };
@@ -908,15 +920,25 @@ export default function AiAddVehiclePage() {
         vstep('photos', 'run', `Choosing the best photos (${ready.size + shots.length + 1} of ${g.picked.length})`);
         shots.push(await shoot(x, edgeFor[groupOf(x.n)]));
       }
+      // a frame the video would not show (the capture still looked like another moment) is dropped and replaced.
+      // Safety: if most captures miss in the first round, the samples themselves can't be trusted on this device:
+      // the check is switched off (and logged) instead of dropping every photo.
+      if (round === 0 && verifyOn && shots.length >= 4 && shots.filter((s) => s.stale).length * 2 > shots.length) {
+        verifyOn = false;
+        console.warn('[video] frame check: most captures did not match their samples; check turned off for this video');
+        shots.forEach((s) => (s.stale = false));
+      }
+      shots.filter((s) => s.stale).forEach((s) => failed.add(s.x.n));
+      const fresh = shots.filter((s) => !s.stale);
       vstep('photos', 'run', 'Checking that every photo is upright');
       const before = relabel.size + cropped.size;
-      const r = await settle(shots);
+      const r = await settle(fresh);
       r.ok.forEach((s) => ready.set(s.x.n, s));
       r.failed.forEach((n) => failed.add(n));
       // a group turned as a whole: photos of it taken in earlier rounds with the old turn are taken again
       for (const [n, s] of [...ready]) if (s.edge !== edgeFor[groupOf(n)]) ready.delete(n);
       // done when nothing failed, nothing was turned and the second look moved no photo to another angle
-      if (!r.failed.length && !r.turned.size && relabel.size + cropped.size === before) break;
+      if (fresh.length === shots.length && !r.failed.length && !r.turned.size && relabel.size + cropped.size === before) break;
       g = pickVideoGallery(current(), sharpOf, timeOf, new Set([...exclude, ...failed]));
     }
     // the final order is picked again from the photos that really were taken and passed the check: a slot whose
@@ -957,14 +979,32 @@ export default function AiAddVehiclePage() {
   /** the exact photos of a cached result: same moments, same turn, same order (no AI calls) */
   const replayPhotos = async (rec: VideoCacheRecord, live: () => boolean = () => true) => {
     const v = vid.current!;
-    const out: Photo[] = [];
-    let k = 0;
-    for (const p of rec.photos) {
-      vstep('photos', 'run', `Taking the photos (${++k} of ${rec.photos.length})`);
-      const img = v.frames[p.n - 1]?.img; // a shutter photo
-      if (!img) await seek(v.el, p.t);
-      const shot = await uprightPhoto(img || v.el, p.edge);
-      out.push({ id: nextPhotoId(), url: URL.createObjectURL(shot.blob), file: shot.blob, data: shot.data, t: p.t, angle: p.angle, quality: p.quality });
+    /** takes the cached photos; with `check`, a capture that still shows another moment is retried, then left out */
+    const take = async (check: boolean) => {
+      const got: Photo[] = [];
+      let k = 0;
+      let misses = 0;
+      for (const p of rec.photos) {
+        vstep('photos', 'run', `Taking the photos (${++k} of ${rec.photos.length})`);
+        const img = v.frames[p.n - 1]?.img; // a shutter photo
+        if (!img) {
+          const sample = check && v.frames[p.n - 1]?.data ? await sigOfData(v.frames[p.n - 1].data) : null;
+          if (!(await seekVerified(v.el, p.t, sample))) {
+            misses++;
+            continue;
+          }
+        }
+        const shot = await uprightPhoto(img || v.el, p.edge);
+        got.push({ id: nextPhotoId(), url: URL.createObjectURL(shot.blob), file: shot.blob, data: shot.data, t: p.t, angle: p.angle, quality: p.quality });
+      }
+      return { got, misses };
+    };
+    let { got: out, misses } = await take(true);
+    // most captures missing their sample means the samples can't be trusted on this device: take them unchecked
+    if (misses * 2 > rec.photos.length) {
+      console.warn('[video] frame check: most cached photos did not match their samples; taken without the check');
+      out.forEach((p) => URL.revokeObjectURL(p.url));
+      out = (await take(false)).got;
     }
     if (!live()) {
       out.forEach((p) => URL.revokeObjectURL(p.url));

@@ -139,15 +139,17 @@ export function seek(el: HTMLVideoElement, t: number) {
     const timer = setTimeout(() => {
       el.removeEventListener('seeked', h);
       finish();
-    }, 4000);
+    }, 8000);
     const h = () => {
       el.removeEventListener('seeked', h);
       const v = el as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number };
+      // the new frame must be decoded (readyState ≥ 2) and presented; big phone videos (4K / HEVC) can take far longer
+      // than two animation frames, which left the PREVIOUS frame on screen (a photo showing the wrong moment)
+      const ready = () => (el.readyState >= 2 && !el.seeking ? finish() : setTimeout(ready, 30));
       if (typeof v.requestVideoFrameCallback === 'function') {
-        // fires when the new frame is presented; a paused video may never present it, so two animation frames are the fallback
-        v.requestVideoFrameCallback(() => finish());
-        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(finish, 60)));
-      } else requestAnimationFrame(() => requestAnimationFrame(() => finish()));
+        v.requestVideoFrameCallback(() => ready());
+        setTimeout(ready, 400); // a paused video may never present the frame: wait for the data instead
+      } else requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(ready, 120)));
     };
     el.addEventListener('seeked', h);
     el.currentTime = t;
@@ -389,6 +391,54 @@ export const BLUR_RATIO = 0.45;
 export const MIN_SHARPNESS = 0.15;
 /** signature difference below which two moments show the same view */
 export const DUP_DIFF = 5;
+/** a capture this close to the frame the AI analysed shows the same moment (same picture, other size / compression) */
+export const SAME_FRAME_DIFF = 8;
+
+/** the comparison signature of any picture (video frame, canvas or image) */
+export function sigOf(src: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement): Float32Array {
+  const w0 = (src as HTMLVideoElement).videoWidth || (src as HTMLImageElement).naturalWidth || src.width;
+  const h0 = (src as HTMLVideoElement).videoHeight || (src as HTMLImageElement).naturalHeight || src.height;
+  const sc = Math.min(1, 320 / Math.max(1, w0, h0));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w0 * sc));
+  c.height = Math.max(1, Math.round(h0 * sc));
+  const ctx = c.getContext('2d', { willReadFrequently: true } as CanvasRenderingContext2DSettings)!;
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  const d = ctx.getImageData(0, 0, c.width, c.height).data;
+  const g = new Float32Array(c.width * c.height);
+  for (let i = 0; i < g.length; i++) g[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
+  return frameStats(g, c.width, c.height).sig;
+}
+/** the signature of a frame sample the AI saw (base64 JPEG) */
+export function sigOfData(data: string): Promise<Float32Array | null> {
+  return new Promise((r) => {
+    const im = new Image();
+    im.onload = () => {
+      try {
+        r(sigOf(im));
+      } catch {
+        r(null);
+      }
+    };
+    im.onerror = () => r(null);
+    im.src = `data:image/jpeg;base64,${data}`;
+  });
+}
+/**
+ * Moves the video to `t` and checks the picture really is the frame the AI analysed (`sample`), so a photo can never show
+ * the previous moment (a wheel photo labelled "Instrument cluster", a seat as the cover). A miss is re-seeked with
+ * growing waits; false = the frame could not be shown (the caller drops it and the next best frame takes its place).
+ */
+export async function seekVerified(el: HTMLVideoElement, t: number, sample?: Float32Array | null): Promise<boolean> {
+  for (let i = 0; i < 4; i++) {
+    // a retry nudges the time by a millisecond, so the browser really seeks again
+    await seek(el, i === 0 ? t : Math.max(0, t + (i % 2 ? 0.001 : -0.001)));
+    if (i) await new Promise((r) => setTimeout(r, 250 * i));
+    if (!sample) return true;
+    if (sigDiff(sigOf(el), sample) < SAME_FRAME_DIFF) return true;
+  }
+  return false;
+}
 
 /**
  * Which moments go to the AI (pure, so it can be tested):
@@ -608,7 +658,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p13-2026-12-09';
+export const VIDEO_PIPELINE_VERSION = 'p14-2026-12-09';
 
 const SLICE = 256 * 1024;
 /**
@@ -686,15 +736,39 @@ export const GALLERY_SLOTS = [
   'rear', //                       6  rear, straight
   'rear_right_three_quarter', //   7  rear right ¾
   'right_side_profile', //         8  right side profile
-  'wheels', //                     9  wheel / tyre
-  'instrument_cluster', //        10  gauge cluster
-  'dashboard_wide', //            11  dashboard, wide
-  'trunk', //                     12  cargo / trunk, open
-  'front_seats', //               13  front seats
-  'rear_seats_straight', //       14  rear seats, straight
-  'rear_seats_side_angle', //     15  rear seats, from the side
-  'engine', //                    16  engine bay
+  'instrument_cluster', //         9  gauge cluster
+  'dashboard_wide', //            10  dashboard / infotainment
+  'front_seats', //               11  front seats
+  'rear_seats_straight', //       12  rear seats, straight
+  'rear_seats_side_angle', //     13  rear seats, from the side
+  'trunk', //                     14  trunk / truck bed
+  'engine', //                    15  engine bay
+  'wheels', //                    16  wheel / tyre
 ] as const;
+/** the gallery groups, in order: extras go right after the core slots of their own group */
+export const GALLERY_GROUPS: string[][] = [
+  ['front_right_three_quarter', 'front_left_three_quarter', 'front', 'front_three_quarter'],
+  ['left_side_profile', 'rear_left_three_quarter', 'rear', 'rear_right_three_quarter', 'right_side_profile', 'rear_three_quarter'],
+  ['instrument_cluster', 'dashboard_wide', 'front_seats', 'rear_seats_straight', 'rear_seats_side_angle', 'interior_rear'],
+  ['trunk', 'engine', 'wheels'],
+];
+const groupOfAngle = (a: string) => Math.max(0, GALLERY_GROUPS.findIndex((g) => g.includes(a)));
+/** what kind of thing a slot angle must show, and what the second look's `view` says the photo shows */
+const ANGLE_KIND = (a: string) =>
+  EXTERIOR_ANGLES.includes(a) ? 'outside' : a === 'wheels' ? 'wheel' : a === 'trunk' ? 'cargo' : a === 'engine' ? 'engine' : 'cabin';
+const VIEW_KIND: Record<string, string> = {
+  front_corner: 'outside', front: 'outside', side: 'outside', rear_corner: 'outside', rear: 'outside',
+  wheel: 'wheel', gauges: 'cabin', dashboard: 'cabin', seats: 'cabin', cargo: 'cargo', engine: 'engine',
+};
+/**
+ * Strict label lock: true when the photo plainly shows another KIND of thing than its slot needs (a tyre in the gauge
+ * slot, a truck bed in the seats slot, a seat in an outside slot). Cabin slots accept any cabin view (a seats shot shows
+ * the dash too); "other" / no answer is not a mismatch.
+ */
+export function slotKindMismatch(angle: string, view?: string | null): boolean {
+  const vk = view ? VIEW_KIND[view] : undefined;
+  return !!vk && vk !== ANGLE_KIND(angle);
+}
 /** generic answers (side not told): they fill a matching slot only when no frame of that exact angle exists */
 const SLOT_FALLBACK: Record<string, string> = {
   front_right_three_quarter: 'front_three_quarter',
@@ -766,7 +840,10 @@ export const EXTRA_GAP_S = 2.5;
 /** at most this many photos of one inside / detail angle (wheel, seats, dash…) in the whole gallery */
 export const EXTRA_PER_ANGLE = 2;
 /** a generic answer → the slot family it counts against (interior_rear counts as rear seats) */
-const SLOT_FALLBACK_REV: Record<string, string> = { interior_rear: 'rear_seats_straight', rear_seats_side_angle: 'rear_seats_straight' };
+const SLOT_FALLBACK_REV: Record<string, string> = {
+  interior_rear: 'rear_seats_straight',
+  rear_seats_side_angle: 'rear_seats_straight',
+};
 
 /**
  * ONE bottom edge for the whole video (and one for the shutter photos): a phone doesn't turn upside down in the middle
@@ -935,15 +1012,15 @@ export function pickVideoGallery(
   // slots 1–16 stay exactly in the reference order above, whatever their confidence (the front right ¾, if the video
   // has one, is always #1: nothing is re-sorted ahead of it). Only the extra photos that fill up to the minimum come
   // after slot 16, best first, so weaker or tight-lot shots end up at the very end.
-  // Extras never repeat an outside angle (each of the 8 outside views appears once), never a soft / cut-off frame, and
-  // at most EXTRA_PER_ANGLE photos of any inside / detail angle in total. So the gallery can end below GALLERY_MIN
-  // rather than show the same corner three times.
+  // Extras (up to GALLERY_MIN): only sharp, clean frames (tier 0-1), at most EXTRA_PER_ANGLE photos of one angle in the
+  // whole gallery (never the same corner three times), each at least EXTRA_GAP_S from every other photo. They are
+  // placed right after the core slots of their own group (front · side & rear · interior · cargo & mechanical).
   const extras: GalleryPick[] = [];
   if (picked.length < GALLERY_MIN) {
     const family = (a: string) => SLOT_FALLBACK_REV[a] || a;
     const count = new Map<string, number>();
     for (const p of picked) count.set(family(p.angle), (count.get(family(p.angle)) || 0) + 1);
-    const rest = pool.filter((v) => !used.has(v.n) && frameTier(v) <= 1 && !EXTERIOR_ANGLES.includes(v.angle)).sort(rank);
+    const rest = pool.filter((v) => !used.has(v.n) && frameTier(v) <= 1).sort(rank);
     for (const v of rest) {
       if (picked.length + extras.length >= GALLERY_MIN) break;
       if ((count.get(family(v.angle)) || 0) >= EXTRA_PER_ANGLE) continue;
@@ -955,8 +1032,15 @@ export function pickVideoGallery(
     }
   }
   extras.sort((a, b) => score(b) - score(a) || a.n - b.n);
+  // cover first, then each group: its core slots in slot order, then its extras (best first)
+  const [cover, ...core] = picked;
+  const grouped: GalleryPick[] = cover ? [cover] : [];
+  GALLERY_GROUPS.forEach((_, gi) => {
+    grouped.push(...core.filter((p) => groupOfAngle(p.slot) === gi));
+    grouped.push(...extras.filter((p) => groupOfAngle(p.angle) === gi));
+  });
   return {
-    picked: [...picked, ...extras].slice(0, GALLERY_MAX),
+    picked: grouped.slice(0, GALLERY_MAX),
     // outside angles the video had no photo of (the filming tip)
     missing: GALLERY_SLOTS.slice(0, 8).filter((sl) => !filled.has(sl)),
   };
