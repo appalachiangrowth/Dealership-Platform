@@ -4,10 +4,10 @@
  * Settings (backend .env):
  *   AI_PROVIDER        gemini (default, free tier) | openrouter (free models) | qwen | claude
  *   GEMINI_API_KEY     https://aistudio.google.com/apikey            GEMINI_MODEL      (default gemini-2.5-flash-lite)
- *                      GEMINI_VISION_MODEL (default gemini-2.5-flash): the model for walkaround videos (frame angles,
- *                      framing, blur, labels), the upright check and the VIN / odometer close-ups. Best accuracy for the
- *                      price for this job (gemini-3.5-flash is ~5× the price, gemini-2.5-pro ~4× and slower).
- *                      If the key can't use it, the calls fall back to GEMINI_MODEL by themselves (logged).
+ *                      GEMINI_VISION_MODEL (default gemini-2.5-pro): the model for walkaround videos (frame angles,
+ *                      framing, blur, labels), the upright check and the VIN / odometer close-ups.
+ *                      If the key can't use it, those calls fall back to gemini-2.5-flash (never the lite model), and
+ *                      only if that is refused too, to GEMINI_MODEL (logged each time).
  *                      GEMINI_VISION_THINKING (default low): none | minimal | low | medium: a little thinking helps framing calls.
  *   Every vision call logs the model that really answered: pm2 logs → "[ai] analyze-video model=…".
  *   OPENROUTER_API_KEY https://openrouter.ai/keys                    OPENROUTER_MODEL  (default qwen/qwen2.5-vl-72b-instruct:free)
@@ -34,7 +34,7 @@ export function aiConfig() {
   const model = String(process.env[p.modelEnv] || '').trim() || p.def;
   const base = id === 'qwen' ? String(process.env.QWEN_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1') : p.base || '';
   // walkaround video photos: framing, blur and label judgements need a stronger vision model than the budget default
-  const visionModel = id === 'gemini' ? String(process.env.GEMINI_VISION_MODEL || '').trim() || 'gemini-2.5-flash' : model;
+  const visionModel = id === 'gemini' ? String(process.env.GEMINI_VISION_MODEL || '').trim() || 'gemini-2.5-pro' : model;
   return { id, name: p.name, keyEnv: p.keyEnv, key, model, visionModel, base, oai: id !== 'claude', maxPerHour: Number(process.env.AI_MAX_PER_HOUR) || 60 };
 }
 
@@ -103,8 +103,11 @@ const visionDown = new Set<string>();
 /** the model the vision calls really use now */
 export function visionModelInUse() {
   const c = aiConfig();
-  return visionDown.has(c.visionModel) ? c.model : c.visionModel;
+  if (c.id !== 'gemini') return c.visionModel;
+  return [c.visionModel, VISION_FALLBACK].find((m) => !visionDown.has(m)) || c.model;
 }
+/** the vision fallback when GEMINI_VISION_MODEL is refused by the key */
+const VISION_FALLBACK = 'gemini-2.5-flash';
 /** false once the provider refused `seed` (remembered per process) */
 let seedOk = true;
 
@@ -119,14 +122,17 @@ export async function oaiCall(
   opts: { deterministic?: boolean; vision?: boolean; tag?: string } = {},
 ): Promise<{ text: string; usage: unknown }> {
   const c0 = aiConfig();
-  if (opts.vision && c0.visionModel !== c0.model && !visionDown.has(c0.visionModel)) {
+  // vision calls: the vision model, then gemini-2.5-flash (never a lite model), then the main model as a last resort
+  const chain = opts.vision && c0.id === 'gemini' ? [...new Set([c0.visionModel, VISION_FALLBACK])].filter((m) => m !== c0.model) : [];
+  for (const m of chain) {
+    if (visionDown.has(m)) continue;
     try {
-      return await oaiCallModel(c0.visionModel, messages, maxTokens, json, opts);
+      return await oaiCallModel(m, messages, maxTokens, json, opts);
     } catch (e) {
-      // model not found / not allowed on this key: use the main model from now on (other errors are real errors)
+      // model not found / not allowed on this key: skip it from now on (other errors are real errors)
       if (e instanceof AiError && (e.status === 502 || e.status === 503) && /not.?found|not supported|does not exist|permission|is not available|404|403/i.test(e.message)) {
-        visionDown.add(c0.visionModel);
-        console.warn(`[ai] vision model ${c0.visionModel} is not available on this key (${e.message.slice(0, 160)}) → using ${c0.model}`);
+        visionDown.add(m);
+        console.warn(`[ai] vision model ${m} is not available on this key (${e.message.slice(0, 160)}) → trying the next model`);
       } else throw e;
     }
   }
@@ -165,6 +171,8 @@ async function oaiCallModel(
     const [eff, jm] = combos[i];
     const body: Record<string, unknown> = { ...payload };
     if (eff !== null) body.reasoning_effort = eff;
+    // thinking tokens count against max_tokens on Gemini 2.5: room for them, so the JSON answer is never cut off
+    if (opts.vision && eff !== null && eff !== 'none') body.max_tokens = maxTokens + 4096;
     if (json && jm) body.response_format = { type: 'json_object' };
     r = await httpJson(`${c.base.replace(/\/+$/, '')}/chat/completions`, body, headers);
     if (r.code === 429 && opts.vision) {

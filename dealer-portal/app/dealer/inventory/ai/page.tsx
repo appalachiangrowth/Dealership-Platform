@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
   VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, verifiedAngle, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
@@ -800,6 +800,12 @@ export default function AiAddVehiclePage() {
       ...((aiRef.current.vin_frames || []) as number[]).filter((n) => stickerSpots.has(verdicts.find((x) => x.n === n)?.angle || '')),
     ]);
     const sharpOf = (n: number) => v.frames[n - 1]?.sc ?? 0;
+    // ONE turn for the whole video (and one for the shutter photos), from the majority of the AI's per-frame answers:
+    // a single misread frame never comes out upside down or sideways on its own
+    const isSnap = (n: number) => !!v.frames[n - 1]?.img;
+    const groupOf = (n: number): 'video' | 'snap' => (isSnap(n) ? 'snap' : 'video');
+    const tally = (snap: boolean) => consensusEdge(verdicts.filter((x) => isSnap(x.n) === snap && frameTier(x) < 4).map(frameBottomEdge));
+    const edgeFor: Record<'video' | 'snap', BottomEdge> = { video: tally(false), snap: tally(true) };
     const timeOf = (n: number) => v.frames[n - 1]?.t ?? n;
     type Shot = { x: VideoFrameVerdict; edge: BottomEdge; blob: Blob; data: string; t: number };
     const shoot = async (x: VideoFrameVerdict, edge: BottomEdge): Promise<Shot> => {
@@ -847,18 +853,30 @@ export default function AiAddVehiclePage() {
       const fixed: Shot[] = [];
       const out: Shot[] = [];
       const bad = new Set<Shot>();
+      // the second look as a whole: only when MOST photos of a group still look turned is the whole group turned
+      // (the phone was held another way all along); a single photo that looks turned is dropped, never turned alone
+      const turned = new Set<'video' | 'snap'>();
+      for (const k of ['video', 'snap'] as const) {
+        const edges = list.flatMap((s, i) => (groupOf(s.x.n) === k && seen[i] ? [seen[i]!.edge] : []));
+        const e = consensusEdge(edges);
+        if (e !== 'bottom') {
+          edgeFor[k] = combineEdge(edgeFor[k], e);
+          turned.add(k);
+        }
+      }
       for (let i = 0; i < list.length; i++) {
         // one at a time: every capture moves the same video element
         const l = seen[i];
+        const k = groupOf(list[i].x.n);
         if (l && (l.problem === 'label' || l.problem === 'blurry')) bad.add(list[i]);
-        else if (!l || l.edge === 'bottom') {
-          noteAngle(list[i], l);
-          out.push(list[i]);
-        } else {
-          const again = await shoot(list[i].x, combineEdge(list[i].edge, l.edge));
+        else if (turned.has(k)) {
+          const again = await shoot(list[i].x, edgeFor[k]);
           fixed.push(again);
           out.push(again);
-        }
+        } else if (!l || l.edge === 'bottom') {
+          noteAngle(list[i], l);
+          out.push(list[i]);
+        } else bad.add(list[i]);
       }
       const recheck = await check(fixed);
       fixed.forEach((s, i) => {
@@ -866,7 +884,7 @@ export default function AiAddVehiclePage() {
         if (l && (l.edge !== 'bottom' || l.problem === 'label' || l.problem === 'blurry')) bad.add(s);
         else noteAngle(s, l);
       });
-      return { ok: out.filter((s) => !bad.has(s)), failed: [...bad].map((s) => s.x.n) };
+      return { ok: out.filter((s) => !bad.has(s)), failed: [...bad].map((s) => s.x.n), turned };
     };
     /** the AI's verdicts with the second look's angles applied (a re-slotted corner loses its cover score) */
     const current = () =>
@@ -888,15 +906,17 @@ export default function AiAddVehiclePage() {
       const shots: Shot[] = [];
       for (const x of todo) {
         vstep('photos', 'run', `Choosing the best photos (${ready.size + shots.length + 1} of ${g.picked.length})`);
-        shots.push(await shoot(x, frameBottomEdge(x)));
+        shots.push(await shoot(x, edgeFor[groupOf(x.n)]));
       }
       vstep('photos', 'run', 'Checking that every photo is upright');
       const before = relabel.size + cropped.size;
       const r = await settle(shots);
       r.ok.forEach((s) => ready.set(s.x.n, s));
       r.failed.forEach((n) => failed.add(n));
-      // done when nothing failed and the second look moved no photo to another angle
-      if (!r.failed.length && relabel.size + cropped.size === before) break;
+      // a group turned as a whole: photos of it taken in earlier rounds with the old turn are taken again
+      for (const [n, s] of [...ready]) if (s.edge !== edgeFor[groupOf(n)]) ready.delete(n);
+      // done when nothing failed, nothing was turned and the second look moved no photo to another angle
+      if (!r.failed.length && !r.turned.size && relabel.size + cropped.size === before) break;
       g = pickVideoGallery(current(), sharpOf, timeOf, new Set([...exclude, ...failed]));
     }
     // the final order is picked again from the photos that really were taken and passed the check: a slot whose

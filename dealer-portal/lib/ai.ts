@@ -608,7 +608,7 @@ export async function snapToFrame(snap: Snap, index: number): Promise<VidFrame> 
  * Version of the portal side of the video photo pipeline (sampling, filters, slots, rotation). Part of the cache key:
  * change it whenever any of these change, so an old cached result is never reused.
  */
-export const VIDEO_PIPELINE_VERSION = 'p12-2026-12-05';
+export const VIDEO_PIPELINE_VERSION = 'p13-2026-12-09';
 
 const SLICE = 256 * 1024;
 /**
@@ -761,6 +761,26 @@ export const GALLERY_MIN = 18;
 export const GALLERY_MAX = 20;
 /** a fill-up photo (or a generic frame in a paired slot) must be at least this far (s) from the other photos */
 export const MIN_GAP_S = 1.2;
+/** an extra photo must be this far (s) from every other photo */
+export const EXTRA_GAP_S = 2.5;
+/** at most this many photos of one inside / detail angle (wheel, seats, dash…) in the whole gallery */
+export const EXTRA_PER_ANGLE = 2;
+/** a generic answer → the slot family it counts against (interior_rear counts as rear seats) */
+const SLOT_FALLBACK_REV: Record<string, string> = { interior_rear: 'rear_seats_straight', rear_seats_side_angle: 'rear_seats_straight' };
+
+/**
+ * ONE bottom edge for the whole video (and one for the shutter photos): a phone doesn't turn upside down in the middle
+ * of a walkaround, so a single frame the AI misread (a hood shot from above looks "upside down") never flips its photo.
+ * A turn other than 'bottom' needs a clear majority (more than half the votes and at least 3); otherwise 'bottom'.
+ */
+export function consensusEdge(edges: BottomEdge[]): BottomEdge {
+  const n = new Map<BottomEdge, number>();
+  for (const e of edges) n.set(e, (n.get(e) || 0) + 1);
+  let best: BottomEdge = 'bottom';
+  let most = 0;
+  for (const e of ['left', 'right', 'top'] as BottomEdge[]) if ((n.get(e) || 0) > most) { best = e; most = n.get(e)!; }
+  return most >= 3 && most * 2 > edges.length ? best : 'bottom';
+}
 export type VideoFrameVerdict = {
   n: number;
   angle: string;
@@ -814,7 +834,9 @@ export function frameTier(v: VideoFrameVerdict): number {
     const isFull = v.is_full_view !== undefined ? v.is_full_view : v.full_vehicle;
     const exterior = EXTERIOR_ANGLES.includes(v.angle);
     if ((v.quality ?? 0) >= 4 && (!exterior || isFull === true)) return 0;
-    if ((v.quality ?? 0) >= 2) return 1;
+    if ((v.quality ?? 0) >= 3) return 1;
+    // quality 2 = the "blurry?" badge: only when the slot has nothing sharper (soft whole car outside beats a cut-off one)
+    if ((v.quality ?? 0) >= 2) return exterior ? 2 : 3;
     return 3;
   }
   const framing = reject === 'cut_off' || reject === 'too_close';
@@ -868,7 +890,8 @@ export function pickVideoGallery(
   for (const l of byAngle.values()) l.sort(rank);
 
   const used = new Set<number>();
-  const far = (v: VideoFrameVerdict, from: VideoFrameVerdict[]) => from.every((p) => Math.abs(frameTime(v.n) - frameTime(p.n)) >= MIN_GAP_S);
+  const farFrom = (v: VideoFrameVerdict, from: VideoFrameVerdict[], gap: number) => from.every((p) => Math.abs(frameTime(v.n) - frameTime(p.n)) >= gap);
+  const far = (v: VideoFrameVerdict, from: VideoFrameVerdict[]) => farFrom(v, from, MIN_GAP_S);
   const filled = new Map<string, VideoFrameVerdict>();
   const take = (slot: string, v: VideoFrameVerdict | null | undefined) => {
     if (!v) return;
@@ -912,14 +935,22 @@ export function pickVideoGallery(
   // slots 1–16 stay exactly in the reference order above, whatever their confidence (the front right ¾, if the video
   // has one, is always #1: nothing is re-sorted ahead of it). Only the extra photos that fill up to the minimum come
   // after slot 16, best first, so weaker or tight-lot shots end up at the very end.
+  // Extras never repeat an outside angle (each of the 8 outside views appears once), never a soft / cut-off frame, and
+  // at most EXTRA_PER_ANGLE photos of any inside / detail angle in total. So the gallery can end below GALLERY_MIN
+  // rather than show the same corner three times.
   const extras: GalleryPick[] = [];
   if (picked.length < GALLERY_MIN) {
-    const rest = pool.filter((v) => !used.has(v.n)).sort(rank);
+    const family = (a: string) => SLOT_FALLBACK_REV[a] || a;
+    const count = new Map<string, number>();
+    for (const p of picked) count.set(family(p.angle), (count.get(family(p.angle)) || 0) + 1);
+    const rest = pool.filter((v) => !used.has(v.n) && frameTier(v) <= 1 && !EXTERIOR_ANGLES.includes(v.angle)).sort(rank);
     for (const v of rest) {
       if (picked.length + extras.length >= GALLERY_MIN) break;
-      // never two moments closer than 1.2 s
-      if (!far(v, [...picked, ...extras])) continue;
+      if ((count.get(family(v.angle)) || 0) >= EXTRA_PER_ANGLE) continue;
+      // never two moments closer than EXTRA_GAP_S
+      if (!farFrom(v, [...picked, ...extras], EXTRA_GAP_S)) continue;
       extras.push({ ...v, slot: 'extra' });
+      count.set(family(v.angle), (count.get(family(v.angle)) || 0) + 1);
       used.add(v.n);
     }
   }

@@ -239,12 +239,12 @@ export class AiService {
   }
 
   /* ---------- walkaround video cache (same video → same photos, no new AI calls) ---------- */
-  private videoKey(tenantId: string, body: { fingerprint?: unknown; version?: unknown }) {
+  private videoKey(_tenantId: string, body: { fingerprint?: unknown; version?: unknown }) {
     const fp = String(body?.fingerprint ?? '');
     const ver = String(body?.version ?? '');
     if (!FINGERPRINT_RE.test(fp) || !VERSION_RE.test(ver)) throw new BadRequestException('Bad video fingerprint.');
     // the CONFIGURED vision model: the same key before and after a restart or a fallback (an in-use model would change it)
-    return videoCacheKey(tenantId, fp, ver, VIDEO_SERVER_VERSION, aiConfig().visionModel);
+    return videoCacheKey(fp, ver, VIDEO_SERVER_VERSION, aiConfig().visionModel);
   }
 
   /** the stored result of this exact video (null = not seen before, or older pipeline / model) */

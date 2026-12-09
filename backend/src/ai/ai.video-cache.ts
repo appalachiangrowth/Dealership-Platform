@@ -6,8 +6,9 @@ import { join } from 'node:path';
  * Walkaround video results, cached by video fingerprint, so the same video always gives the same photos
  * (and a re-upload is near-instant, without new AI calls).
  *
- * Key = sha256(dealership | fingerprint | portal pipeline version | server pipeline version | vision model):
- * a new prompt, rule or model version never reuses an old result, and one dealership never sees another's.
+ * Key = sha256(fingerprint | portal pipeline version | server pipeline version | vision model): the SAME video gives the
+ * SAME photos on every portal (the fingerprint is a hash of the video's own bytes, so only someone who already has the
+ * exact video can hit its entry); a new prompt, rule or model version never reuses an old result.
  * Stored as JSON files in backend/storage/ai-cache/video (git-ignored, kept by deploys) plus a small memory cache.
  */
 const DIR = process.env.AI_VIDEO_CACHE_DIR || join(process.cwd(), 'storage', 'ai-cache', 'video');
@@ -22,8 +23,8 @@ let puts = 0;
 export const FINGERPRINT_RE = /^[a-f0-9]{64}$/;
 export const VERSION_RE = /^[A-Za-z0-9._-]{1,40}$/;
 
-export function videoCacheKey(tenantId: string, fingerprint: string, clientVersion: string, serverVersion: string, model: string) {
-  return createHash('sha256').update([tenantId, fingerprint, clientVersion, serverVersion, model].join('|')).digest('hex');
+export function videoCacheKey(fingerprint: string, clientVersion: string, serverVersion: string, model: string) {
+  return createHash('sha256').update(['shared', fingerprint, clientVersion, serverVersion, model].join('|')).digest('hex');
 }
 
 function remember(key: string, data: unknown) {

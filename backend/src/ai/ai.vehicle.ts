@@ -304,7 +304,7 @@ export function normFrames(input: any, max: number) {
  * Version of the server side of the video photo pipeline (prompts + rules). Part of the video cache key: change it
  * whenever the video prompts or the frame rules change, so old cached results are not reused.
  */
-export const VIDEO_SERVER_VERSION = 'v10-2026-12-05';
+export const VIDEO_SERVER_VERSION = 'v11-2026-12-09';
 /** the 16 listing angles, in the dealership reference order (slot 1 = front right ¾ hero cover) */
 export const SLOT_ANGLES = [
   'front_right_three_quarter', 'front_left_three_quarter', 'front', 'left_side_profile',
