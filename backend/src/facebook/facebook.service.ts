@@ -416,6 +416,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       where: { tenantId, userKey: uk, createdAt: { gt: since } },
       _count: { _all: true },
       _min: { createdAt: true },
+      // Prisma 7: groupBy's TypeScript overload needs an orderBy
+      orderBy: { kind: 'asc' },
     })) as { kind: string; _count: { _all: number }; _min: { createdAt: Date | null } }[];
     const of = (k: string) => g.find((x) => x.kind === k);
     const reset = (k: string) => {
