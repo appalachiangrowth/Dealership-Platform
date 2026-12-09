@@ -1,5 +1,9 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Post, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { FileFieldsInterceptor } from '@nestjs/platform-express';
+import { diskStorage } from 'multer';
+import { createReadStream } from 'node:fs';
 import { AiService } from './ai.service.js';
+import { newUploadName, WALK_TMP, WalkaroundService } from './ai.walkaround.service.js';
 import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
@@ -7,7 +11,43 @@ import type { AuthUser } from '../common/auth.types.js';
 @Controller('dealer/ai')
 @Perms('inventory')
 export class AiController {
-  constructor(private readonly ai: AiService) {}
+  constructor(
+    private readonly ai: AiService,
+    private readonly walk: WalkaroundService,
+  ) {}
+
+  /**
+   * Walkaround video → listing photos on the server (FFmpeg + AI, stored by the video's SHA-256): multipart `video`
+   * (+ up to 20 `snaps` shutter photos and `snapTimes` JSON). Returns { id, status } — or the stored result at once
+   * when this exact video was done before (on any portal).
+   */
+  @Post('walkaround')
+  @UseInterceptors(
+    FileFieldsInterceptor(
+      [
+        { name: 'video', maxCount: 1 },
+        { name: 'snaps', maxCount: 20 },
+      ],
+      { storage: diskStorage({ destination: WALK_TMP, filename: (_r, _f, cb) => cb(null, newUploadName()) }), limits: { fileSize: 700 * 1024 * 1024 } },
+    ),
+  )
+  walkaroundStart(@TenantId() t: string, @UploadedFiles() files: { video?: { path: string }[]; snaps?: { path: string }[] }, @Body() b: { snapTimes?: string }) {
+    return this.ai.run(() => this.walk.start(t, files || {}, b || {}));
+  }
+
+  /** { status: queued | running | done | error, step, detail, result? } */
+  @Get('walkaround/:id')
+  walkaroundStatus(@Param('id') id: string) {
+    return this.ai.run(() => this.walk.status(id));
+  }
+
+  /** one stored listing photo (JPEG) */
+  @Get('walkaround/:id/photo/:file')
+  @Header('Content-Type', 'image/jpeg')
+  @Header('Cache-Control', 'private, max-age=86400')
+  walkaroundPhoto(@Param('id') id: string, @Param('file') file: string) {
+    return new StreamableFile(createReadStream(this.walk.photoPath(id, file)));
+  }
 
   @Get('status')
   status() {

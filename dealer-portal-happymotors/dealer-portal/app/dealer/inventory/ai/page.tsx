@@ -35,7 +35,7 @@ import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
 import {
-  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, seekVerified, sigOfData, slotKindMismatch, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
+  aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, seekVerified, sigOfData, slotKindMismatch, walkaroundPhoto, walkaroundStatus, walkaroundUpload, WALK_ANGLE, WALK_MISSING_LABEL, type WalkError, type WalkStatus, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
   VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, verifiedAngle, withSnapsFingerprint,
   VideoFrameVerdict, vinOk,
 } from '@/lib/ai';
@@ -1020,6 +1020,68 @@ export default function AiAddVehiclePage() {
     setPhotos(out);
   };
 
+  /**
+   * The walkaround on the server (FFmpeg + AI once per video, stored by the video's SHA-256): every frame turned
+   * upright by FFmpeg, photos chosen by score, the same stored photos in the same order on every portal.
+   * Returns null when this server can't do it (FFmpeg not installed, or an older backend): the browser method runs.
+   */
+  const videoOnServer = async (file: File, snaps: Snap[], live: () => boolean): Promise<{ closeups: any } | null | 'stale'> => {
+    let st: WalkStatus;
+    try {
+      st = await walkaroundUpload(file, snaps, (pct) => live() && vstep('read', 'run', `Uploading the video (${pct}%)`));
+    } catch (e) {
+      const err = e as WalkError;
+      if (err?.code === 'NO_FFMPEG' || err?.status === 404) {
+        console.warn('[video] server walkaround not available, using the browser method:', err.message);
+        return null;
+      }
+      throw new Error(err?.message || 'The video upload failed.');
+    }
+    if (!live()) return 'stale';
+    vstep('read', 'ok', st.status === 'done' ? 'Same video as before: using its saved photos' : `Uploaded (${(file.size / 1048576).toFixed(1)} MB)`);
+    const order = ['frames', 'ai', 'close', 'photos'];
+    const keyOf: Record<string, string> = { queued: 'frames', frames: 'frames', orient: 'frames', ai: 'ai', photos: 'photos', close: 'close' };
+    let misses = 0;
+    while (st.status !== 'done') {
+      if (st.status === 'error') throw new Error(st.error || 'The video could not be processed. Please try again.');
+      const key = keyOf[st.step || 'frames'] || 'frames';
+      order.slice(0, order.indexOf(key)).forEach((k) => vstep(k, 'ok'));
+      vstep(key, 'run', st.detail || undefined);
+      await new Promise((r) => setTimeout(r, 1500));
+      if (!live()) return 'stale';
+      try {
+        st = await walkaroundStatus(st.id);
+        misses = 0;
+      } catch (e) {
+        // a short network hiccup while polling is retried; the job keeps running on the server
+        if (++misses >= 5) throw e;
+      }
+    }
+    const r = st.result!;
+    vstep('frames', 'ok', `Checked ${r.checked} moments of your ${Math.round(r.dur)} s video and judged the ${r.candidates} best frames${r.turned ? ` (${r.turned} turned upright)` : ''}`);
+    vstep('audio', 'ok', r.findings?.spoken_notes?.length ? 'Got the sound' : 'Sound checked');
+    setAi(r.findings);
+    vstep('ai', 'ok', 'AI read the video');
+    const out: Photo[] = [];
+    for (let k = 0; k < r.photos.length; k++) {
+      const p = r.photos[k];
+      vstep('photos', 'run', `Loading the photos (${k + 1} of ${r.photos.length})`);
+      const blob = await walkaroundPhoto(r.id, p.file);
+      const ph = await shrink(blob, p.label);
+      out.push({ ...ph, t: p.t, angle: WALK_ANGLE[p.angle] || p.angle, quality: null });
+      if (!live()) break;
+    }
+    if (!live()) {
+      out.forEach((p) => URL.revokeObjectURL(p.url));
+      return 'stale';
+    }
+    vMissing.current = (r.missing || []).map((m) => WALK_MISSING_LABEL[m] || m);
+    manualOrder.current = false;
+    // already in the dealership order (cover first, then front · side & rear · interior · cargo / engine / wheel)
+    setPhotos(out);
+    return { closeups: r.closeups };
+  };
+
   /** the newest video run: a run that is no longer the newest stops (another video was picked meanwhile) */
   const videoRun = useRef(0);
   const handleVideo = async (file: File, snaps: Snap[] = []) => {
@@ -1042,6 +1104,13 @@ export default function AiAddVehiclePage() {
       if (vid.current) URL.revokeObjectURL(vid.current.url);
       vstep('read', 'ok');
       vstep('frames', 'run');
+      let cl: any = null;
+      let portraitNote: Note | null = null;
+      // the server first (the same stored photos on every portal); the browser method only when the server can't
+      const srv = await videoOnServer(file, snaps, live);
+      if (srv === 'stale') return;
+      if (srv) cl = srv.closeups;
+      else {
       // the same video (same content) always gives the same result: look it up by its fingerprint first
       const opened = await openVideo(file);
       // the dealer's shutter photos are part of the fingerprint: same video + same photos = same result
@@ -1062,8 +1131,6 @@ export default function AiAddVehiclePage() {
           /* an unreadable photo is skipped */
         }
       }
-      let cl: any = null;
-      let portraitNote: Note | null = null;
       const portraitTip: Note = {
         kind: 'warn',
         icon: '📱',
@@ -1150,6 +1217,7 @@ export default function AiAddVehiclePage() {
             missing: gal.missing,
           });
         }
+      }
       }
       const np = photosRef.current.length;
       vstep(
