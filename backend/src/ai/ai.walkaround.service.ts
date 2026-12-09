@@ -22,7 +22,7 @@ import { selectWalkaround, SLOT_LABEL, smoothEdges, walkScore, type Pick as Walk
  * Storage: AI_WALKAROUND_DIR or backend/storage/walkaround/<key>/ (kept 60 days, at most 400 videos). The key also holds
  * WALK_VERSION and the vision model, so a new version or model never reuses an old result.
  */
-export const WALK_VERSION = 'w2-2026-12-09';
+export const WALK_VERSION = 'w3-2026-12-09';
 const ROOT = process.env.AI_WALKAROUND_DIR || join(process.cwd(), 'storage', 'walkaround');
 export const WALK_TMP = join(ROOT, '_upload');
 const KEY_RE = /^[a-f0-9]{64}$/;
@@ -389,9 +389,12 @@ export function frameVerdict(x: any): { ai: NonNullable<WalkFrame['ai']>; geomet
   const sharpness = num(x?.sharpness, 5);
   if (kind === 'exterior') {
     const g = outsideGeometry(readBox(x?.car_box), readBox(x?.front_box), readBox(x?.rear_box), String(x?.view || '').toLowerCase());
-    return { ai: { angle: g.angle, framing: g.framing, sharpness }, geometry: g };
+    return { ai: { angle: g.angle, framing: g.framing, sharpness, room: g.room }, geometry: g };
   }
-  return { ai: { angle: kind as WalkAngle, framing: num(x?.framing, 5), sharpness }, geometry: null };
+  const framing = num(x?.framing, 5);
+  // a cabin "view" the AI itself scores 3 or less (one seat cushion, the door sill, a blur) is a close-up, never a slot
+  const cabin = ['dashboard', 'front_seats', 'rear_seats', 'rear_seats_side'].includes(kind);
+  return { ai: { angle: (cabin && framing <= 3 ? 'interior_detail' : kind) as WalkAngle, framing, sharpness }, geometry: null };
 }
 
 /** the facts of several parts as one: the most confident value per field, lists joined without repeats */

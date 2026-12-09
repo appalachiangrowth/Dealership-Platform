@@ -70,7 +70,7 @@ export type WalkFrame = {
   sig: number[];
   /** a photo the dealer took with the shutter while filming */
   manual?: boolean;
-  ai: { angle: WalkAngle; framing: number; sharpness: number } | null;
+  ai: { angle: WalkAngle; framing: number; sharpness: number; room?: number } | null;
 };
 export type Pick = { n: number; angle: string; slot: Slot | 'extra'; group: number; score: number };
 
@@ -111,9 +111,6 @@ const RELAXED: RepeatRule[] = [{ minGap: 2, sameAngleDiff: 12 }, { minGap: 1.2, 
 const CROSS_DIFF = 10;
 const STILL = new Set<string>(['wheel', 'engine', 'instrument_cluster', 'trunk', 'dashboard', 'front_seats', 'rear_seats', 'rear_seats_side', 'interior_detail']);
 const CROSS_GAP = 1.5;
-/** cabin angles that are one view when filmed within SCENE_GAP seconds of each other */
-const SCENE: Record<string, string> = { dashboard: 'front_cabin', front_seats: 'front_cabin', rear_seats: 'rear_cabin', rear_seats_side: 'rear_cabin' };
-const SCENE_GAP = 2.5;
 /** never two photos this close in time, whatever they show */
 const MIN_ANY_GAP = 0.5;
 
@@ -127,7 +124,10 @@ export function walkScore(f: WalkFrame, maxSharp: number) {
   const m = Math.round((f.sharp / Math.max(1e-9, maxSharp)) * 10);
   const fr = Math.max(1, Math.min(10, Math.round(f.ai.framing || 1)));
   const sh = Math.max(1, Math.min(10, Math.round(f.ai.sharpness || 1)));
-  const base = EXTERIOR.has(f.ai.angle) ? fr * 12 + sh * 6 + m * 3 : fr * 5 + sh * 10 + m * 4;
+  // outside shots: room around the car (average gap to the four edges, from the boxes) breaks ties between whole-car
+  // shots: the car with space on every side is the listing photo, a car filling the frame edge to edge is not
+  const room = EXTERIOR.has(f.ai.angle) ? Math.round(Math.min(0.4, f.ai.room ?? 0) * 50) : 0;
+  const base = EXTERIOR.has(f.ai.angle) ? fr * 12 + sh * 6 + m * 3 + room : fr * 5 + sh * 10 + m * 4;
   return base + (f.manual && sh >= 6 ? 15 : 0) - (DETAIL.has(f.ai.angle) ? 200 : 0);
 }
 
@@ -157,9 +157,6 @@ export function selectWalkaround(frames: WalkFrame[]): { photos: Pick[]; missing
       // rule always applies to it; only outside angles (the view changes as the dealer walks) may be relaxed
       const r = STILL.has(f.angle) ? STRICT : rule;
       if (fam(angle) === fam(f.angle)) return dt < r.minGap || d < r.sameAngleDiff;
-      // one open-door cabin view panned for a moment: "dashboard" and "front seats" (or the two rear-seat angles) of
-      // the same few seconds are the same photo to a buyer, however different the pixels
-      if (SCENE[angle] && SCENE[angle] === SCENE[f.angle] && dt < SCENE_GAP) return true;
       return d < CROSS_DIFF && dt < CROSS_GAP;
     });
   const used = new Set<number>();
@@ -172,12 +169,14 @@ export function selectWalkaround(frames: WalkFrame[]): { photos: Pick[]; missing
   };
   const of = (angles: string[]) => pool.filter((f) => angles.includes(f.angle) && !used.has(f.n)).sort(rank);
 
-  // 1. the cover: the best whole-car front ¾ (front right first when it is about as good), else the best front, else the
-  //    best outside shot of any angle
+  // 1. the cover, as in the reference grid: the best FRONT RIGHT ¾ whenever the video has a clean whole-car one
+  //    (framing 6+: nothing cut off, sharpness 5+); otherwise the best front ¾ of either side, else the best front, else
+  //    the best outside shot of any angle
   const corners = of(['front_right_three_quarter', 'front_left_three_quarter', 'front_three_quarter']);
-  const coverScore = (f: P) => score(f) + (f.angle === 'front_right_three_quarter' ? 8 : 0);
+  const cleanRight = corners.filter((f) => f.angle === 'front_right_three_quarter' && f.ai!.framing >= 6 && f.ai!.sharpness >= 5);
   const cover =
-    corners.slice().sort((a, b) => coverScore(b) - coverScore(a) || a.n - b.n)[0] ||
+    cleanRight[0] ||
+    corners[0] ||
     of(['front'])[0] ||
     of([...EXTERIOR])[0];
   const coverSlot: Slot = cover && cover.angle === 'front_left_three_quarter' ? 'front_left_three_quarter' : 'front_right_three_quarter';

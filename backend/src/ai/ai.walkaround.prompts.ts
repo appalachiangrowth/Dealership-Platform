@@ -47,13 +47,13 @@ export const WALK_RULES = `${FINDING_RULES}
     exterior: the car from outside, whole or partly (any angle: front, corner, side, rear)
     wheel: a wheel / tyre close-up
     instrument_cluster: the gauges / odometer display
-    dashboard: a wide view of the dashboard, centre screen and console (steering wheel included)
-    front_seats: the front seats, usually through an open front door
+    dashboard: a wide view of the dashboard, centre screen and console (steering wheel included); the dashboard is the main subject
+    front_seats: a clear view of the front seats (seat backs and cushions) through an open front door; the seats are the main subject
     rear_seats: the rear seats seen straight on
     rear_seats_side: the rear seats and legroom at an angle from an open rear door
     trunk: an open trunk, hatch or truck bed (cargo area)
     engine: the open engine bay
-    interior_detail: a close-up inside (part of a seat, a door panel, a sill, a switch, a floor mat)
+    interior_detail: a close-up inside: part of one seat, a door sill or door panel, a floor mat, a switch, or a blurred / tilted glimpse of the cabin
     exterior_detail: a close-up of a small part outside (a badge, mirror, handle, light, emblem) with no shape of the car
     vin_label: a VIN sticker or plate, door-jamb barcode label, tyre placard, emissions decal, window sticker
     document: paperwork
@@ -63,7 +63,7 @@ export const WALK_RULES = `${FINDING_RULES}
     front_box: the car's FRONT END as seen in this frame: grille, headlights and front bumper together. In a side view this is the small headlight / front-bumper end. null if no part of the front end is visible.
     rear_box: the car's REAR END as seen in this frame: tail lights, tailgate / trunk lid and rear bumper together. In a side view this is the small tail-light / rear-bumper end. null if no part of the rear end is visible.
     view = your coarse view, only used when the boxes are missing: "front", "front_corner", "side", "rear_corner", "rear" or "closeup".
-  For every other kind: car_box, front_box and rear_box are null; framing 1-10 = how well the subject is shown (10 = the whole subject clear and well composed; 1-3 = only a small part, cramped or cut).
+  For every other kind: car_box, front_box and rear_box are null; framing 1-10 = how well the subject is shown (10 = the whole subject clear and well composed; 1-3 = only a small part, cramped, cut or a blurred glimpse).
   sharpness 1-10 (every frame): 10 = tack sharp and well lit; 7 = normal clean phone-video frame; 4 = visibly soft, dark or slightly motion-blurred; 1 = smeared.
 - vin_frames: frame numbers where a VIN sticker / plate is visible (even if too small to read). odometer_frames: frame numbers where the odometer / instrument cluster is visible.`;
 
