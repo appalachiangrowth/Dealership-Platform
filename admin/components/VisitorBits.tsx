@@ -2,10 +2,10 @@
 
 /** Small pieces shared by the Visitor Intelligence pages: period picker, country tag, vehicle photo. */
 import { useEffect, useState } from 'react';
-import { Calendar, Car } from 'lucide-react';
+import { Calendar, Car, MapPin } from 'lucide-react';
 import { cx } from '@/components/ui';
 import { mediaUrl } from '@/lib/api';
-import { PERIODS, countryName, type Period, type RangeKey } from '@/lib/visitors';
+import { PERIODS, areaLabel, countryName, type Period, type RangeKey } from '@/lib/visitors';
 
 const todayLocal = () => {
   const d = new Date();
@@ -98,3 +98,70 @@ export function VehicleThumb({ src, alt, className }: { src?: string | null; alt
     </span>
   );
 }
+
+/** teal "📍 Dallas, TX, US" area pill (falls back to "State, Country", "Country", "Unknown area") */
+export function AreaTag({ city, region, country, className, extra }: { city?: string | null; region?: string | null; country?: string | null; className?: string; extra?: React.ReactNode }) {
+  const known = !!(country || city || region);
+  const label = areaLabel({ city, region, country });
+  return (
+    <span
+      title={known ? `${label}${country ? ` (${countryName(country)})` : ''}` : 'Location not known for this visitor'}
+      className={cx(
+        'inline-flex min-w-0 max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset',
+        known ? 'bg-teal-50 text-teal-800 ring-teal-600/20' : 'bg-slate-100 text-slate-500 ring-slate-400/20',
+        className,
+      )}
+    >
+      <MapPin className={cx('h-3 w-3 shrink-0', known ? 'text-teal-600' : 'text-slate-400')} />
+      <span className="truncate">{label}</span>
+      {extra}
+    </span>
+  );
+}
+
+/* ───────────────────────── KPI card (clickable, colour-coded) ───────────────────────── */
+
+export type Accent = 'blue' | 'sky' | 'indigo' | 'cyan' | 'emerald' | 'amber' | 'rose' | 'orange';
+/** full class names (Tailwind only keeps classes it can see written out) */
+const ACCENT: Record<Accent, { bar: string; tint: string; icon: string; ring: string; label: string }> = {
+  blue: { bar: 'border-t-blue-500', tint: 'from-blue-50', icon: 'bg-blue-100 text-blue-700', ring: 'ring-blue-500/40', label: 'text-blue-700' },
+  sky: { bar: 'border-t-sky-500', tint: 'from-sky-50', icon: 'bg-sky-100 text-sky-700', ring: 'ring-sky-500/40', label: 'text-sky-700' },
+  indigo: { bar: 'border-t-indigo-500', tint: 'from-indigo-50', icon: 'bg-indigo-100 text-indigo-700', ring: 'ring-indigo-500/40', label: 'text-indigo-700' },
+  cyan: { bar: 'border-t-cyan-500', tint: 'from-cyan-50', icon: 'bg-cyan-100 text-cyan-700', ring: 'ring-cyan-500/40', label: 'text-cyan-700' },
+  emerald: { bar: 'border-t-emerald-500', tint: 'from-emerald-50', icon: 'bg-emerald-100 text-emerald-700', ring: 'ring-emerald-500/40', label: 'text-emerald-700' },
+  amber: { bar: 'border-t-amber-500', tint: 'from-amber-50', icon: 'bg-amber-100 text-amber-700', ring: 'ring-amber-500/40', label: 'text-amber-700' },
+  rose: { bar: 'border-t-rose-500', tint: 'from-rose-50', icon: 'bg-rose-100 text-rose-700', ring: 'ring-rose-500/40', label: 'text-rose-700' },
+  orange: { bar: 'border-t-orange-500', tint: 'from-orange-50', icon: 'bg-orange-100 text-orange-700', ring: 'ring-orange-500/40', label: 'text-orange-700' },
+};
+
+export function Kpi({
+  label, value, sub, icon, accent, onClick, hint, active,
+}: { label: React.ReactNode; value: React.ReactNode; sub?: React.ReactNode; icon: React.ReactNode; accent: Accent; onClick: () => void; hint: string; active?: boolean }) {
+  const a = ACCENT[accent];
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={!!active}
+      title={active ? 'Filter applied — click again to clear' : hint}
+      className={cx(
+        'group flex h-full cursor-pointer flex-col rounded-2xl border border-t-4 bg-gradient-to-b to-white to-60% p-4 text-left shadow-sm transition duration-200',
+        'hover:-translate-y-0.5 hover:shadow-md focus-visible:outline-none focus-visible:ring-2',
+        'border-x-slate-200 border-b-slate-200',
+        a.bar, a.tint,
+        active && cx('ring-2 shadow-md', a.ring),
+      )}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <span className={cx('text-[11px] font-bold uppercase leading-tight tracking-wide', active ? a.label : 'text-slate-600')}>{label}</span>
+        <span className={cx('flex h-8 w-8 shrink-0 items-center justify-center rounded-lg', a.icon)}>{icon}</span>
+      </div>
+      <div className="mt-1 text-[28px] font-extrabold leading-none tracking-tight text-slate-900">{value}</div>
+      {sub && <div className="mt-2 text-xs leading-snug text-slate-500">{sub}</div>}
+      <div className={cx('mt-auto pt-2 text-[11px] font-semibold transition', a.label, active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100')}>
+        {active ? '✓ Filter applied · click to clear' : `${hint} →`}
+      </div>
+    </button>
+  );
+}
+

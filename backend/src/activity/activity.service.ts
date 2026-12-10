@@ -8,6 +8,7 @@ import {
   type ActivityRow, type ActivitySummary, type DayRange,
 } from './activity.util.js';
 import { scopeSql, scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
+import { lookupArea } from './activity.geo.js';
 
 /** one event as the storefront tracker sends it */
 export interface TrackEventInput {
@@ -64,6 +65,23 @@ export interface RangeQuery {
 }
 
 const n0 = (v: unknown) => Number(v) || 0;
+
+/** Visitors list filters (see people()) */
+export interface PeopleQuery extends RangeQuery {
+  segment?: string;
+  intent?: string;
+  /** vdp | call | whatsapp | contact | directions | lead | browse */
+  event?: string;
+  /** linked | anonymous */
+  lead?: string;
+  /** "unknown" | "US" | "US|Texas" | "US|Texas|Dallas" */
+  area?: string;
+  /** old name of area (country code only) */
+  country?: string;
+  q?: string;
+  page?: string;
+  pageSize?: string;
+}
 
 const ROW_SELECT = {
   eventType: true, vehicleId: true, vehicleTitle: true, pagePath: true, scrollDepth: true, durationSec: true, deviceType: true, city: true, region: true, createdAt: true,
@@ -187,9 +205,21 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     // a visitor who already sent an inquiry: new activity belongs to that lead straight away
     const lead = await this.prisma.lead.findFirst({ where: { tenantId, visitorId }, orderBy: { createdAt: 'desc' }, select: { id: true } });
     const device = deviceOf(ua);
-    const city = clean(m.city, 80) || null;
-    const region = clean(m.region, 80) || null;
-    const country = cleanCountry(m.country);
+    // area: the proxy's headers first (Cloudflare / Vercel / GeoIP2), else the offline IP lookup (the IP is not stored)
+    let city = clean(m.city, 80) || null;
+    let region = clean(m.region, 80) || null;
+    let headerCountry = cleanCountry(m.country);
+    if (!city || !headerCountry) {
+      const g = lookupArea(m.ip);
+      if (g && (!headerCountry || headerCountry === g.country)) {
+        headerCountry ||= g.country;
+        if (!city) {
+          city = clean(g.city, 80) || null;
+          region = region || clean(g.region, 80) || null;
+        }
+      }
+    }
+    const country = headerCountry;
     const [withDetail, withCountry] = await Promise.all([events.some((e) => e.detail) ? this.hasDetail() : false, country ? this.hasColumn('country') : false]);
     const data: Prisma.VisitorActivityCreateManyInput[] = events.map((e) => {
       const v = e.vehicleId ? byRef.get(e.vehicleId) : undefined;
@@ -406,7 +436,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
    * One row per visitor (dealership + visitor id) active in the period ("vis"), with its actions in the period and
    * its whole history up to the end of the period: a visitor is a REPEAT visitor once it has 2+ visits
    * (a visit ends after 30 minutes without activity), also when the first visit was before the period.
-   * High intent = a call / WhatsApp click, an inquiry, a known lead, or 3+ vehicle page views.
+   * linked = matched to an inquiry (events linked to a lead, or a lead carrying this visitor id).
+   * High intent = a call / WhatsApp click, an inquiry, a linked lead, or 3+ vehicle page views.
    */
   private visitorCte(r: DayRange, cond: Prisma.Sql, cc: Prisma.Sql): Prisma.Sql {
     return Prisma.sql`
@@ -443,10 +474,13 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         GROUP BY s."tenantId", s."visitorId"
       ),
       vis AS (
-        SELECT i.*, h.sessions, h."firstSeen", (h.sessions >= 2) AS repeat,
-          (i.calls + i.whatsapp + i.inquiries > 0 OR i."leadId" IS NOT NULL OR i.vdp >= 3) AS "highIntent"
-        FROM inr i
-        JOIN hist h ON h."tenantId" = i."tenantId" AND h."visitorId" = i."visitorId"
+        SELECT x.*, (x.calls + x.whatsapp + x.inquiries > 0 OR x.linked OR x.vdp >= 3) AS "highIntent"
+        FROM (
+          SELECT i.*, h.sessions, h."firstSeen", (h.sessions >= 2) AS repeat,
+            (i."leadId" IS NOT NULL OR EXISTS (SELECT 1 FROM "Lead" l WHERE l."tenantId" = i."tenantId" AND l."visitorId" = i."visitorId")) AS linked
+          FROM inr i
+          JOIN hist h ON h."tenantId" = i."tenantId" AND h."visitorId" = i."visitorId"
+        ) x
       )`;
   }
 
@@ -495,11 +529,12 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         GROUP BY a."tenantId", a."vehicleId"
         ORDER BY views DESC, visitors DESC
         LIMIT 5`,
-      this.prisma.$queryRaw<{ tenantId: string; country: string; repeat: boolean; highIntent: boolean; n: number; vdp: number }[]>`
+      this.prisma.$queryRaw<{ tenantId: string; country: string; region: string; city: string; repeat: boolean; highIntent: boolean; linked: boolean; n: number; vdp: number }[]>`
         WITH ${cte}
-        SELECT v."tenantId", COALESCE(v.country, '') AS country, v.repeat, v."highIntent", COUNT(*)::int AS n, SUM(v.vdp)::int AS vdp
+        SELECT v."tenantId", COALESCE(v.country, '') AS country, COALESCE(v.region, '') AS region, COALESCE(v.city, '') AS city,
+          v.repeat, v."highIntent", v.linked, COUNT(*)::int AS n, SUM(v.vdp)::int AS vdp
         FROM vis v
-        GROUP BY 1, 2, 3, 4`,
+        GROUP BY 1, 2, 3, 4, 5, 6, 7`,
       this.prisma.$queryRaw<{ tenantId: string; vehicleId: string; title: string | null; visitors: number; views: number }[]>`
         WITH ${cte}
         SELECT a."tenantId", a."vehicleId", MAX(a."vehicleTitle") AS title, COUNT(DISTINCT a."visitorId")::int AS visitors, COUNT(*)::int AS views
@@ -523,22 +558,42 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const pct = (a: number, b: number) => (b ? Math.round((a / b) * 1000) / 10 : 0);
 
     // repeat / new / high intent and countries, from the per-visitor groups
-    let repeat = 0, highIntent = 0, seg = 0;
+    let repeat = 0, highIntent = 0, linked = 0, seg = 0;
     const repeatByDealer = new Map<string, number>();
-    const byCountry = new Map<string, { visitors: number; vdp: number }>();
+    // country → region → city (a visitor counts once, at its latest area)
+    type Node = { visitors: number; vdp: number; kids: Map<string, Node> };
+    const tree = new Map<string, Node>();
+    const node = (m: Map<string, Node>, k: string) => m.get(k) || m.set(k, { visitors: 0, vdp: 0, kids: new Map() }).get(k)!;
     for (const g of segments) {
       const n = n0(g.n);
+      const vdp = n0(g.vdp);
       seg += n;
       if (g.repeat) {
         repeat += n;
         repeatByDealer.set(g.tenantId, (repeatByDealer.get(g.tenantId) || 0) + n);
       }
       if (g.highIntent) highIntent += n;
-      const c = byCountry.get(g.country) || { visitors: 0, vdp: 0 };
-      c.visitors += n;
-      c.vdp += n0(g.vdp);
-      byCountry.set(g.country, c);
+      if (g.linked) linked += n;
+      for (const x of [node(tree, g.country), node(node(tree, g.country).kids, g.region), node(node(node(tree, g.country).kids, g.region).kids, g.city)]) {
+        x.visitors += n;
+        x.vdp += vdp;
+      }
     }
+    const byVisitors = <T extends { visitors: number }>(a: T, b: T) => b.visitors - a.visitors;
+    const areaTree = [...tree]
+      .map(([code, c]) => ({
+        code,
+        visitors: c.visitors,
+        vdpViews: c.vdp,
+        pct: pct(c.visitors, seg),
+        regions: [...c.kids]
+          .map(([name, r]) => ({ name, visitors: r.visitors, vdpViews: r.vdp, cities: [...r.kids].map(([city, x]) => ({ name: city, visitors: x.visitors, vdpViews: x.vdp })).sort(byVisitors) }))
+          .sort(byVisitors),
+      }))
+      .sort(byVisitors);
+    const cities = areaTree
+      .flatMap((c) => c.regions.flatMap((r) => r.cities.map((x) => ({ country: c.code, region: r.name, city: x.name, visitors: x.visitors, vdpViews: x.vdpViews, pct: pct(x.visitors, seg) }))))
+      .sort(byVisitors);
 
     const seen = new Set(perDealer.map((d) => d.tenantId));
     const dealers = [
@@ -568,6 +623,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         newVisitors: Math.max(0, seg - repeat),
         repeatPct: pct(repeat, seg),
         highIntent,
+        linkedVisitors: linked,
         vdpViews: tot.vdp,
         whatsappClicks: tot.whatsapp,
         callClicks: tot.calls,
@@ -584,12 +640,12 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         topVehicles: repeatVehicles.map(withName),
         dealers: [...repeatByDealer].map(([id, n]) => ({ tenantId: id, name: names.get(id) || id, visitors: n })).sort((a, b) => b.visitors - a.visitors),
       },
-      countries: {
-        /** false until the country column exists / proxies send a country header */
-        tracked: [...byCountry.keys()].some((k) => !!k),
-        items: [...byCountry]
-          .map(([code, c]) => ({ code, visitors: c.visitors, vdpViews: c.vdp, pct: pct(c.visitors, seg) }))
-          .sort((a, b) => b.visitors - a.visitors),
+      areas: {
+        /** false until locations come in (country column + proxy headers or the IP lookup) */
+        tracked: areaTree.some((c) => !!c.code),
+        countries: areaTree,
+        /** every city / region / country combination, most visitors first */
+        cities,
       },
       dealerships: tenants.map((x) => ({ id: x.id, name: x.name })),
     };
@@ -601,7 +657,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
    * Filters: segment=all|repeat|new, intent=high, country=US|unknown, q= (vehicle, VIN, stock #, visitor id, lead name /
    * phone / email, city), page / pageSize. counts = the pill numbers for the period + dealership.
    */
-  async people(q: RangeQuery & { segment?: string; intent?: string; country?: string; q?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
+  async people(q: PeopleQuery, scope: DealerScopeList = null) {
     const r = this.range(q);
     const tenantId = clean(q.tenantId, 40);
     const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
@@ -613,8 +669,31 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     if (q.segment === 'repeat') f.push(Prisma.sql`v.repeat`);
     if (q.segment === 'new') f.push(Prisma.sql`NOT v.repeat`);
     if (q.intent === 'high') f.push(Prisma.sql`v."highIntent"`);
-    if (q.country === 'unknown') f.push(Prisma.sql`v.country IS NULL`);
-    else if (cleanCountry(q.country)) f.push(Prisma.sql`v.country = ${cleanCountry(q.country)}`);
+    // area: "unknown" | "US" | "US|Texas" | "US|Texas|Dallas" (empty parts = unknown region / city)
+    const area = String(q.area ?? q.country ?? '');
+    if (area === 'unknown') f.push(Prisma.sql`v.country IS NULL`);
+    else if (area) {
+      const [cRaw, rRaw, cityRaw] = area.split('|');
+      const c = cleanCountry(cRaw);
+      if (c) {
+        f.push(Prisma.sql`v.country = ${c}`);
+        if (rRaw !== undefined) f.push(Prisma.sql`COALESCE(v.region, '') = ${clean(rRaw, 80)}`);
+        if (cityRaw !== undefined) f.push(Prisma.sql`COALESCE(v.city, '') = ${clean(cityRaw, 80)}`);
+      }
+    }
+    // what they did in the period
+    const ev: Record<string, Prisma.Sql> = {
+      vdp: Prisma.sql`v.vdp > 0`,
+      call: Prisma.sql`v.calls > 0`,
+      whatsapp: Prisma.sql`v.whatsapp > 0`,
+      contact: Prisma.sql`v.calls + v.whatsapp > 0`,
+      directions: Prisma.sql`v.directions > 0`,
+      lead: Prisma.sql`v.forms + v.inquiries > 0`,
+      browse: Prisma.sql`v.vdp + v.calls + v.whatsapp + v.directions + v.forms + v.inquiries = 0`,
+    };
+    if (q.event && ev[q.event]) f.push(ev[q.event]);
+    if (q.lead === 'linked') f.push(Prisma.sql`v.linked`);
+    if (q.lead === 'anonymous') f.push(Prisma.sql`NOT v.linked`);
     const term = clean(q.q, 80);
     if (term) {
       const like = `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
@@ -639,7 +718,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     type Row = {
       tenantId: string; visitorId: string; events: number; lastSeen: Date; firstSeen: Date; vdp: number; vehicles: number; calls: number; whatsapp: number;
       directions: number; forms: number; inquiries: number; country: string | null; city: string | null; region: string | null; deviceType: string | null;
-      leadId: string | null; sessions: number; repeat: boolean; highIntent: boolean; total: number;
+      leadId: string | null; sessions: number; repeat: boolean; linked: boolean; highIntent: boolean; total: number;
     };
     const [rows, counts] = await Promise.all([
       this.prisma.$queryRaw<Row[]>`
@@ -649,16 +728,17 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         ${where}
         ORDER BY v."lastSeen" DESC, v."visitorId"
         LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`,
-      this.prisma.$queryRaw<{ all: number; repeat: number; highIntent: number }[]>`
+      this.prisma.$queryRaw<{ all: number; repeat: number; highIntent: number; linked: number }[]>`
         WITH ${cte}
-        SELECT COUNT(*)::int AS "all", COUNT(*) FILTER (WHERE v.repeat)::int AS repeat, COUNT(*) FILTER (WHERE v."highIntent")::int AS "highIntent"
+        SELECT COUNT(*)::int AS "all", COUNT(*) FILTER (WHERE v.repeat)::int AS repeat, COUNT(*) FILTER (WHERE v."highIntent")::int AS "highIntent",
+          COUNT(*) FILTER (WHERE v.linked)::int AS linked
         FROM vis v`,
     ]);
 
-    const c = counts[0] || { all: 0, repeat: 0, highIntent: 0 };
+    const c = counts[0] || { all: 0, repeat: 0, highIntent: 0, linked: 0 };
     const base = {
       range: { key: r.key, from: r.fromYmd, to: r.toYmd, days: r.days, timeZone: r.timeZone },
-      counts: { all: c.all, repeat: c.repeat, new: c.all - c.repeat, highIntent: c.highIntent },
+      counts: { all: c.all, repeat: c.repeat, new: c.all - c.repeat, highIntent: c.highIntent, linked: c.linked, anonymous: c.all - c.linked },
       page,
       pageSize,
     };
@@ -719,6 +799,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
           lastSeen: x.lastSeen,
           sessions: x.sessions,
           repeat: x.repeat,
+          linked: x.linked || !!l,
           highIntent: x.highIntent,
           events: x.events,
           vdpViews: x.vdp,
@@ -774,7 +855,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const t = this.tenantCond(tenantId, scope);
     const lw: Prisma.LeadWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
 
-    const [rows, leads, tenants, people] = await Promise.all([
+    const cc = await this.countryExpr();
+    const [rows, leads, tenants, people, areaRows] = await Promise.all([
       this.prisma.$queryRaw<{ tenantId: string; vehicleId: string; title: string | null; views: number; visitors: number; calls: number; whatsapp: number; directions: number; inquiries: number; repeatViewers: number; lastViewed: Date }[]>`
         WITH ev AS (
           SELECT a."tenantId", a."vehicleId", a."visitorId", a."eventType", a."vehicleTitle", a."createdAt"
@@ -811,7 +893,19 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         SELECT COUNT(DISTINCT (a."tenantId", a."visitorId"))::int AS n
         FROM "VisitorActivity" a
         WHERE a."eventType" = 'VIEW_VDP' AND a."vehicleId" IS NOT NULL AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}`,
+      // where each vehicle's viewers are (area of the view)
+      this.prisma.$queryRaw<{ tenantId: string; vehicleId: string; country: string; region: string; city: string; visitors: number }[]>`
+        SELECT a."tenantId", a."vehicleId", COALESCE(${cc}, '') AS country, COALESCE(a."region", '') AS region, COALESCE(a."city", '') AS city,
+          COUNT(DISTINCT a."visitorId")::int AS visitors
+        FROM "VisitorActivity" a
+        WHERE a."eventType" = 'VIEW_VDP' AND a."vehicleId" IS NOT NULL AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}
+        GROUP BY 1, 2, 3, 4, 5`,
     ]);
+    const areasOf = new Map<string, { country: string; region: string; city: string; visitors: number }[]>();
+    for (const a of areaRows) {
+      const k = `${a.tenantId}|${a.vehicleId}`;
+      (areasOf.get(k) || areasOf.set(k, []).get(k)!).push(a);
+    }
 
     const ids = [...new Set(rows.map((x) => x.vehicleId))];
     const vehicles = ids.length
@@ -852,6 +946,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         directions: x.directions,
         leads,
         lastViewed: x.lastViewed,
+        ...topArea(areasOf.get(`${x.tenantId}|${x.vehicleId}`) || []),
         points: demandPoints({ ...x, leads }),
         demand: 0,
       };
@@ -871,10 +966,52 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * GET /platform/visitors/vehicle-areas?tenantId=&vehicleId= (+ range) — every city / state / country this vehicle was
+   * viewed from: views, unique visitors, call / WhatsApp / directions clicks and inquiries per area (area of each event).
+   */
+  async vehicleAreas(q: RangeQuery & { vehicleId?: string }, scope: DealerScopeList = null) {
+    const r = this.range(q);
+    const tenantId = clean(q.tenantId, 40);
+    const vehicleId = clean(q.vehicleId, 120);
+    if (!tenantId || !vehicleId || (scope !== null && !scope.includes(tenantId))) throw new NotFoundException('Vehicle not found');
+    const cc = await this.countryExpr();
+    const rows = await this.prisma.$queryRaw<{ country: string; region: string; city: string; views: number; visitors: number; calls: number; whatsapp: number; directions: number; leads: number }[]>`
+      SELECT COALESCE(${cc}, '') AS country, COALESCE(a."region", '') AS region, COALESCE(a."city", '') AS city,
+        COUNT(*) FILTER (WHERE a."eventType" = 'VIEW_VDP')::int AS views,
+        COUNT(DISTINCT a."visitorId") FILTER (WHERE a."eventType" = 'VIEW_VDP')::int AS visitors,
+        COUNT(*) FILTER (WHERE a."eventType" = 'CALL_CLICK')::int AS calls,
+        COUNT(*) FILTER (WHERE a."eventType" = 'WHATSAPP_CLICK')::int AS whatsapp,
+        COUNT(*) FILTER (WHERE a."eventType" = 'GET_DIRECTIONS')::int AS directions,
+        COUNT(*) FILTER (WHERE a."eventType" = 'LEAD_SUBMITTED')::int AS leads
+      FROM "VisitorActivity" a
+      WHERE a."tenantId" = ${tenantId} AND a."vehicleId" = ${vehicleId} AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to}
+      GROUP BY 1, 2, 3
+      ORDER BY visitors DESC, views DESC`;
+    const total = rows.reduce((a, x) => a + x.visitors, 0);
+    return {
+      range: { key: r.key, from: r.fromYmd, to: r.toYmd, days: r.days, timeZone: r.timeZone },
+      tenantId,
+      vehicleId,
+      items: rows.map((x) => ({ ...x, pct: total ? Math.round((x.visitors / total) * 1000) / 10 : 0 })),
+    };
+  }
+
   /** today's calendar day in the Visitor Intelligence time zone (for the admin's date pickers) */
   todayInfo() {
     return { today: ymdIn(TZ), timeZone: TZ };
   }
+}
+
+/** a vehicle's main area (most visitors; a known one before "unknown") and how many other known areas there are */
+function topArea(list: { country: string; region: string; city: string; visitors: number }[]) {
+  const known = list.filter((a) => a.country).sort((a, b) => b.visitors - a.visitors);
+  const top = known[0] || null;
+  return {
+    topArea: top ? { country: top.country, region: top.region, city: top.city, visitors: top.visitors } : null,
+    areaCount: known.length,
+    unknownVisitors: list.filter((a) => !a.country).reduce((n, a) => n + a.visitors, 0),
+  };
 }
 
 /** "https://site.com/inventory/x?y" → "/inventory/x?y" */

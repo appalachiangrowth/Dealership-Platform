@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
-import { ActivityService, type RangeQuery, type TrackInput } from './activity.service.js';
+import { ActivityService, type PeopleQuery, type RangeQuery, type TrackInput } from './activity.service.js';
 import { ClientIp, CurrentUser, DealerScope, Perms, PlatformOnly, Public, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import { scopeOf } from '../common/dealer-scope.js';
 import type { AuthUser } from '../common/auth.types.js';
@@ -70,9 +70,12 @@ export class ActivityPlatformController {
     return this.activity.overview(q, scopeOf(u));
   }
 
-  /** each visitor of the period once: ?segment=all|repeat|new &intent=high &country= &q= &page= &pageSize= (+ range) */
+  /**
+   * each visitor of the period once: ?segment=all|repeat|new &intent=high &event=vdp|call|whatsapp|contact|directions|lead|browse
+   * &lead=linked|anonymous &area=US|US|Texas|US|Texas|Dallas|unknown &q= &page= &pageSize= (+ range)
+   */
   @Get('people')
-  people(@Query() q: RangeQuery & { segment?: string; intent?: string; country?: string; q?: string; page?: string; pageSize?: string }, @CurrentUser() u: AuthUser) {
+  people(@Query() q: PeopleQuery, @CurrentUser() u: AuthUser) {
     return this.activity.people(q, scopeOf(u));
   }
 
@@ -80,6 +83,12 @@ export class ActivityPlatformController {
   @Get('journey')
   journey(@Query() q: { tenantId?: string; visitorId?: string }, @CurrentUser() u: AuthUser) {
     return this.activity.journey(q, scopeOf(u));
+  }
+
+  /** where one vehicle's viewers are: ?tenantId=&vehicleId= (+ range) */
+  @Get('vehicle-areas')
+  vehicleAreas(@Query() q: RangeQuery & { vehicleId?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.vehicleAreas(q, scopeOf(u));
   }
 
   /** vehicle demand: ?tenantId= &q= &limit= (+ range) */

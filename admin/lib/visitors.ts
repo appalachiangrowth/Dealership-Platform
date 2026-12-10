@@ -80,3 +80,43 @@ export const shortVisitor = (id: string) => id.replace(/^vis_/, '').slice(0, 6).
 
 export const duration = (sec: number) =>
   sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+
+/** "Dallas, TX, US" · "Punjab, PK" · "US" · "Unknown area" */
+export function areaLabel(a?: { city?: string | null; region?: string | null; country?: string | null } | null, withCountry = true): string {
+  if (!a) return 'Unknown area';
+  const city = (a.city || '').trim();
+  const region = (a.region || '').trim();
+  const parts = [city, region && region !== city ? region : '', withCountry ? a.country || '' : ''].filter(Boolean);
+  return parts.length ? parts.join(', ') : a.country ? countryName(a.country) : 'Unknown area';
+}
+
+/** area filter value: "US" · "US|TX" · "US|TX|Dallas" · "unknown" */
+export const areaValue = (country: string, region?: string, city?: string) =>
+  !country ? 'unknown' : region === undefined ? country : city === undefined ? `${country}|${region}` : `${country}|${region}|${city}`;
+
+/** human label of an area filter value */
+export function areaValueLabel(v: string): string {
+  if (!v) return 'All areas';
+  if (v === 'unknown') return 'Unknown area';
+  const [country, region, city] = v.split('|');
+  if (city !== undefined) return areaLabel({ city: city || '(no city)', region, country });
+  if (region !== undefined) return areaLabel({ region: region || '(no state)', country });
+  return countryName(country);
+}
+
+export const EVENT_FILTERS: [string, string][] = [
+  ['', 'All events'],
+  ['vdp', 'Vehicle views (VDP)'],
+  ['call', 'Call clicks'],
+  ['whatsapp', 'WhatsApp clicks'],
+  ['contact', 'Call or WhatsApp clicks'],
+  ['directions', 'Directions clicks'],
+  ['lead', 'Form / lead submissions'],
+  ['browse', 'Page browse only'],
+];
+
+export const LEAD_FILTERS: [string, string][] = [
+  ['', 'All visitors'],
+  ['linked', 'Leads linked only'],
+  ['anonymous', 'Anonymous visitors only'],
+];

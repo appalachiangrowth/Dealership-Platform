@@ -21,7 +21,8 @@ export async function POST(req: Request) {
     return new Response(null, { status: 204 });
   }
   const h = req.headers;
-  const fwd = (h.get('x-forwarded-for') || '').split(',')[0].trim();
+  // the visitor's own IP (for the backend's area lookup when no location header is present; it is not stored)
+  const fwd = (h.get('cf-connecting-ip') || h.get('x-real-ip') || h.get('x-forwarded-for') || '').split(',')[0].trim();
   const city = h.get('cf-ipcity') || h.get('x-vercel-ip-city') || h.get('x-geoip-city') || '';
   const region = h.get('cf-region') || h.get('x-vercel-ip-country-region') || h.get('x-geoip-region') || '';
   const country = h.get('cf-ipcountry') || h.get('x-vercel-ip-country') || h.get('x-geoip-country') || '';
