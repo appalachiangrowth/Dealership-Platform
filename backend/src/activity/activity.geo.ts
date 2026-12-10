@@ -5,6 +5,7 @@
  * and the area stays whatever the headers gave. The IP itself is never stored.
  */
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { Logger } from '@nestjs/common';
 
 export interface GeoArea {
@@ -18,16 +19,44 @@ type GeoipLite = { lookup(ip: string): { country?: string; region?: string; city
 const log = new Logger('VisitorGeo');
 let lib: GeoipLite | null | undefined;
 
+/**
+ * The require() to load geoip-lite with. CommonJS build: the normal require. ES-module build (this backend today:
+ * "type": "module"), where require does not exist: createRequire from the running entry file (dist/main.js) or, failing
+ * that, the working directory — both resolve backend/node_modules. No import.meta, so this compiles for either target.
+ */
+function requireFns(): NodeJS.Require[] {
+  if (typeof require === 'function') return [require];
+  const bases = [process.argv[1], join(process.cwd(), 'package.json')].filter((x): x is string => !!x);
+  const out: NodeJS.Require[] = [];
+  for (const b of bases) {
+    try {
+      out.push(createRequire(b));
+    } catch {
+      /* not a usable path */
+    }
+  }
+  return out;
+}
+
 function load(): GeoipLite | null {
   if (lib !== undefined) return lib;
   if (process.env.VISITOR_GEOIP === 'off') return (lib = null);
-  try {
-    lib = createRequire(import.meta.url)('geoip-lite') as GeoipLite;
-    log.log('IP location lookup ready (geoip-lite)');
-  } catch {
-    lib = null;
-    log.warn('IP location lookup off: run `npm i geoip-lite` in backend/ so visitors without proxy location headers get a city / state / country');
+  let lastError = '';
+  for (const req of requireFns()) {
+    try {
+      const mod = req('geoip-lite') as GeoipLite & { default?: GeoipLite };
+      const g = typeof mod?.lookup === 'function' ? mod : mod?.default;
+      if (g && typeof g.lookup === 'function') {
+        log.log('IP location lookup ready (geoip-lite)');
+        return (lib = g);
+      }
+      lastError = 'geoip-lite has no lookup()';
+    } catch (e) {
+      lastError = (e as Error).message;
+    }
   }
+  lib = null;
+  log.warn(`IP location lookup off (${lastError || 'no module loader'}). Run \`npm i geoip-lite\` in backend/ so visitors without proxy location headers get a city / state / country.`);
   return lib;
 }
 
