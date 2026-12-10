@@ -3,7 +3,11 @@
  */
 
 /** events the storefront tracker may send */
-export const CLIENT_EVENTS = ['PAGE_VIEW', 'VIEW_VDP', 'SCROLL_DEPTH', 'TIME_SPENT', 'WHATSAPP_CLICK', 'CALL_CLICK', 'FORM_START', 'GET_DIRECTIONS'] as const;
+export const CLIENT_EVENTS = [
+  'PAGE_VIEW', 'VIEW_VDP', 'SCROLL_DEPTH', 'TIME_SPENT', 'WHATSAPP_CLICK', 'CALL_CLICK', 'FORM_START', 'GET_DIRECTIONS',
+  // granular actions (detail = what was clicked / searched / filtered / submitted)
+  'CLICK', 'EMAIL_CLICK', 'PHOTO_VIEW', 'SEARCH', 'FILTER', 'FORM_SUBMIT',
+] as const;
 /** every event type (LEAD_SUBMITTED is only written by the server, when an inquiry is saved) */
 export const EVENT_TYPES = [...CLIENT_EVENTS, 'LEAD_SUBMITTED'] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
@@ -14,6 +18,7 @@ export type EventType = (typeof EVENT_TYPES)[number];
  */
 export const EVENT_GROUPS: Record<string, EventType[]> = {
   CONTACT_CLICKS: ['WHATSAPP_CLICK', 'CALL_CLICK'],
+  CLICKS: ['CLICK', 'CALL_CLICK', 'WHATSAPP_CLICK', 'EMAIL_CLICK', 'GET_DIRECTIONS', 'PHOTO_VIEW'],
   LEAD_FORMS: ['FORM_START', 'LEAD_SUBMITTED'],
 };
 export function parseEventTypes(v: unknown): EventType[] {
@@ -58,6 +63,8 @@ export interface ActivityRow {
   pagePath?: string | null;
   scrollDepth: number | null;
   durationSec: number | null;
+  /** clicked element, search text, filter, directions destination … (VisitorActivity.detail) */
+  detail?: string | null;
   deviceType?: string | null;
   city?: string | null;
   region?: string | null;
@@ -230,6 +237,19 @@ export function timeline(rows: ActivityRow[]): TimelineItem[] {
       case 'GET_DIRECTIONS':
         out.push(item(`Got directions to the dealership${r.vehicleTitle ? ` (while viewing ${r.vehicleTitle})` : ''}`));
         break;
+      case 'EMAIL_CLICK':
+        out.push(item('Clicked to email'));
+        break;
+      case 'FORM_SUBMIT':
+        out.push(item('Sent a form'));
+        break;
+      case 'SEARCH':
+        out.push(item(`Searched${r.detail ? ` “${r.detail}”` : ''}`));
+        break;
+      case 'FILTER':
+        out.push(item(`Filtered the inventory${r.detail ? `: ${r.detail}` : ''}`));
+        break;
+      // CLICK / PHOTO_VIEW: only in the full event log (Platform Admin › visitor), the lead journey stays short
       case 'LEAD_SUBMITTED':
         out.push(item(`Submitted an inquiry${r.vehicleTitle ? ` about ${r.vehicleTitle}` : ''}`));
         break;
@@ -341,3 +361,47 @@ export function dayRange(q: { range?: string; days?: string; from?: string; to?:
  */
 export const demandPoints = (v: { views: number; visitors: number; repeatViewers: number; calls: number; whatsapp: number; directions: number; leads: number }) =>
   v.views + v.visitors * 3 + v.repeatViewers * 6 + (v.calls + v.whatsapp) * 10 + v.directions * 5 + v.leads * 20;
+
+/* ───────────────────────── device / browser / OS (Platform Admin › visitor) ───────────────────────── */
+
+/** "Chrome 131" · "Safari 17" · "Edge 131" · "Firefox 133" · "Samsung Internet 26" … ('' if unknown) */
+export function browserOf(ua: string): string {
+  const u = ua || '';
+  const v = (re: RegExp) => (u.match(re)?.[1] || '').split('.')[0];
+  if (/FBAN|FBAV|FB_IAB/.test(u)) return 'Facebook app';
+  if (/Instagram/.test(u)) return 'Instagram app';
+  if (/SamsungBrowser\/([\d.]+)/.test(u)) return `Samsung Internet ${v(/SamsungBrowser\/([\d.]+)/)}`;
+  if (/Edg(?:A|iOS)?\/([\d.]+)/.test(u)) return `Edge ${v(/Edg(?:A|iOS)?\/([\d.]+)/)}`;
+  if (/OPR\/([\d.]+)/.test(u)) return `Opera ${v(/OPR\/([\d.]+)/)}`;
+  if (/Firefox\/([\d.]+)|FxiOS\/([\d.]+)/.test(u)) return `Firefox ${v(/(?:Firefox|FxiOS)\/([\d.]+)/)}`;
+  if (/CriOS\/([\d.]+)|Chrome\/([\d.]+)/.test(u)) return `Chrome ${v(/(?:CriOS|Chrome)\/([\d.]+)/)}`;
+  if (/Version\/([\d.]+).*Safari/.test(u)) return `Safari ${v(/Version\/([\d.]+)/)}`;
+  return '';
+}
+
+/** "Windows 10/11" · "macOS 14" · "iOS 17.2" · "Android 14" · "Linux" … ('' if unknown) */
+export function osOf(ua: string): string {
+  const u = ua || '';
+  if (/Windows NT 10/.test(u)) return 'Windows 10/11';
+  const win = u.match(/Windows NT ([\d.]+)/);
+  if (win) return `Windows ${({ '6.3': '8.1', '6.2': '8', '6.1': '7' } as Record<string, string>)[win[1]] || win[1]}`;
+  const ios = u.match(/(?:iPhone|iPad|iPod).*? OS (\d+)[_.](\d+)/);
+  if (ios) return `iOS ${ios[1]}.${ios[2]}`;
+  const and = u.match(/Android (\d+(?:\.\d+)?)/);
+  if (and) return `Android ${and[1]}`;
+  const mac = u.match(/Mac OS X (\d+)[_.](\d+)/);
+  if (mac) return `macOS ${mac[1] === '10' ? `10.${mac[2]}` : mac[1]}`;
+  if (/CrOS/.test(u)) return 'ChromeOS';
+  if (/Linux/.test(u)) return 'Linux';
+  return '';
+}
+
+/** "iPhone" · "iPad" · "Samsung SM-S918B" · "Pixel 8" … for a phone / tablet ('' for computers / unknown) */
+export function deviceModelOf(ua: string): string {
+  const u = ua || '';
+  if (/iPhone/.test(u)) return 'iPhone';
+  if (/iPad/.test(u)) return 'iPad';
+  const m = u.match(/Android [\d.]+; (?:[a-z]{2}-[a-z]{2}; )?([^;)]+?)(?: Build|\))/i);
+  if (m && !/^(K|wv|Mobile)$/i.test(m[1].trim())) return m[1].trim().replace(/^SM-/, 'Samsung SM-').slice(0, 40);
+  return '';
+}

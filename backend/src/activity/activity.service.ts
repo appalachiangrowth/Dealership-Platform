@@ -4,7 +4,7 @@ import { TenantsService } from '../tenants/tenants.service.js';
 import { clean, rateLimit } from '../common/util.js';
 import { Prisma } from '../generated/prisma/client.js';
 import {
-  CLIENT_EVENTS, clampInt, cleanCountry, dayRange, demandPoints, parseEventTypes, cleanVisitorId, deviceOf, isBot, summarize, timeline, validTimeZone, ymdIn,
+  CLIENT_EVENTS, SESSION_GAP_MS, browserOf, clampInt, cleanCountry, dayRange, demandPoints, deviceModelOf, osOf, parseEventTypes, cleanVisitorId, deviceOf, isBot, summarize, timeline, validTimeZone, ymdIn,
   type ActivityRow, type ActivitySummary, type DayRange,
 } from './activity.util.js';
 import { scopeSql, scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
@@ -20,8 +20,10 @@ export interface TrackEventInput {
   path?: string;
   scrollDepth?: number;
   durationSec?: number;
-  /** GET_DIRECTIONS: map app + destination, e.g. "Google Maps · 123 Main St" */
+  /** GET_DIRECTIONS: map app + destination, e.g. "Google Maps · 123 Main St"; CLICK: what was clicked; SEARCH / FILTER … */
   detail?: string;
+  /** when it happened in the visitor's browser (ms since 1970): events are sent in batches every ~9 s */
+  ts?: number;
 }
 
 export interface TrackInput extends TrackEventInput {
@@ -184,6 +186,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         scrollDepth: clampInt(e?.scrollDepth, 0, 100),
         durationSec: clampInt(e?.durationSec, 0, 6 * 3600),
         detail: clean(e?.detail, 200) || null,
+        ts: Number(e?.ts) || 0,
       }))
       .filter((e) => allowed.has(e.eventType));
     if (!events.length) return { ok: true, stored: 0 };
@@ -221,9 +224,14 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     }
     const country = headerCountry;
     const [withDetail, withCountry] = await Promise.all([events.some((e) => e.detail) ? this.hasDetail() : false, country ? this.hasColumn('country') : false]);
-    const data: Prisma.VisitorActivityCreateManyInput[] = events.map((e) => {
+    // the moment of each event: the browser's time (batches arrive every ~9 s), never in the future or over 2 hours
+    // back (a wrong phone clock); without it the arrival time + 1 ms per event, so the order is always kept
+    const now = Date.now();
+    const data: Prisma.VisitorActivityCreateManyInput[] = events.map((e, i) => {
       const v = e.vehicleId ? byRef.get(e.vehicleId) : undefined;
+      const at = e.ts > now - 2 * 3600_000 && e.ts < now + 60_000 ? Math.min(e.ts, now) : now - (events.length - 1 - i);
       return {
+        createdAt: new Date(at),
         tenantId, visitorId, leadId: lead?.id ?? null, eventType: e.eventType,
         vehicleId: v?.id ?? e.vehicleId, vehicleTitle: v?.title || e.vehicleTitle,
         pagePath: e.pagePath, scrollDepth: e.scrollDepth, durationSec: e.durationSec,
@@ -819,18 +827,32 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  /** GET /platform/visitors/journey?tenantId=&visitorId= — one visitor's whole journey (all visits, newest last) */
+  /**
+   * GET /platform/visitors/journey?tenantId=&visitorId= — one visitor's COMPLETE record for the Platform Admin popup:
+   *  · events: every recorded event, oldest first, nothing merged or left out (page views, vehicle views, scroll depth,
+   *    time spent, every click with what was clicked, photo views, searches, filters, forms, calls, WhatsApp, e-mail,
+   *    directions, the inquiry), each with its visit number (a visit ends after 30 minutes without activity)
+   *  · profile: device, browser, OS, phone model, referrer (where the first visit came from), area, first / last seen
+   *  · summary (counts, intent score) and the short timeline the dealer portal also uses
+   * The visitor's IP address is never stored, so it is not shown.
+   */
   async journey(q: { tenantId?: string; visitorId?: string }, scope: DealerScopeList = null) {
     const tenantId = clean(q.tenantId, 40);
     const visitorId = cleanVisitorId(q.visitorId);
     if (!tenantId || !visitorId || (scope !== null && !scope.includes(tenantId))) throw new NotFoundException('Visitor not found');
-    const withCountry = await this.hasColumn('country');
-    const rows = await this.prisma.visitorActivity.findMany({
+    const [withCountry, withDetail] = await Promise.all([this.hasColumn('country'), this.hasColumn('detail')]);
+    type Row = ActivityRow & { id: string; leadId: string | null; userAgent: string | null; country?: string | null };
+    // the newest 5000 events, oldest first (a visitor almost never has more)
+    const rows = ((await this.prisma.visitorActivity.findMany({
       where: { tenantId, visitorId },
-      orderBy: { createdAt: 'asc' },
-      take: 3000,
-      select: { ...ROW_SELECT, leadId: true, ...(withCountry ? { country: true } : {}) },
-    });
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 5000,
+      select: {
+        ...ROW_SELECT, id: true, leadId: true, userAgent: true,
+        ...(withCountry ? { country: true } : {}),
+        ...(withDetail ? { detail: true } : {}),
+      },
+    })) as Row[]).reverse();
     if (!rows.length) throw new NotFoundException('Visitor not found');
     const leadId = [...rows].reverse().find((x) => x.leadId)?.leadId || null;
     const [lead, tenant] = await Promise.all([
@@ -839,8 +861,51 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         : this.prisma.lead.findFirst({ where: { tenantId, visitorId }, orderBy: { createdAt: 'desc' }, select: { id: true, name: true, phone: true, email: true } }),
       this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } }),
     ]);
-    const country = [...rows].reverse().map((x) => (x as { country?: string | null }).country).find((x) => !!x) || null;
-    return { tenantId, dealerName: tenant?.name || tenantId, visitorId, country, lead, summary: summarize(rows), timeline: timeline(rows) };
+    const latest = <K extends keyof Row>(k: K) => [...rows].reverse().map((x) => x[k]).find((x) => x !== null && x !== undefined && x !== '') ?? null;
+    const ua = String(latest('userAgent') || '');
+    // where the visit came from: the tracker writes "Referrer: <address>" on the first page view of a page load
+    const ref = rows.find((r) => /^Referrer: /.test(String(r.detail || '')))?.detail?.slice('Referrer: '.length) || null;
+
+    let visit = 0;
+    let last = 0;
+    const events = rows.map((r) => {
+      const t = r.createdAt.getTime();
+      if (!last || t - last > SESSION_GAP_MS) visit++;
+      last = t;
+      return {
+        id: r.id, at: r.createdAt.toISOString(), visit, type: r.eventType, pagePath: r.pagePath ?? null,
+        vehicleId: r.vehicleId, vehicleTitle: r.vehicleTitle ?? null, scrollDepth: r.scrollDepth, durationSec: r.durationSec,
+        detail: r.detail ?? null, device: r.deviceType ?? null,
+      };
+    });
+    const country = (latest('country') as string | null) || null;
+    return {
+      tenantId,
+      dealerName: tenant?.name || tenantId,
+      visitorId,
+      country,
+      lead,
+      profile: {
+        device: latest('deviceType'),
+        model: deviceModelOf(ua) || null,
+        browser: browserOf(ua) || null,
+        os: osOf(ua) || null,
+        userAgent: ua || null,
+        referrer: ref,
+        city: latest('city'),
+        region: latest('region'),
+        country,
+        firstSeen: rows[0].createdAt.toISOString(),
+        lastSeen: rows[rows.length - 1].createdAt.toISOString(),
+        visits: visit,
+        events: rows.length,
+        /** 5000 = only the newest 5000 events are shown (very rare) */
+        truncated: rows.length >= 5000,
+      },
+      summary: summarize(rows),
+      timeline: timeline(rows),
+      events,
+    };
   }
 
   /**

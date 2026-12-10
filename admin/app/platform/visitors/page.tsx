@@ -9,15 +9,22 @@
  *   2. Dealership breakdown — one row per dealership, incl. call clicks
  *   3. Top viewed vehicles (→ "View more": /platform/visitors/top-vehicles) · Repeat vs new · Visitors by area
  *   4. Visitors — each visitor ONCE: search + All / Repeat / New / High intent, event type, lead status and area
- *      filters; click a visitor to see their whole journey.
+ *      filters; click a visitor to open the Visitor Activity window: full profile + every recorded event
+ *      (each click, page, scroll, photo, search, filter, form, call…) grouped by visit, with exact times.
+ *
+ * Live: the Visitors list (page 1) refreshes every 10 s, an open visitor window every 15 s and the cards every 30 s, quietly in
+ * the background (no flicker, an open visitor window stays open) and only while the browser tab is visible; new visitors
+ * flash green. The "Live" pill pauses / resumes it. (The websites send visits in small batches every ~9 s.)
  */
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  ArrowRight, Car, ChevronDown, Clock, Eye, FileText, Flame, MapPin, MessageCircle, Monitor, Phone, RefreshCw, Repeat, Search,
-  Send, Smartphone, Target, UserCheck, Users, X,
+  Activity, ArrowDown, ArrowRight, ArrowUpDown, Car, Clock, Eye, FileText, Flame, Image as ImageIcon, Mail, MapPin, MessageCircle, Monitor,
+  MousePointerClick, Phone, RefreshCw, Repeat, Search, Send, SlidersHorizontal, Smartphone, Target, Timer, UserCheck, Users, X,
 } from 'lucide-react';
 import { useApi } from '@/lib/useApi';
+import { api } from '@/lib/api';
 import { Card, Empty, ErrorBox, Loading, PageHeader, Select, Spinner, cx } from '@/components/ui';
 import { AreaTag, CountryTag, Kpi, PeriodPicker, VehicleThumb } from '@/components/VisitorBits';
 import { ago, dateTime, money, num } from '@/lib/format';
@@ -32,6 +39,76 @@ const NO_LIST_FILTERS: ListFilters = { segment: 'all', highIntent: false, area: 
 const sameFilters = (a: ListFilters, b: ListFilters) => a.segment === b.segment && a.highIntent === b.highIntent && a.area === b.area && a.event === b.event && a.lead === b.lead;
 
 /* ───────────────────────── KPI cards ───────────────────────── */
+
+/* ───────────────────────── live refresh ───────────────────────── */
+
+const LIST_MS = 10_000;
+const JOURNEY_MS = 15_000;
+const OVERVIEW_MS = 30_000;
+
+/**
+ * Re-loads `path` every `ms` in the background and hands the answer to setData — without the loading state (no
+ * flicker, nothing closes). Skipped while the tab is hidden (and caught up as soon as it is visible again); an answer
+ * for an old address (filters changed meanwhile) is dropped.
+ */
+function useLiveRefresh<T>(path: string | null, setData: (d: T) => void, ms: number, on: boolean, onTick?: () => void) {
+  useEffect(() => {
+    if (!path || !on) return;
+    let stopped = false;
+    let busy = false;
+    const tick = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const d = await api<T>(path);
+        if (!stopped) {
+          setData(d);
+          onTick?.();
+        }
+      } catch {
+        /* a failed background refresh keeps what is shown; the next one tries again */
+      } finally {
+        busy = false;
+      }
+    };
+    const timer = setInterval(() => void tick(), ms);
+    const onVisible = () => !document.hidden && void tick();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path, ms, on, setData]);
+}
+
+/** "Live" pill: pulsing dot while on; click = pause / resume */
+function LivePill({ on, onToggle, updated, note }: { on: boolean; onToggle: () => void; updated: number; note?: string }) {
+  const [, force] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => force((n) => n + 1), 5000);
+    return () => clearInterval(t);
+  }, []);
+  const secs = Math.max(0, Math.round((Date.now() - updated) / 1000));
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      title={on ? 'Updates by itself — click to pause' : 'Paused — click to update by itself again'}
+      className={cx(
+        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset transition',
+        on ? 'bg-emerald-50 text-emerald-700 ring-emerald-600/25 hover:bg-emerald-100' : 'bg-slate-100 text-slate-600 ring-slate-300 hover:bg-slate-200',
+      )}
+    >
+      <span className="relative flex h-2 w-2">
+        {on && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />}
+        <span className={cx('relative inline-flex h-2 w-2 rounded-full', on ? 'bg-emerald-500' : 'bg-slate-400')} />
+      </span>
+      {on ? (note ? `Live · ${note}` : `Live · updated ${secs < 5 ? 'just now' : `${secs}s ago`}`) : 'Paused'}
+    </button>
+  );
+}
 
 /* ───────────────────────── Dealership breakdown ───────────────────────── */
 
@@ -264,91 +341,349 @@ function AreasCard({ areas, active, onPick }: { areas: any; active: string; onPi
 
 /* ───────────────────────── Visitors (one row per visitor) ───────────────────────── */
 
-const STEP_ICON: Record<string, { icon: React.ElementType; cls: string }> = {
-  PAGE_VIEW: { icon: Eye, cls: 'bg-slate-100 text-slate-500' },
-  VIEW_VDP: { icon: Car, cls: 'bg-cyan-50 text-cyan-700' },
-  CALL_CLICK: { icon: Phone, cls: 'bg-emerald-100 text-emerald-700' },
-  WHATSAPP_CLICK: { icon: MessageCircle, cls: 'bg-emerald-100 text-emerald-700' },
-  GET_DIRECTIONS: { icon: MapPin, cls: 'bg-sky-100 text-sky-700' },
-  FORM_START: { icon: FileText, cls: 'bg-amber-100 text-amber-700' },
-  LEAD_SUBMITTED: { icon: Send, cls: 'bg-violet-100 text-violet-700' },
-};
+/* ───────────────────────── Visitor Activity modal ───────────────────────── */
 
-function Journey({ v }: { v: any }) {
-  const { data, loading, error, reload } = useApi(`/platform/visitors/journey?tenantId=${encodeURIComponent(v.tenantId)}&visitorId=${encodeURIComponent(v.visitorId)}`);
-  if (loading && !data) return <div className="flex items-center gap-2 px-5 py-6 text-sm text-slate-500"><Spinner className="h-4 w-4" /> Loading journey…</div>;
-  if (error) return <div className="p-4"><ErrorBox error={error} retry={reload} /></div>;
-  if (!data) return null;
-  const s = data.summary;
-  const tiles: [string, React.ReactNode, string][] = [
-    ['Visits', num(s.sessions), 'text-indigo-700'],
-    ['Vehicle views', num(s.vdpViews), 'text-cyan-700'],
-    ['Vehicles', num(s.vehiclesViewed), 'text-cyan-700'],
-    ['Time on site', s.totalTimeSec ? duration(s.totalTimeSec) : '—', 'text-slate-900'],
-    ['Deepest scroll', s.maxScrollDepth ? `${s.maxScrollDepth}%` : '—', 'text-slate-900'],
-    ['Intent', `${s.intentScore} · ${s.score}`, s.intentScore === 'HOT' ? 'text-orange-600' : s.intentScore === 'WARM' ? 'text-amber-600' : 'text-slate-500'],
-  ];
-  const visits: any[][] = [];
-  for (const t of data.timeline) {
-    if (t.newVisit || !visits.length) visits.push([]);
-    visits[visits.length - 1].push(t);
+type EvGroup = 'clicks' | 'pages' | 'vehicles' | 'contact' | 'forms' | 'search' | 'other';
+const EV: Record<string, { icon: React.ElementType; cls: string; badge: string; group: EvGroup }> = {
+  PAGE_VIEW: { icon: Eye, cls: 'bg-slate-100 text-slate-600', badge: 'Page', group: 'pages' },
+  SCROLL_DEPTH: { icon: ArrowDown, cls: 'bg-slate-100 text-slate-500', badge: 'Scroll', group: 'pages' },
+  TIME_SPENT: { icon: Timer, cls: 'bg-slate-100 text-slate-500', badge: 'Time', group: 'pages' },
+  VIEW_VDP: { icon: Car, cls: 'bg-cyan-100 text-cyan-800', badge: 'Vehicle', group: 'vehicles' },
+  PHOTO_VIEW: { icon: ImageIcon, cls: 'bg-cyan-50 text-cyan-700', badge: 'Photo', group: 'vehicles' },
+  CLICK: { icon: MousePointerClick, cls: 'bg-blue-100 text-blue-700', badge: 'Click', group: 'clicks' },
+  CALL_CLICK: { icon: Phone, cls: 'bg-emerald-100 text-emerald-700', badge: 'Call', group: 'contact' },
+  WHATSAPP_CLICK: { icon: MessageCircle, cls: 'bg-emerald-100 text-emerald-700', badge: 'WhatsApp', group: 'contact' },
+  EMAIL_CLICK: { icon: Mail, cls: 'bg-emerald-100 text-emerald-700', badge: 'Email', group: 'contact' },
+  GET_DIRECTIONS: { icon: MapPin, cls: 'bg-sky-100 text-sky-700', badge: 'Directions', group: 'contact' },
+  FORM_START: { icon: FileText, cls: 'bg-amber-100 text-amber-700', badge: 'Form', group: 'forms' },
+  FORM_SUBMIT: { icon: Send, cls: 'bg-amber-100 text-amber-800', badge: 'Form sent', group: 'forms' },
+  LEAD_SUBMITTED: { icon: Send, cls: 'bg-violet-100 text-violet-700', badge: 'Inquiry', group: 'forms' },
+  SEARCH: { icon: Search, cls: 'bg-indigo-100 text-indigo-700', badge: 'Search', group: 'search' },
+  FILTER: { icon: SlidersHorizontal, cls: 'bg-indigo-50 text-indigo-700', badge: 'Filter', group: 'search' },
+};
+const EV_OTHER = { icon: Activity, cls: 'bg-slate-100 text-slate-500', badge: 'Event', group: 'other' as EvGroup };
+const LOG_TABS: { key: 'all' | EvGroup; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'clicks', label: 'Clicks' },
+  { key: 'pages', label: 'Pages' },
+  { key: 'vehicles', label: 'Vehicles' },
+  { key: 'contact', label: 'Contact' },
+  { key: 'forms', label: 'Forms' },
+  { key: 'search', label: 'Search & filters' },
+];
+
+type LogEvent = { id: string; at: string; visit: number; type: string; pagePath: string | null; vehicleId: string | null; vehicleTitle: string | null; scrollDepth: number | null; durationSec: number | null; detail: string | null; device: string | null };
+
+const humanType = (t: string) => t.toLowerCase().replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
+
+/** what happened, in words; `rest` = the part of `detail` not already said in the label */
+function describe(e: LogEvent): { label: React.ReactNode; rest: string | null } {
+  const d = e.detail || '';
+  const q = (s: string) => <b className="font-semibold text-slate-900">“{s}”</b>;
+  switch (e.type) {
+    case 'PAGE_VIEW':
+      return { label: d.startsWith('Referrer: ') ? 'Arrived on the website' : 'Opened a page', rest: d || null };
+    case 'VIEW_VDP':
+      return { label: <>Viewed <b className="font-semibold text-slate-900">{e.vehicleTitle || 'a vehicle'}</b></>, rest: d || null };
+    case 'SCROLL_DEPTH':
+      return { label: `Scrolled ${e.scrollDepth ?? '?'}% down the page`, rest: d || null };
+    case 'TIME_SPENT':
+      return { label: `Spent ${e.durationSec ? duration(e.durationSec) : 'a moment'} on the page`, rest: d || null };
+    case 'CLICK': {
+      const m = d.match(/^(Link|Button|Tab|Menu|Option|Toggle): ([\s\S]*?)(?: → (.+))?$/);
+      if (!m) return { label: d ? <>Clicked {q(d)}</> : 'Clicked', rest: null };
+      return { label: <>Clicked {m[1].toLowerCase()} {q(m[2])}</>, rest: m[3] ? `→ ${m[3]}` : null };
+    }
+    case 'PHOTO_VIEW':
+      return d.startsWith('Gallery: ') ? { label: <>Used the photo gallery {q(d.slice(9))}</>, rest: null } : { label: <>Opened photo {q(d.replace(/^Photo: /, '') || 'photo')}</>, rest: null };
+    case 'CALL_CLICK':
+      return { label: 'Tapped call', rest: d || null };
+    case 'WHATSAPP_CLICK':
+      return { label: 'Opened WhatsApp', rest: d || null };
+    case 'EMAIL_CLICK':
+      return { label: 'Clicked to email', rest: d || null };
+    case 'GET_DIRECTIONS':
+      return { label: 'Asked for directions', rest: d || null };
+    case 'FORM_START':
+      return { label: 'Started filling in a form', rest: d || null };
+    case 'FORM_SUBMIT':
+      return { label: <>Submitted {d ? q(d.replace(/^Form: /, '')) : 'a form'}</>, rest: null };
+    case 'LEAD_SUBMITTED':
+      return { label: 'Sent an inquiry (became a lead)', rest: d || null };
+    case 'SEARCH':
+      return { label: <>Searched for {q(d || '…')}</>, rest: null };
+    case 'FILTER':
+      return { label: <>Filtered {q(d || '…')}</>, rest: null };
+    default:
+      return { label: humanType(e.type), rest: d || null };
   }
-  visits.reverse();
+}
+
+const clock = (iso: string) => new Date(iso).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const dayTime = (iso: string) => new Date(iso).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+/** an older backend (before the full log) only sends the short timeline */
+function eventsOf(data: any): LogEvent[] {
+  if (Array.isArray(data?.events)) return data.events;
+  let visit = 0;
+  return (data?.timeline || []).map((t: any, i: number) => {
+    if (t.newVisit || !visit) visit++;
+    return { id: String(i), at: t.at, visit, type: t.type, pagePath: t.pagePath ?? null, vehicleId: t.vehicleId ?? null, vehicleTitle: t.vehicleTitle ?? null, scrollDepth: t.scrollDepth ?? null, durationSec: t.durationSec ?? null, detail: t.label ?? null, device: null };
+  });
+}
+
+function Fact({ label, children, mono }: { label: string; children: React.ReactNode; mono?: boolean }) {
   return (
-    <div className="grid gap-5 border-t border-blue-100 bg-gradient-to-b from-blue-50/40 to-white px-5 py-4 lg:grid-cols-[270px_minmax(0,1fr)]">
-      <div className="space-y-3">
-        {data.lead && (
-          <div className="rounded-xl bg-white p-3 ring-1 ring-violet-200">
-            <div className="text-[11px] font-bold uppercase tracking-wide text-violet-700">Lead</div>
-            <div className="font-semibold text-slate-900">{data.lead.name || 'No name'}</div>
-            {data.lead.phone && <a href={`tel:${data.lead.phone}`} className="block text-sm text-blue-700 hover:underline">{data.lead.phone}</a>}
-            {data.lead.email && <a href={`mailto:${data.lead.email}`} className="block truncate text-sm text-blue-700 hover:underline">{data.lead.email}</a>}
-          </div>
-        )}
-        <AreaTag city={s.city} region={s.region} country={data.country} />
-        <div className="grid grid-cols-3 gap-2">
-          {tiles.map(([l, val, tone]) => (
-            <div key={l} className="rounded-lg bg-white px-2 py-1.5 ring-1 ring-slate-200">
-              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">{l}</div>
-              <div className={cx('text-sm font-bold', tone)}>{val}</div>
-            </div>
-          ))}
-        </div>
-        <div className="text-[11px] leading-relaxed text-slate-500">
-          First seen {dateTime(s.firstSeen)}
-          <br />
-          Visitor ID <span className="select-all font-mono">{v.visitorId}</span>
-        </div>
-      </div>
-      <div className="max-h-[420px] space-y-4 overflow-y-auto pr-1">
-        {visits.map((list, i) => (
-          <div key={i}>
-            <div className="mb-1.5 flex items-center gap-2 text-[11px] font-bold uppercase tracking-wide text-indigo-700">
-              <Clock className="h-3.5 w-3.5" /> Visit {visits.length - i} · {dateTime(list[0].at)}
-            </div>
-            <ol className="relative ml-3 space-y-1.5 border-l-2 border-indigo-100 pl-4">
-              {list.map((t: any, j: number) => {
-                const ic = STEP_ICON[t.type] || STEP_ICON.PAGE_VIEW;
-                const Icon = ic.icon;
-                return (
-                  <li key={j} className="relative text-sm">
-                    <span className={cx('absolute -left-[28px] top-0.5 flex h-5 w-5 items-center justify-center rounded-full ring-2 ring-white', ic.cls)}>
-                      <Icon className="h-3 w-3" />
-                    </span>
-                    <span className="text-slate-800">{t.label}</span>
-                    <span className="ml-2 text-[11px] text-slate-400">
-                      {new Date(t.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}
-                      {t.scrollDepth ? ` · ${t.scrollDepth}% read` : ''}
-                      {t.durationSec ? ` · ${duration(t.durationSec)}` : ''}
-                    </span>
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-        ))}
-      </div>
+    <div className="flex items-start justify-between gap-3 py-1.5 text-xs">
+      <span className="shrink-0 text-slate-400">{label}</span>
+      <span className={cx('min-w-0 break-words text-right font-medium text-slate-700', mono && 'select-all font-mono text-[11px]')}>{children}</span>
     </div>
+  );
+}
+
+function VisitorModal({ v, live, onClose, showDealer }: { v: any; live: boolean; onClose: () => void; showDealer: boolean }) {
+  const path = `/platform/visitors/journey?tenantId=${encodeURIComponent(v.tenantId)}&visitorId=${encodeURIComponent(v.visitorId)}`;
+  const { data, loading, error, reload, setData } = useApi(path);
+  const [updated, setUpdated] = useState(() => Date.now());
+  useLiveRefresh(path, setData, JOURNEY_MS, live && !!data, () => setUpdated(Date.now()));
+  const [tab, setTab] = useState<'all' | EvGroup>('all');
+  const [find, setFind] = useState('');
+  const [newestFirst, setNewestFirst] = useState(false);
+  const closeRef = useRef<HTMLButtonElement>(null);
+
+  // Esc closes; the page behind does not scroll while the modal is open
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    document.addEventListener('keydown', onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    closeRef.current?.focus();
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = prev;
+    };
+  }, [onClose]);
+
+  const events = useMemo(() => eventsOf(data), [data]);
+  const counts = useMemo(() => {
+    const c: Record<string, number> = { all: events.length };
+    for (const e of events) {
+      const g = (EV[e.type] || EV_OTHER).group;
+      c[g] = (c[g] || 0) + 1;
+    }
+    return c;
+  }, [events]);
+  const visits = useMemo(() => {
+    const term = find.trim().toLowerCase();
+    const shown = events.filter(
+      (e) => (tab === 'all' || (EV[e.type] || EV_OTHER).group === tab) &&
+        (!term || [e.type, e.detail, e.pagePath, e.vehicleTitle, (EV[e.type] || EV_OTHER).badge].some((x) => x && String(x).toLowerCase().includes(term))),
+    );
+    const all = new Map<number, LogEvent[]>();
+    for (const e of events) all.set(e.visit, [...(all.get(e.visit) || []), e]);
+    const out: { n: number; first: LogEvent; last: LogEvent; total: number; list: LogEvent[]; referrer: string | null; entry: string | null }[] = [];
+    for (const [n, list] of all) {
+      const mine = shown.filter((e) => e.visit === n);
+      if (!mine.length) continue;
+      const ref = list.find((e) => /^Referrer: /.test(e.detail || ''))?.detail?.slice(10) || null;
+      out.push({ n, first: list[0], last: list[list.length - 1], total: list.length, list: newestFirst ? [...mine].reverse() : mine, referrer: ref, entry: list[0].pagePath });
+    }
+    return newestFirst ? out.reverse() : out;
+  }, [events, tab, find, newestFirst]);
+
+  const name = data?.lead ? data.lead.name || data.lead.phone || data.lead.email || 'Lead' : v.lead ? v.lead.name || v.lead.phone || v.lead.email || 'Lead' : `Visitor #${shortVisitor(v.visitorId)}`;
+  const s = data?.summary;
+  const p = data?.profile || {};
+  const shownCount = visits.reduce((a, x) => a + x.list.length, 0);
+  const Device = (p.device || v.device) === 'desktop' ? Monitor : Smartphone;
+
+  // rendered on <body> so no card / scroll container around the list can clip or offset it
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4" role="dialog" aria-modal="true" aria-label={`Visitor activity — ${name}`}>
+      <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-[2px]" onClick={onClose} />
+      <div className="relative flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-slate-900/10">
+        {/* header */}
+        <div className="flex items-start gap-3 border-b border-slate-200 bg-gradient-to-r from-blue-50 via-white to-indigo-50 px-5 py-4">
+          <span className={cx('flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-base font-bold', v.linked || data?.lead ? 'bg-gradient-to-br from-violet-500 to-indigo-500 text-white' : 'bg-blue-100 text-blue-600')}>
+            {data?.lead || v.lead ? (String(name)[0] || '?').toUpperCase() : <Users className="h-5 w-5" />}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="truncate text-lg font-bold text-slate-900">{name}</h2>
+              {(v.linked || data?.lead) && <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700 ring-1 ring-inset ring-violet-600/20">Lead</span>}
+              {v.highIntent && (
+                <span className="inline-flex items-center gap-0.5 rounded-full bg-gradient-to-r from-amber-400 to-orange-500 px-2 py-0.5 text-[10px] font-bold uppercase text-white">
+                  <Flame className="h-3 w-3" /> High intent
+                </span>
+              )}
+              <AreaTag city={p.city ?? v.city} region={p.region ?? v.region} country={p.country ?? v.country} />
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+              <span>
+                Visitor ID <span className="select-all font-mono text-slate-700">{v.visitorId}</span>
+              </span>
+              {(showDealer || data?.dealerName) && <span>· {data?.dealerName || v.dealerName}</span>}
+              {data && (
+                <span className="inline-flex items-center gap-1">
+                  · {live ? <span className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" /><span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" /></span> : null}
+                  {live ? `Live · updated ${clock(new Date(updated).toISOString())}` : 'Live updates paused'}
+                </span>
+              )}
+            </div>
+          </div>
+          <button ref={closeRef} type="button" onClick={onClose} aria-label="Close" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* body: one scroll area */}
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {loading && !data ? (
+            <div className="flex items-center justify-center gap-2 py-24 text-sm text-slate-500"><Spinner className="h-4 w-4" /> Loading activity…</div>
+          ) : error ? (
+            <div className="p-6"><ErrorBox error={error} retry={reload} /></div>
+          ) : !data ? null : (
+            <div className="grid gap-6 p-5 lg:grid-cols-[300px_minmax(0,1fr)]">
+              {/* summary */}
+              <aside className="space-y-4 lg:sticky lg:top-0 lg:self-start">
+                {data.lead && (
+                  <div className="rounded-xl bg-violet-50/60 p-3 ring-1 ring-violet-200">
+                    <div className="text-[11px] font-bold uppercase tracking-wide text-violet-700">Lead</div>
+                    <div className="font-semibold text-slate-900">{data.lead.name || 'No name'}</div>
+                    {data.lead.phone && <a href={`tel:${data.lead.phone}`} className="block text-sm text-blue-700 hover:underline">{data.lead.phone}</a>}
+                    {data.lead.email && <a href={`mailto:${data.lead.email}`} className="block truncate text-sm text-blue-700 hover:underline">{data.lead.email}</a>}
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  {([
+                    ['Visits', num(s.sessions), 'text-indigo-700'],
+                    ['Vehicle views', num(s.vdpViews), 'text-cyan-700'],
+                    ['Vehicles', num(s.vehiclesViewed), 'text-cyan-700'],
+                    ['Time on site', s.totalTimeSec ? duration(s.totalTimeSec) : '—', 'text-slate-900'],
+                    ['Deepest scroll', s.maxScrollDepth ? `${s.maxScrollDepth}%` : '—', 'text-slate-900'],
+                    ['Intent score', `${s.intentScore} · ${s.score}`, s.intentScore === 'HOT' ? 'text-orange-600' : s.intentScore === 'WARM' ? 'text-amber-600' : 'text-slate-500'],
+                  ] as [string, React.ReactNode, string][]).map(([l, val, tone]) => (
+                    <div key={l} className="rounded-xl bg-slate-50 px-3 py-2 ring-1 ring-slate-200">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">{l}</div>
+                      <div className={cx('text-base font-bold', tone)}>{val}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="divide-y divide-slate-100 rounded-xl px-3 py-1 ring-1 ring-slate-200">
+                  <Fact label="First seen">{dayTime(p.firstSeen || s.firstSeen)}</Fact>
+                  <Fact label="Last seen">{dayTime(p.lastSeen || v.lastSeen)} <span className="text-slate-400">({ago(p.lastSeen || v.lastSeen)})</span></Fact>
+                  <Fact label="Device">
+                    <span className="inline-flex items-center gap-1"><Device className="h-3 w-3 text-slate-400" /> {[p.device || v.device, p.model].filter(Boolean).join(' · ') || '—'}</span>
+                  </Fact>
+                  <Fact label="Browser">{p.browser || '—'}</Fact>
+                  <Fact label="Operating system">{p.os || '—'}</Fact>
+                  <Fact label="Came from">{p.referrer ? <span className="break-all">{p.referrer}</span> : <span className="text-slate-400">Direct / unknown</span>}</Fact>
+                  <Fact label="IP address"><span className="text-slate-400">Not stored (privacy)</span></Fact>
+                  <Fact label="Events recorded">{num(p.events ?? events.length)}</Fact>
+                </div>
+                {p.userAgent && (
+                  <details className="rounded-xl px-3 py-2 text-xs ring-1 ring-slate-200">
+                    <summary className="cursor-pointer font-medium text-slate-500">Browser details (user agent)</summary>
+                    <p className="mt-1 break-all font-mono text-[10px] leading-relaxed text-slate-500">{p.userAgent}</p>
+                  </details>
+                )}
+                <div>
+                  <div className="mb-2 text-[11px] font-bold uppercase tracking-wide text-slate-500">Vehicles viewed</div>
+                  {!v.vehicles?.length ? (
+                    <p className="text-xs text-slate-400">No vehicle page viewed.</p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {v.vehicles.map((c: any) => (
+                        <li key={c.id} className="flex items-center gap-2 rounded-lg bg-cyan-50/50 p-1.5 ring-1 ring-inset ring-cyan-100">
+                          <VehicleThumb src={c.image} alt={c.title || 'Vehicle'} className="h-9 w-12" />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-semibold text-slate-800">{c.title || 'Vehicle'}</div>
+                            <div className="text-[11px] text-slate-500">{c.price ? `${money(c.price)} · ` : ''}viewed {c.views}×</div>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </aside>
+
+              {/* full event log */}
+              <section className="min-w-0">
+                <div className="sticky top-0 z-10 -mx-1 mb-3 space-y-2 bg-white/95 px-1 pb-2 pt-0.5 backdrop-blur">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="mr-auto text-sm font-bold text-slate-900">
+                      Activity log <span className="font-normal text-slate-400">· {num(shownCount)} of {num(events.length)} events</span>
+                    </h3>
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find in log…" className="w-44 rounded-lg border border-slate-300 py-1 pl-7 pr-2 text-xs focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500" />
+                    </div>
+                    <button type="button" onClick={() => setNewestFirst(!newestFirst)} className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                      <ArrowUpDown className="h-3.5 w-3.5" /> {newestFirst ? 'Newest first' : 'Oldest first'}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {LOG_TABS.map((t) => (
+                      <button key={t.key} type="button" onClick={() => setTab(t.key)} className={cx('rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset transition', tab === t.key ? 'bg-slate-900 text-white ring-slate-900' : 'bg-white text-slate-600 ring-slate-200 hover:bg-slate-50')}>
+                        {t.label} <span className={tab === t.key ? 'text-slate-300' : 'text-slate-400'}>{num(counts[t.key] || 0)}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {p.truncated && <p className="mb-3 rounded-lg bg-amber-50 p-2 text-xs text-amber-800">This visitor has a very long history — the newest {num(events.length)} events are shown.</p>}
+                {!visits.length ? (
+                  <p className="py-10 text-center text-sm text-slate-400">No events match.</p>
+                ) : (
+                  <div className="space-y-5">
+                    {visits.map((vi) => {
+                      const mins = Math.round((new Date(vi.last.at).getTime() - new Date(vi.first.at).getTime()) / 1000);
+                      return (
+                        <div key={vi.n}>
+                          <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-indigo-50/70 px-3 py-1.5 text-xs">
+                            <span className="inline-flex items-center gap-1 font-bold uppercase tracking-wide text-indigo-700"><Clock className="h-3.5 w-3.5" /> Visit {vi.n}</span>
+                            <span className="font-medium text-slate-700">{dayTime(vi.first.at)}</span>
+                            <span className="text-slate-400">· {mins > 0 ? duration(mins) : 'under a minute'} · {num(vi.total)} events</span>
+                            {vi.entry && <span className="text-slate-400">· landed on <span className="font-mono text-slate-600">{vi.entry}</span></span>}
+                            {vi.referrer && <span className="text-slate-400">· from <span className="text-slate-600">{vi.referrer}</span></span>}
+                          </div>
+                          <ol className="relative ml-3 border-l-2 border-slate-100">
+                            {vi.list.map((e) => {
+                              const m = EV[e.type] || EV_OTHER;
+                              const Icon = m.icon;
+                              const { label, rest } = describe(e);
+                              return (
+                                <li key={e.id} className="relative py-1.5 pl-6 pr-1 hover:bg-slate-50/70">
+                                  <span className={cx('absolute -left-[11px] top-2 flex h-5 w-5 items-center justify-center rounded-full ring-2 ring-white', m.cls)}>
+                                    <Icon className="h-3 w-3" />
+                                  </span>
+                                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                    <span className="w-[86px] shrink-0 font-mono text-[11px] tabular-nums text-slate-400" title={new Date(e.at).toLocaleString()}>{clock(e.at)}</span>
+                                    <span className={cx('rounded px-1.5 py-px text-[10px] font-bold uppercase tracking-wide', m.cls)}>{m.badge}</span>
+                                    <span className="min-w-0 text-sm text-slate-700">{label}</span>
+                                  </div>
+                                  <div className="ml-[94px] mt-0.5 flex flex-wrap gap-1 text-[11px] text-slate-500">
+                                    {e.pagePath && <span className="max-w-full truncate rounded bg-slate-100 px-1.5 py-px font-mono" title={e.pagePath}>{e.pagePath}</span>}
+                                    {rest && <span className="max-w-full break-all rounded bg-blue-50 px-1.5 py-px text-blue-800">{rest}</span>}
+                                    {e.type !== 'SCROLL_DEPTH' && e.scrollDepth ? <span className="rounded bg-slate-100 px-1.5 py-px">{e.scrollDepth}% read</span> : null}
+                                    {e.type !== 'TIME_SPENT' && e.durationSec ? <span className="rounded bg-slate-100 px-1.5 py-px">{duration(e.durationSec)}</span> : null}
+                                    {e.vehicleId && e.type !== 'VIEW_VDP' && <span className="rounded bg-cyan-50 px-1.5 py-px text-cyan-800">{e.vehicleTitle || `Vehicle ${e.vehicleId.slice(0, 8)}`}</span>}
+                                  </div>
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -361,13 +696,13 @@ function ActionChip({ icon: Icon, n, label, tone }: { icon: React.ElementType; n
   );
 }
 
-function VisitorRow({ v, open, onToggle, showDealer }: { v: any; open: boolean; onToggle: () => void; showDealer: boolean }) {
+function VisitorRow({ v, open, onOpen, showDealer, fresh }: { v: any; open: boolean; onOpen: () => void; showDealer: boolean; fresh: boolean }) {
   const name = v.lead ? v.lead.name || v.lead.phone || v.lead.email || 'Lead' : `Visitor #${shortVisitor(v.visitorId)}`;
   const Device = v.device === 'desktop' ? Monitor : Smartphone;
   const more = Math.max(0, v.vehiclesViewed - v.vehicles.slice(0, 2).length);
   return (
-    <li className={cx('transition', open ? 'bg-white shadow-[inset_4px_0_0_#2563eb]' : v.highIntent ? 'hover:bg-orange-50/40' : 'hover:bg-blue-50/30')}>
-      <button type="button" onClick={onToggle} aria-expanded={open} className="grid w-full grid-cols-1 items-center gap-3 px-5 py-3.5 text-left md:grid-cols-[minmax(0,1.25fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_110px_20px]">
+    <li className={cx('transition-colors duration-1000', fresh ? 'bg-emerald-50' : open ? 'bg-blue-50/60 shadow-[inset_4px_0_0_#2563eb]' : v.highIntent ? 'hover:bg-orange-50/40' : 'hover:bg-blue-50/30')}>
+      <button type="button" onClick={onOpen} aria-haspopup="dialog" title="Open this visitor's full activity" className="grid w-full grid-cols-1 items-center gap-3 px-5 py-3.5 text-left md:grid-cols-[minmax(0,1.25fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_110px]">
         {/* who + where */}
         <div className="flex min-w-0 items-center gap-3">
           <span className={cx('flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-bold', v.linked ? 'bg-gradient-to-br from-violet-500 to-indigo-500 text-white' : v.repeat ? 'bg-indigo-100 text-indigo-600' : 'bg-blue-50 text-blue-500')}>
@@ -428,9 +763,7 @@ function VisitorRow({ v, open, onToggle, showDealer }: { v: any; open: boolean; 
           <div className="font-semibold text-slate-700" title={dateTime(v.lastSeen)}>{ago(v.lastSeen)}</div>
           <div className="text-slate-400" title={`First seen ${dateTime(v.firstSeen)}`}>since {new Date(v.firstSeen).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div>
         </div>
-        <ChevronDown className={cx('hidden h-4 w-4 text-slate-400 transition md:block', open && 'rotate-180 text-blue-600')} />
       </button>
-      {open && <Journey v={v} />}
     </li>
   );
 }
@@ -489,23 +822,45 @@ function FragmentOptions({ country, region }: { country: string; region: any }) 
   );
 }
 
-function VisitorList({ qs, filters, setFilters, areas, showDealer, label }: { qs: string; filters: ListFilters; setFilters: (f: ListFilters) => void; areas: any; showDealer: boolean; label: string }) {
+function VisitorList({ qs, filters, setFilters, areas, showDealer, label, live, setLive }: { qs: string; filters: ListFilters; setFilters: (f: ListFilters) => void; areas: any; showDealer: boolean; label: string; live: boolean; setLive: (on: boolean) => void }) {
   const [term, setTerm] = useState('');
   const [q, setQ] = useState('');
   const [page, setPage] = useState(1);
-  const [open, setOpen] = useState<string | null>(null);
+  // the visitor whose activity modal is open (kept even if a live refresh / filter drops them from the list)
+  const [open, setOpen] = useState<any | null>(null);
+  const closeModal = useCallback(() => setOpen(null), []);
   useEffect(() => {
     const id = setTimeout(() => setQ(term.trim()), 300);
     return () => clearTimeout(id);
   }, [term]);
   useEffect(() => {
     setPage(1);
-    setOpen(null);
   }, [qs, filters, q]);
   const pageSize = 20;
-  const { data, loading, error, reload } = useApi(
-    `/platform/visitors/people?${qs}&segment=${filters.segment}&intent=${filters.highIntent ? 'high' : ''}&event=${filters.event}&lead=${filters.lead}&area=${encodeURIComponent(filters.area)}&q=${encodeURIComponent(q)}&page=${page}&pageSize=${pageSize}`,
-  );
+  const path = `/platform/visitors/people?${qs}&segment=${filters.segment}&intent=${filters.highIntent ? 'high' : ''}&event=${filters.event}&lead=${filters.lead}&area=${encodeURIComponent(filters.area)}&q=${encodeURIComponent(q)}&page=${page}&pageSize=${pageSize}`;
+  const { data, loading, error, reload, setData } = useApi(path);
+  // live: page 1 only (on later pages new visitors would shift the rows while reading)
+  const [updated, setUpdated] = useState(() => Date.now());
+  const [fresh, setFresh] = useState<Set<string>>(new Set());
+  const seen = useRef<{ path: string; keys: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!data) return;
+    const keys = new Set<string>((data.items || []).map((v: any) => `${v.tenantId}|${v.visitorId}`));
+    const prev = seen.current;
+    // only a refresh of the SAME list marks new rows (not a new page / filter)
+    if (prev && prev.path === path) {
+      const added = [...keys].filter((k) => !prev.keys.has(k));
+      if (added.length) {
+        setFresh(new Set(added));
+        const t = setTimeout(() => setFresh(new Set()), 4000);
+        seen.current = { path, keys };
+        return () => clearTimeout(t);
+      }
+    }
+    seen.current = { path, keys };
+  }, [data, path]);
+  useEffect(() => setUpdated(Date.now()), [data]);
+  useLiveRefresh(path, setData, LIST_MS, live && page === 1 && !!data);
   const c = data?.counts;
   const set = (p: Partial<ListFilters>) => setFilters({ ...filters, ...p });
   const any = !sameFilters(filters, NO_LIST_FILTERS) || !!q;
@@ -522,9 +877,12 @@ function VisitorList({ qs, filters, setFilters, areas, showDealer, label }: { qs
         </span>
       }
       actions={
-        <button type="button" onClick={() => void reload()} className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100">
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh
-        </button>
+        <>
+          <LivePill on={live} onToggle={() => setLive(!live)} updated={updated} note={live && page > 1 ? 'page 1 only' : undefined} />
+          <button type="button" onClick={() => void reload()} className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100">
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
+        </>
       }
     >
       <div className="space-y-2.5 border-b border-slate-100 bg-slate-50/50 px-5 py-3">
@@ -597,7 +955,7 @@ function VisitorList({ qs, filters, setFilters, areas, showDealer, label }: { qs
           <ul className="divide-y divide-slate-100">
             {data.items.map((v: any) => {
               const key = `${v.tenantId}|${v.visitorId}`;
-              return <VisitorRow key={key} v={v} showDealer={showDealer} open={open === key} onToggle={() => setOpen(open === key ? null : key)} />;
+              return <VisitorRow key={key} v={v} showDealer={showDealer} fresh={fresh.has(key)} open={!!open && `${open.tenantId}|${open.visitorId}` === key} onOpen={() => setOpen(v)} />;
             })}
           </ul>
           <div className="flex items-center justify-between border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
@@ -618,6 +976,7 @@ function VisitorList({ qs, filters, setFilters, areas, showDealer, label }: { qs
           </div>
         </>
       )}
+      {open && <VisitorModal v={open} live={live} showDealer={showDealer} onClose={closeModal} />}
     </Card>
   );
 }
@@ -639,7 +998,26 @@ export default function VisitorIntelligence() {
   }, [ready, period, tenantId]);
 
   const qs = `${periodQuery(period)}&tenantId=${encodeURIComponent(tenantId)}`;
-  const { data, loading, error, reload } = useApi(ready ? `/platform/visitors/overview?${qs}` : null);
+  const overviewPath = ready ? `/platform/visitors/overview?${qs}` : null;
+  const { data, loading, error, reload, setData } = useApi(overviewPath);
+  // live updates (Visitors list, open journey, cards): on by default, remembered in this browser
+  const [live, setLiveState] = useState(true);
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('pa_visitors_live') === 'off') setLiveState(false);
+    } catch {
+      /* storage blocked: stays on */
+    }
+  }, []);
+  const setLive = (on: boolean) => {
+    setLiveState(on);
+    try {
+      localStorage.setItem('pa_visitors_live', on ? 'on' : 'off');
+    } catch {
+      /* not remembered */
+    }
+  };
+  useLiveRefresh(overviewPath, setData, OVERVIEW_MS, live && !!data);
   const k = data?.kpis;
   const label = periodLabel(data?.range);
   const dates = periodDates(data?.range);
@@ -779,7 +1157,7 @@ export default function VisitorIntelligence() {
           </div>
 
           <div ref={listRef} className="scroll-mt-20">
-            <VisitorList qs={qs} filters={filters} setFilters={setListFilters} areas={data.areas} showDealer={!tenantId} label={label} />
+            <VisitorList qs={qs} filters={filters} setFilters={setListFilters} areas={data.areas} showDealer={!tenantId} label={label} live={live} setLive={setLive} />
           </div>
         </div>
       )}
