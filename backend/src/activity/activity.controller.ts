@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
-import { ActivityService, type TrackInput } from './activity.service.js';
+import { ActivityService, type RangeQuery, type TrackInput } from './activity.service.js';
 import { ClientIp, CurrentUser, DealerScope, Perms, PlatformOnly, Public, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import { scopeOf } from '../common/dealer-scope.js';
 import type { AuthUser } from '../common/auth.types.js';
@@ -17,7 +17,7 @@ const hv = (v?: string) => {
 /**
  * Storefront tracker (frontend app/api/track → here). The dealership comes from the website host (?host= /
  * X-Site-Host, like every /public endpoint) or the dealer slug in the body; unknown sites are ignored.
- * City / region only come from headers a proxy already added (Cloudflare, Vercel, Nginx GeoIP2) — nothing is looked up.
+ * City / region / country only come from headers a proxy already added (Cloudflare, Vercel, Nginx GeoIP2) — nothing is looked up.
  */
 @Controller('public')
 @Public()
@@ -38,6 +38,7 @@ export class ActivityPublicController {
       userAgent: h['x-visitor-user-agent'] || h['user-agent'] || '',
       city: hv(h['x-visitor-city'] || h['cf-ipcity'] || h['x-vercel-ip-city'] || h['x-geoip-city']),
       region: hv(h['x-visitor-region'] || h['cf-region'] || h['x-vercel-ip-country-region'] || h['x-geoip-region']),
+      country: hv(h['x-visitor-country'] || h['cf-ipcountry'] || h['x-vercel-ip-country'] || h['x-geoip-country'] || h['x-country-code']),
     });
   }
 }
@@ -63,9 +64,28 @@ export class ActivityDealerController {
 export class ActivityPlatformController {
   constructor(private readonly activity: ActivityService) {}
 
+  /** ?range= today | yesterday | 7 | 30 | 90 | custom (&from=&to= YYYY-MM-DD, whole days 12:00 AM → 12:00 AM) &tenantId= */
   @Get('overview')
-  overview(@Query() q: { tenantId?: string; days?: string; eventType?: string }, @CurrentUser() u: AuthUser) {
+  overview(@Query() q: RangeQuery, @CurrentUser() u: AuthUser) {
     return this.activity.overview(q, scopeOf(u));
+  }
+
+  /** each visitor of the period once: ?segment=all|repeat|new &intent=high &country= &q= &page= &pageSize= (+ range) */
+  @Get('people')
+  people(@Query() q: RangeQuery & { segment?: string; intent?: string; country?: string; q?: string; page?: string; pageSize?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.people(q, scopeOf(u));
+  }
+
+  /** one visitor's whole journey: ?tenantId=&visitorId= */
+  @Get('journey')
+  journey(@Query() q: { tenantId?: string; visitorId?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.journey(q, scopeOf(u));
+  }
+
+  /** vehicle demand: ?tenantId= &q= &limit= (+ range) */
+  @Get('top-vehicles')
+  topVehicles(@Query() q: RangeQuery & { q?: string; limit?: string }, @CurrentUser() u: AuthUser) {
+    return this.activity.topVehicles(q, scopeOf(u));
   }
 
   /**

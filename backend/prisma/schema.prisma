@@ -580,6 +580,8 @@ model VisitorActivity {
   detail       String?
   city         String?
   region       String?
+  /// ISO 3166 alpha-2 (US, CA …) from the proxy's country header (CF-IPCountry, X-Vercel-IP-Country, GeoIP2); null = unknown
+  country      String?
   userAgent    String?
   /// mobile | desktop
   deviceType   String?

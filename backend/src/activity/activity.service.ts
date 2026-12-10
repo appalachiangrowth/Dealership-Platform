@@ -3,7 +3,10 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { TenantsService } from '../tenants/tenants.service.js';
 import { clean, rateLimit } from '../common/util.js';
 import { Prisma } from '../generated/prisma/client.js';
-import { CLIENT_EVENTS, clampInt, parseEventTypes, cleanVisitorId, deviceOf, isBot, summarize, timeline, type ActivityRow, type ActivitySummary } from './activity.util.js';
+import {
+  CLIENT_EVENTS, clampInt, cleanCountry, dayRange, demandPoints, parseEventTypes, cleanVisitorId, deviceOf, isBot, summarize, timeline, validTimeZone, ymdIn,
+  type ActivityRow, type ActivitySummary, type DayRange,
+} from './activity.util.js';
 import { scopeSql, scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 
 /** one event as the storefront tracker sends it */
@@ -33,6 +36,8 @@ export interface TrackMeta {
   userAgent: string;
   city: string;
   region: string;
+  /** ISO 3166 alpha-2 from CF-IPCountry / X-Vercel-IP-Country / GeoIP2 (empty = unknown) */
+  country?: string;
 }
 
 const MAX_EVENTS = 50;
@@ -42,6 +47,23 @@ const KEEP_DAYS = Math.max(7, Number(process.env.VISITOR_ACTIVITY_DAYS) || 180);
 
 /** stream filter: ?days= → events of the last N days (empty = any time) */
 const FEED_DAYS = [1, 7, 30, 90];
+
+/**
+ * Visitor Intelligence counts whole calendar days, 12:00 AM → 12:00 AM, in this time zone
+ * (VISITOR_TIMEZONE, else PLATFORM_TIMEZONE, else America/New_York).
+ */
+const TZ = validTimeZone(process.env.VISITOR_TIMEZONE || process.env.PLATFORM_TIMEZONE || 'America/New_York');
+
+/** platform list filters: range (today | yesterday | 7 | 30 | 90 | custom + from / to) and dealership */
+export interface RangeQuery {
+  tenantId?: string;
+  range?: string;
+  days?: string;
+  from?: string;
+  to?: string;
+}
+
+const n0 = (v: unknown) => Number(v) || 0;
 
 const ROW_SELECT = {
   eventType: true, vehicleId: true, vehicleTitle: true, pagePath: true, scrollDepth: true, durationSec: true, deviceType: true, city: true, region: true, createdAt: true,
@@ -54,11 +76,11 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
   private hosts = new Map<string, { at: number; id: string | null }>();
   private timer: NodeJS.Timeout | null = null;
   /**
-   * VisitorActivity.detail exists (npx prisma db push, or prisma/sql/2026-12-03_visitor_directions.sql)? Until it does,
-   * events are stored and listed without it, so tracking never breaks on a database that has not been updated yet.
-   * A "no" is checked again after 5 minutes.
+   * Optional VisitorActivity columns (npx prisma db push, or the files in prisma/sql): detail (2026-12-03),
+   * country (2026-12-10). Until one exists, events are stored and listed without it, so tracking never breaks on a
+   * database that has not been updated yet. A "no" is checked again after 5 minutes.
    */
-  private detailCol: { at: number; ok: Promise<boolean> } | null = null;
+  private cols = new Map<string, { at: number; ok: Promise<boolean> }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -84,18 +106,27 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private hasDetail(): Promise<boolean> {
-    const c = this.detailCol;
+  private hasColumn(name: 'detail' | 'country'): Promise<boolean> {
+    const c = this.cols.get(name);
     if (c && Date.now() - c.at < 5 * 60_000) return c.ok;
     const ok = this.prisma
-      .$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM information_schema.columns WHERE table_name = 'VisitorActivity' AND column_name = 'detail'`
+      .$queryRaw<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM information_schema.columns WHERE table_name = 'VisitorActivity' AND column_name = ${name}`
       .then((r) => (r[0]?.n ?? 0) > 0)
       .catch(() => false);
-    this.detailCol = { at: Date.now(), ok };
+    this.cols.set(name, { at: Date.now(), ok });
     void ok.then((yes) => {
-      if (yes) this.detailCol = { at: Infinity, ok };
+      if (yes) this.cols.set(name, { at: Infinity, ok });
     });
     return ok;
+  }
+
+  private hasDetail() {
+    return this.hasColumn('detail');
+  }
+
+  /** the visitor's country in raw SQL (NULL until the column exists) */
+  private async countryExpr(alias = 'a'): Promise<Prisma.Sql> {
+    return (await this.hasColumn('country')) ? Prisma.raw(`${alias}."country"`) : Prisma.raw('NULL::text');
   }
 
   /** the dealership of a website host, or of the dealer slug the tracker sent (null = unknown / suspended: ignored) */
@@ -158,7 +189,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const device = deviceOf(ua);
     const city = clean(m.city, 80) || null;
     const region = clean(m.region, 80) || null;
-    const withDetail = events.some((e) => e.detail) && (await this.hasDetail());
+    const country = cleanCountry(m.country);
+    const [withDetail, withCountry] = await Promise.all([events.some((e) => e.detail) ? this.hasDetail() : false, country ? this.hasColumn('country') : false]);
     const data: Prisma.VisitorActivityCreateManyInput[] = events.map((e) => {
       const v = e.vehicleId ? byRef.get(e.vehicleId) : undefined;
       return {
@@ -167,6 +199,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         pagePath: e.pagePath, scrollDepth: e.scrollDepth, durationSec: e.durationSec,
         city, region, userAgent: ua || null, deviceType: device,
         ...(withDetail && e.detail ? { detail: e.detail } : {}),
+        ...(withCountry ? { country } : {}),
       };
     });
     await this.prisma.visitorActivity.createMany({ data });
@@ -358,102 +391,489 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  /** GET /platform/visitors/overview — platform-wide numbers, per-dealership comparison, top vehicles, latest events */
-  async overview(q: { tenantId?: string; days?: string; eventType?: string }, scope: DealerScopeList = null) {
-    const days = [1, 7, 30, 90].includes(Number(q.days)) ? Number(q.days) : 7;
-    const tenantId = clean(q.tenantId, 40);
-    const now = Date.now();
-    const since = (d: number) => new Date(now - d * 86400_000);
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    // one dealership, or (a dealership-limited login) only its dealerships
-    const t = tenantId ? Prisma.sql`AND "tenantId" = ${tenantId}` : scopeSql(scope);
-    const tw: Prisma.VisitorActivityWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
-    const lw: Prisma.LeadWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
-    const range = since(days);
+  /* ─────────────── Visitor Intelligence: calendar-day analytics (12:00 AM → 12:00 AM) ─────────────── */
 
-    const [counts, visitors, perDealer, topVehicles, leadsByDealer, identified, tenants, feed] = await Promise.all([
-      Promise.all([
-        this.prisma.visitorActivity.count({ where: { ...tw, createdAt: { gte: startOfToday } } }),
-        this.prisma.visitorActivity.count({ where: { ...tw, createdAt: { gte: since(7) } } }),
-        this.prisma.visitorActivity.count({ where: { ...tw, createdAt: { gte: since(30) } } }),
-      ]),
-      this.prisma.$queryRaw<{ h24: number; d7: number; d30: number; in_range: number; vdp: number; whatsapp: number; calls: number; directions: number }[]>`
-        SELECT
-          COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${since(1)})::int AS h24,
-          COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${since(7)})::int AS d7,
-          COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${since(30)})::int AS d30,
-          COUNT(DISTINCT "visitorId") FILTER (WHERE "createdAt" >= ${range})::int AS in_range,
-          COUNT(*) FILTER (WHERE "eventType" = 'VIEW_VDP' AND "createdAt" >= ${range})::int AS vdp,
-          COUNT(*) FILTER (WHERE "eventType" = 'WHATSAPP_CLICK' AND "createdAt" >= ${range})::int AS whatsapp,
-          COUNT(*) FILTER (WHERE "eventType" = 'CALL_CLICK' AND "createdAt" >= ${range})::int AS calls,
-          COUNT(*) FILTER (WHERE "eventType" = 'GET_DIRECTIONS' AND "createdAt" >= ${range})::int AS directions
-        FROM "VisitorActivity"
-        WHERE "createdAt" >= ${since(Math.max(30, days))} ${t}`,
-      this.prisma.$queryRaw<{ tenantId: string; visitors: number; views: number; vdp: number; contacts: number; directions: number; lastActive: Date }[]>`
-        SELECT "tenantId",
-          COUNT(DISTINCT "visitorId")::int AS visitors,
-          COUNT(*) FILTER (WHERE "eventType" IN ('PAGE_VIEW', 'VIEW_VDP'))::int AS views,
-          COUNT(*) FILTER (WHERE "eventType" = 'VIEW_VDP')::int AS vdp,
-          COUNT(*) FILTER (WHERE "eventType" IN ('WHATSAPP_CLICK', 'CALL_CLICK'))::int AS contacts,
-          COUNT(*) FILTER (WHERE "eventType" = 'GET_DIRECTIONS')::int AS directions,
-          MAX("createdAt") AS "lastActive"
-        FROM "VisitorActivity"
-        WHERE "createdAt" >= ${range} ${t}
-        GROUP BY "tenantId"`,
+  private range(q: RangeQuery): DayRange {
+    return dayRange(q, TZ);
+  }
+
+  /** raw SQL: one dealership, or a limited login's dealerships (column of alias a) */
+  private tenantCond(tenantId: string, scope: DealerScopeList, alias = 'a'): Prisma.Sql {
+    return tenantId ? Prisma.sql`AND ${Prisma.raw(`${alias}."tenantId"`)} = ${tenantId}` : scopeSql(scope, `${alias}."tenantId"`);
+  }
+
+  /**
+   * One row per visitor (dealership + visitor id) active in the period ("vis"), with its actions in the period and
+   * its whole history up to the end of the period: a visitor is a REPEAT visitor once it has 2+ visits
+   * (a visit ends after 30 minutes without activity), also when the first visit was before the period.
+   * High intent = a call / WhatsApp click, an inquiry, a known lead, or 3+ vehicle page views.
+   */
+  private visitorCte(r: DayRange, cond: Prisma.Sql, cc: Prisma.Sql): Prisma.Sql {
+    return Prisma.sql`
+      inr AS (
+        SELECT a."tenantId", a."visitorId",
+          COUNT(*)::int AS events,
+          MAX(a."createdAt") AS "lastSeen",
+          COUNT(*) FILTER (WHERE a."eventType" = 'VIEW_VDP')::int AS vdp,
+          COUNT(DISTINCT a."vehicleId") FILTER (WHERE a."eventType" = 'VIEW_VDP')::int AS vehicles,
+          COUNT(*) FILTER (WHERE a."eventType" = 'CALL_CLICK')::int AS calls,
+          COUNT(*) FILTER (WHERE a."eventType" = 'WHATSAPP_CLICK')::int AS whatsapp,
+          COUNT(*) FILTER (WHERE a."eventType" = 'GET_DIRECTIONS')::int AS directions,
+          COUNT(*) FILTER (WHERE a."eventType" = 'FORM_START')::int AS forms,
+          COUNT(*) FILTER (WHERE a."eventType" = 'LEAD_SUBMITTED')::int AS inquiries,
+          (ARRAY_AGG(${cc} ORDER BY a."createdAt" DESC) FILTER (WHERE ${cc} IS NOT NULL))[1] AS country,
+          (ARRAY_AGG(a."city" ORDER BY a."createdAt" DESC) FILTER (WHERE a."city" IS NOT NULL))[1] AS city,
+          (ARRAY_AGG(a."region" ORDER BY a."createdAt" DESC) FILTER (WHERE a."region" IS NOT NULL))[1] AS region,
+          (ARRAY_AGG(a."deviceType" ORDER BY a."createdAt" DESC) FILTER (WHERE a."deviceType" IS NOT NULL))[1] AS "deviceType",
+          (ARRAY_AGG(a."leadId" ORDER BY a."createdAt" DESC) FILTER (WHERE a."leadId" IS NOT NULL))[1] AS "leadId"
+        FROM "VisitorActivity" a
+        WHERE a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${cond}
+        GROUP BY a."tenantId", a."visitorId"
+      ),
+      hist AS (
+        SELECT s."tenantId", s."visitorId", SUM(s.ns)::int AS sessions, MIN(s."createdAt") AS "firstSeen"
+        FROM (
+          SELECT a."tenantId", a."visitorId", a."createdAt",
+            CASE WHEN LAG(a."createdAt") OVER w IS NULL OR a."createdAt" - LAG(a."createdAt") OVER w > INTERVAL '30 minutes' THEN 1 ELSE 0 END AS ns
+          FROM "VisitorActivity" a
+          JOIN inr i ON i."tenantId" = a."tenantId" AND i."visitorId" = a."visitorId"
+          WHERE a."createdAt" < ${r.to}
+          WINDOW w AS (PARTITION BY a."tenantId", a."visitorId" ORDER BY a."createdAt")
+        ) s
+        GROUP BY s."tenantId", s."visitorId"
+      ),
+      vis AS (
+        SELECT i.*, h.sessions, h."firstSeen", (h.sessions >= 2) AS repeat,
+          (i.calls + i.whatsapp + i.inquiries > 0 OR i."leadId" IS NOT NULL OR i.vdp >= 3) AS "highIntent"
+        FROM inr i
+        JOIN hist h ON h."tenantId" = i."tenantId" AND h."visitorId" = i."visitorId"
+      )`;
+  }
+
+  /**
+   * GET /platform/visitors/overview — KPIs for "today" (12:00 AM → 12:00 AM) and the chosen period, the dealership
+   * breakdown (with call clicks), top 5 vehicles, repeat vs new visitors and visitors by country.
+   * ?range= today | yesterday | 7 | 30 | 90 | custom (&from=&to= YYYY-MM-DD) &tenantId=
+   */
+  async overview(q: RangeQuery, scope: DealerScopeList = null) {
+    const r = this.range(q);
+    const today = this.range({ range: 'today' });
+    const tenantId = clean(q.tenantId, 40);
+    const t = this.tenantCond(tenantId, scope);
+    const lw: Prisma.LeadWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
+    const cc = await this.countryExpr();
+    const cte = this.visitorCte(r, t, cc);
+
+    const [totals, todayRow, perDealer, topVehicles, segments, repeatVehicles, leadsByDealer, identified, tenants] = await Promise.all([
+      this.prisma.$queryRaw<{ visitors: number; events: number; vdp: number; whatsapp: number; calls: number; directions: number }[]>`
+        SELECT COUNT(DISTINCT (a."tenantId", a."visitorId"))::int AS visitors, COUNT(*)::int AS events,
+          COUNT(*) FILTER (WHERE a."eventType" = 'VIEW_VDP')::int AS vdp,
+          COUNT(*) FILTER (WHERE a."eventType" = 'WHATSAPP_CLICK')::int AS whatsapp,
+          COUNT(*) FILTER (WHERE a."eventType" = 'CALL_CLICK')::int AS calls,
+          COUNT(*) FILTER (WHERE a."eventType" = 'GET_DIRECTIONS')::int AS directions
+        FROM "VisitorActivity" a
+        WHERE a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}`,
+      this.prisma.$queryRaw<{ visitors: number; events: number }[]>`
+        SELECT COUNT(DISTINCT (a."tenantId", a."visitorId"))::int AS visitors, COUNT(*)::int AS events
+        FROM "VisitorActivity" a
+        WHERE a."createdAt" >= ${today.from} AND a."createdAt" < ${today.to} ${t}`,
+      this.prisma.$queryRaw<{ tenantId: string; visitors: number; vdp: number; calls: number; whatsapp: number; directions: number; lastActive: Date }[]>`
+        SELECT a."tenantId",
+          COUNT(DISTINCT a."visitorId")::int AS visitors,
+          COUNT(*) FILTER (WHERE a."eventType" = 'VIEW_VDP')::int AS vdp,
+          COUNT(*) FILTER (WHERE a."eventType" = 'CALL_CLICK')::int AS calls,
+          COUNT(*) FILTER (WHERE a."eventType" = 'WHATSAPP_CLICK')::int AS whatsapp,
+          COUNT(*) FILTER (WHERE a."eventType" = 'GET_DIRECTIONS')::int AS directions,
+          MAX(a."createdAt") AS "lastActive"
+        FROM "VisitorActivity" a
+        WHERE a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}
+        GROUP BY a."tenantId"`,
       this.prisma.$queryRaw<{ tenantId: string; vehicleId: string; title: string | null; views: number; visitors: number }[]>`
-        SELECT "tenantId", "vehicleId", MAX("vehicleTitle") AS title, COUNT(*)::int AS views, COUNT(DISTINCT "visitorId")::int AS visitors
-        FROM "VisitorActivity"
-        WHERE "eventType" = 'VIEW_VDP' AND "vehicleId" IS NOT NULL AND "createdAt" >= ${range} ${t}
-        GROUP BY "tenantId", "vehicleId"
-        ORDER BY views DESC
-        LIMIT 10`,
-      this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...lw, createdAt: { gte: range } }, _count: { _all: true } }),
-      this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...lw, createdAt: { gte: range }, visitorId: { not: null } }, _count: { _all: true } }),
-      this.prisma.tenant.findMany({ where: scope === null ? {} : { id: { in: scope } }, select: { id: true, name: true, status: true }, orderBy: { name: 'asc' } }),
-      this.feed({ tenantId, eventType: q.eventType, page: '1', pageSize: '25' }, scope),
+        SELECT a."tenantId", a."vehicleId", MAX(a."vehicleTitle") AS title, COUNT(*)::int AS views, COUNT(DISTINCT a."visitorId")::int AS visitors
+        FROM "VisitorActivity" a
+        WHERE a."eventType" = 'VIEW_VDP' AND a."vehicleId" IS NOT NULL AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}
+        GROUP BY a."tenantId", a."vehicleId"
+        ORDER BY views DESC, visitors DESC
+        LIMIT 5`,
+      this.prisma.$queryRaw<{ tenantId: string; country: string; repeat: boolean; highIntent: boolean; n: number; vdp: number }[]>`
+        WITH ${cte}
+        SELECT v."tenantId", COALESCE(v.country, '') AS country, v.repeat, v."highIntent", COUNT(*)::int AS n, SUM(v.vdp)::int AS vdp
+        FROM vis v
+        GROUP BY 1, 2, 3, 4`,
+      this.prisma.$queryRaw<{ tenantId: string; vehicleId: string; title: string | null; visitors: number; views: number }[]>`
+        WITH ${cte}
+        SELECT a."tenantId", a."vehicleId", MAX(a."vehicleTitle") AS title, COUNT(DISTINCT a."visitorId")::int AS visitors, COUNT(*)::int AS views
+        FROM "VisitorActivity" a
+        JOIN vis v ON v."tenantId" = a."tenantId" AND v."visitorId" = a."visitorId" AND v.repeat
+        WHERE a."eventType" = 'VIEW_VDP' AND a."vehicleId" IS NOT NULL AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to}
+        GROUP BY a."tenantId", a."vehicleId"
+        ORDER BY visitors DESC, views DESC
+        LIMIT 5`,
+      this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...lw, createdAt: { gte: r.from, lt: r.to } }, _count: { _all: true } }),
+      this.prisma.lead.groupBy({ by: ['tenantId'], where: { ...lw, createdAt: { gte: r.from, lt: r.to }, visitorId: { not: null } }, _count: { _all: true } }),
+      this.prisma.tenant.findMany({ where: scope === null ? {} : { id: { in: scope } }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
     ]);
 
-    const v = visitors[0] || { h24: 0, d7: 0, d30: 0, in_range: 0, vdp: 0, whatsapp: 0, calls: 0, directions: 0 };
+    const tot = totals[0] || { visitors: 0, events: 0, vdp: 0, whatsapp: 0, calls: 0, directions: 0 };
     const names = new Map(tenants.map((x) => [x.id, x.name]));
     const leadsOf = new Map(leadsByDealer.map((x) => [x.tenantId, x._count._all]));
     const idOf = new Map(identified.map((x) => [x.tenantId, x._count._all]));
     const identifiedLeads = [...idOf.values()].reduce((a, b) => a + b, 0);
+    const allLeads = [...leadsOf.values()].reduce((a, b) => a + b, 0);
     const pct = (a: number, b: number) => (b ? Math.round((a / b) * 1000) / 10 : 0);
+
+    // repeat / new / high intent and countries, from the per-visitor groups
+    let repeat = 0, highIntent = 0, seg = 0;
+    const repeatByDealer = new Map<string, number>();
+    const byCountry = new Map<string, { visitors: number; vdp: number }>();
+    for (const g of segments) {
+      const n = n0(g.n);
+      seg += n;
+      if (g.repeat) {
+        repeat += n;
+        repeatByDealer.set(g.tenantId, (repeatByDealer.get(g.tenantId) || 0) + n);
+      }
+      if (g.highIntent) highIntent += n;
+      const c = byCountry.get(g.country) || { visitors: 0, vdp: 0 };
+      c.visitors += n;
+      c.vdp += n0(g.vdp);
+      byCountry.set(g.country, c);
+    }
 
     const seen = new Set(perDealer.map((d) => d.tenantId));
     const dealers = [
       ...perDealer.map((d) => ({
         tenantId: d.tenantId, dealerSlug: d.tenantId, name: names.get(d.tenantId) || d.tenantId,
-        visitors: d.visitors, views: d.views, vdpViews: d.vdp, contactClicks: d.contacts, directionsClicks: d.directions,
-        leads: leadsOf.get(d.tenantId) || 0, identifiedLeads: idOf.get(d.tenantId) || 0,
-        conversion: pct(idOf.get(d.tenantId) || 0, d.visitors), lastActive: d.lastActive,
+        visitors: d.visitors, repeatVisitors: repeatByDealer.get(d.tenantId) || 0, vdpViews: d.vdp, callClicks: d.calls, whatsappClicks: d.whatsapp,
+        directionsClicks: d.directions, leads: leadsOf.get(d.tenantId) || 0, identifiedLeads: idOf.get(d.tenantId) || 0,
+        conversion: pct(idOf.get(d.tenantId) || 0, d.visitors), lastActive: d.lastActive as Date | null,
       })),
       // dealerships with inquiries but no tracked visits in the period (e.g. tracker not live yet)
       ...[...leadsOf.keys()].filter((id) => !seen.has(id)).map((id) => ({
-        tenantId: id, dealerSlug: id, name: names.get(id) || id, visitors: 0, views: 0, vdpViews: 0, contactClicks: 0, directionsClicks: 0,
-        leads: leadsOf.get(id) || 0, identifiedLeads: idOf.get(id) || 0, conversion: 0, lastActive: null as Date | null,
+        tenantId: id, dealerSlug: id, name: names.get(id) || id, visitors: 0, repeatVisitors: 0, vdpViews: 0, callClicks: 0, whatsappClicks: 0,
+        directionsClicks: 0, leads: leadsOf.get(id) || 0, identifiedLeads: idOf.get(id) || 0, conversion: 0, lastActive: null as Date | null,
       })),
     ].sort((a, b) => b.visitors - a.visitors || b.leads - a.leads);
 
+    const withName = <T extends { tenantId: string }>(x: T) => ({ ...x, dealerName: names.get(x.tenantId) || x.tenantId });
     return {
-      days,
+      range: { key: r.key, from: r.fromYmd, to: r.toYmd, days: r.days, timeZone: r.timeZone },
+      today: { date: today.fromYmd, timeZone: today.timeZone },
       tenantId: tenantId || null,
       kpis: {
-        events: { today: counts[0], d7: counts[1], d30: counts[2] },
-        visitors: { h24: v.h24, d7: v.d7, d30: v.d30, range: v.in_range },
-        vdpViews: v.vdp,
-        whatsappClicks: v.whatsapp,
-        callClicks: v.calls,
-        directionsClicks: v.directions,
+        today: { visitors: todayRow[0]?.visitors ?? 0, events: todayRow[0]?.events ?? 0 },
+        visitors: tot.visitors,
+        events: tot.events,
+        repeatVisitors: repeat,
+        newVisitors: Math.max(0, seg - repeat),
+        repeatPct: pct(repeat, seg),
+        highIntent,
+        vdpViews: tot.vdp,
+        whatsappClicks: tot.whatsapp,
+        callClicks: tot.calls,
+        directionsClicks: tot.directions,
+        leads: allLeads,
         identifiedLeads,
-        conversionRate: pct(identifiedLeads, v.in_range),
+        conversionRate: pct(identifiedLeads, tot.visitors),
       },
       dealers,
-      topVehicles: topVehicles.map((x) => ({ ...x, dealerName: names.get(x.tenantId) || x.tenantId })),
+      topVehicles: topVehicles.map(withName),
+      repeat: {
+        visitors: repeat,
+        pct: pct(repeat, seg),
+        topVehicles: repeatVehicles.map(withName),
+        dealers: [...repeatByDealer].map(([id, n]) => ({ tenantId: id, name: names.get(id) || id, visitors: n })).sort((a, b) => b.visitors - a.visitors),
+      },
+      countries: {
+        /** false until the country column exists / proxies send a country header */
+        tracked: [...byCountry.keys()].some((k) => !!k),
+        items: [...byCountry]
+          .map(([code, c]) => ({ code, visitors: c.visitors, vdpViews: c.vdp, pct: pct(c.visitors, seg) }))
+          .sort((a, b) => b.visitors - a.visitors),
+      },
       dealerships: tenants.map((x) => ({ id: x.id, name: x.name })),
-      feed,
     };
+  }
+
+  /**
+   * GET /platform/visitors/people — each visitor of the period ONCE (instead of every raw event), most recently active
+   * first: dealership, country, new / repeat, vehicles viewed, calls / WhatsApp / directions / inquiries, linked lead.
+   * Filters: segment=all|repeat|new, intent=high, country=US|unknown, q= (vehicle, VIN, stock #, visitor id, lead name /
+   * phone / email, city), page / pageSize. counts = the pill numbers for the period + dealership.
+   */
+  async people(q: RangeQuery & { segment?: string; intent?: string; country?: string; q?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
+    const r = this.range(q);
+    const tenantId = clean(q.tenantId, 40);
+    const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
+    const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '20', 10) || 20));
+    const cc = await this.countryExpr();
+    const cte = this.visitorCte(r, this.tenantCond(tenantId, scope), cc);
+
+    const f: Prisma.Sql[] = [];
+    if (q.segment === 'repeat') f.push(Prisma.sql`v.repeat`);
+    if (q.segment === 'new') f.push(Prisma.sql`NOT v.repeat`);
+    if (q.intent === 'high') f.push(Prisma.sql`v."highIntent"`);
+    if (q.country === 'unknown') f.push(Prisma.sql`v.country IS NULL`);
+    else if (cleanCountry(q.country)) f.push(Prisma.sql`v.country = ${cleanCountry(q.country)}`);
+    const term = clean(q.q, 80);
+    if (term) {
+      const like = `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      f.push(Prisma.sql`(
+        v."visitorId" ILIKE ${like}
+        OR v.city ILIKE ${like} OR v.region ILIKE ${like}
+        OR EXISTS (
+          SELECT 1 FROM "VisitorActivity" b LEFT JOIN "Vehicle" vh ON vh."id" = b."vehicleId"
+          WHERE b."tenantId" = v."tenantId" AND b."visitorId" = v."visitorId" AND b."vehicleId" IS NOT NULL
+            AND b."createdAt" >= ${r.from} AND b."createdAt" < ${r.to}
+            AND (b."vehicleTitle" ILIKE ${like} OR vh."vin" ILIKE ${like} OR vh."stockNumber" ILIKE ${like})
+        )
+        OR EXISTS (
+          SELECT 1 FROM "Lead" l
+          WHERE l."tenantId" = v."tenantId" AND (l."id" = v."leadId" OR l."visitorId" = v."visitorId")
+            AND (l."name" ILIKE ${like} OR l."phone" ILIKE ${like} OR l."email" ILIKE ${like})
+        )
+      )`);
+    }
+    const where = f.length ? Prisma.sql`WHERE ${Prisma.join(f, ' AND ')}` : Prisma.empty;
+
+    type Row = {
+      tenantId: string; visitorId: string; events: number; lastSeen: Date; firstSeen: Date; vdp: number; vehicles: number; calls: number; whatsapp: number;
+      directions: number; forms: number; inquiries: number; country: string | null; city: string | null; region: string | null; deviceType: string | null;
+      leadId: string | null; sessions: number; repeat: boolean; highIntent: boolean; total: number;
+    };
+    const [rows, counts] = await Promise.all([
+      this.prisma.$queryRaw<Row[]>`
+        WITH ${cte}
+        SELECT v.*, COUNT(*) OVER ()::int AS total
+        FROM vis v
+        ${where}
+        ORDER BY v."lastSeen" DESC, v."visitorId"
+        LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`,
+      this.prisma.$queryRaw<{ all: number; repeat: number; highIntent: number }[]>`
+        WITH ${cte}
+        SELECT COUNT(*)::int AS "all", COUNT(*) FILTER (WHERE v.repeat)::int AS repeat, COUNT(*) FILTER (WHERE v."highIntent")::int AS "highIntent"
+        FROM vis v`,
+    ]);
+
+    const c = counts[0] || { all: 0, repeat: 0, highIntent: 0 };
+    const base = {
+      range: { key: r.key, from: r.fromYmd, to: r.toYmd, days: r.days, timeZone: r.timeZone },
+      counts: { all: c.all, repeat: c.repeat, new: c.all - c.repeat, highIntent: c.highIntent },
+      page,
+      pageSize,
+    };
+    if (!rows.length) return { ...base, total: 0, items: [] };
+
+    // vehicles each visitor viewed in the period (latest first), leads and dealership names
+    const pairs = Prisma.join(rows.map((x) => Prisma.sql`(${x.tenantId}, ${x.visitorId})`));
+    const leadIds = [...new Set(rows.map((x) => x.leadId).filter((x): x is string => !!x))];
+    const unlinked = rows.filter((x) => !x.leadId);
+    const [viewed, byId, byVisitor, tenants] = await Promise.all([
+      this.prisma.$queryRaw<{ tenantId: string; visitorId: string; vehicleId: string; title: string | null; views: number; last: Date }[]>`
+        SELECT a."tenantId", a."visitorId", a."vehicleId", MAX(a."vehicleTitle") AS title, COUNT(*)::int AS views, MAX(a."createdAt") AS last
+        FROM "VisitorActivity" a
+        WHERE (a."tenantId", a."visitorId") IN (${pairs}) AND a."eventType" = 'VIEW_VDP' AND a."vehicleId" IS NOT NULL
+          AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to}
+        GROUP BY a."tenantId", a."visitorId", a."vehicleId"
+        ORDER BY last DESC`,
+      leadIds.length ? this.prisma.lead.findMany({ where: { id: { in: leadIds } }, select: { id: true, name: true, phone: true, email: true } }) : [],
+      unlinked.length
+        ? this.prisma.lead.findMany({
+            where: { visitorId: { in: [...new Set(unlinked.map((x) => x.visitorId))] }, tenantId: { in: [...new Set(unlinked.map((x) => x.tenantId))] } },
+            orderBy: { createdAt: 'desc' },
+            select: { id: true, name: true, phone: true, email: true, tenantId: true, visitorId: true },
+          })
+        : [],
+      this.prisma.tenant.findMany({ where: { id: { in: [...new Set(rows.map((x) => x.tenantId))] } }, select: { id: true, name: true } }),
+    ]);
+    const vehicleIds = [...new Set(viewed.map((x) => x.vehicleId))];
+    const vehicles = vehicleIds.length
+      ? await this.prisma.vehicle.findMany({ where: { id: { in: vehicleIds } }, select: { id: true, images: true, price: true, status: true } })
+      : [];
+    const vById = new Map(vehicles.map((x) => [x.id, x]));
+    const viewedBy = new Map<string, typeof viewed>();
+    for (const x of viewed) {
+      const k = `${x.tenantId}|${x.visitorId}`;
+      (viewedBy.get(k) || viewedBy.set(k, []).get(k)!).push(x);
+    }
+    const leadById = new Map(byId.map((l) => [l.id, l]));
+    const leadByVisitor = new Map<string, (typeof byVisitor)[number]>();
+    for (const l of byVisitor) if (!leadByVisitor.has(`${l.tenantId}|${l.visitorId}`)) leadByVisitor.set(`${l.tenantId}|${l.visitorId}`, l);
+    const names = new Map(tenants.map((x) => [x.id, x.name]));
+
+    return {
+      ...base,
+      total: rows[0].total,
+      items: rows.map((x) => {
+        const k = `${x.tenantId}|${x.visitorId}`;
+        const l = (x.leadId && leadById.get(x.leadId)) || leadByVisitor.get(k) || null;
+        return {
+          tenantId: x.tenantId,
+          dealerName: names.get(x.tenantId) || x.tenantId,
+          visitorId: x.visitorId,
+          country: x.country,
+          city: x.city,
+          region: x.region,
+          device: x.deviceType,
+          firstSeen: x.firstSeen,
+          lastSeen: x.lastSeen,
+          sessions: x.sessions,
+          repeat: x.repeat,
+          highIntent: x.highIntent,
+          events: x.events,
+          vdpViews: x.vdp,
+          vehiclesViewed: x.vehicles,
+          calls: x.calls,
+          whatsapp: x.whatsapp,
+          directions: x.directions,
+          forms: x.forms,
+          inquiries: x.inquiries,
+          lead: l ? { id: l.id, name: l.name, phone: l.phone, email: l.email } : null,
+          vehicles: (viewedBy.get(k) || []).slice(0, 6).map((v) => {
+            const d = vById.get(v.vehicleId);
+            return { id: v.vehicleId, title: v.title, views: v.views, image: d?.images?.[0] || null, price: d?.price != null ? Number(d.price) : null, status: d?.status || null };
+          }),
+        };
+      }),
+    };
+  }
+
+  /** GET /platform/visitors/journey?tenantId=&visitorId= — one visitor's whole journey (all visits, newest last) */
+  async journey(q: { tenantId?: string; visitorId?: string }, scope: DealerScopeList = null) {
+    const tenantId = clean(q.tenantId, 40);
+    const visitorId = cleanVisitorId(q.visitorId);
+    if (!tenantId || !visitorId || (scope !== null && !scope.includes(tenantId))) throw new NotFoundException('Visitor not found');
+    const withCountry = await this.hasColumn('country');
+    const rows = await this.prisma.visitorActivity.findMany({
+      where: { tenantId, visitorId },
+      orderBy: { createdAt: 'asc' },
+      take: 3000,
+      select: { ...ROW_SELECT, leadId: true, ...(withCountry ? { country: true } : {}) },
+    });
+    if (!rows.length) throw new NotFoundException('Visitor not found');
+    const leadId = [...rows].reverse().find((x) => x.leadId)?.leadId || null;
+    const [lead, tenant] = await Promise.all([
+      leadId
+        ? this.prisma.lead.findUnique({ where: { id: leadId }, select: { id: true, name: true, phone: true, email: true } })
+        : this.prisma.lead.findFirst({ where: { tenantId, visitorId }, orderBy: { createdAt: 'desc' }, select: { id: true, name: true, phone: true, email: true } }),
+      this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } }),
+    ]);
+    const country = [...rows].reverse().map((x) => (x as { country?: string | null }).country).find((x) => !!x) || null;
+    return { tenantId, dealerName: tenant?.name || tenantId, visitorId, country, lead, summary: summarize(rows), timeline: timeline(rows) };
+  }
+
+  /**
+   * GET /platform/visitors/top-vehicles — buyer demand per vehicle for the period: page views, unique visitors,
+   * visitors who came back to it (views 30+ minutes apart), call / WhatsApp / directions clicks on it, inquiries,
+   * and a 0–100 demand score (demandPoints, relative to the best vehicle). ?tenantId= &range… &q= (title / VIN / stock #)
+   */
+  async topVehicles(q: RangeQuery & { q?: string; limit?: string }, scope: DealerScopeList = null) {
+    const r = this.range(q);
+    const tenantId = clean(q.tenantId, 40);
+    const limit = Math.min(500, Math.max(5, parseInt(q.limit || '200', 10) || 200));
+    const t = this.tenantCond(tenantId, scope);
+    const lw: Prisma.LeadWhereInput = tenantId ? { tenantId } : scopeWhere(scope);
+
+    const [rows, leads, tenants, people] = await Promise.all([
+      this.prisma.$queryRaw<{ tenantId: string; vehicleId: string; title: string | null; views: number; visitors: number; calls: number; whatsapp: number; directions: number; inquiries: number; repeatViewers: number; lastViewed: Date }[]>`
+        WITH ev AS (
+          SELECT a."tenantId", a."vehicleId", a."visitorId", a."eventType", a."vehicleTitle", a."createdAt"
+          FROM "VisitorActivity" a
+          WHERE a."vehicleId" IS NOT NULL AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}
+        ),
+        rv AS (
+          SELECT x."tenantId", x."vehicleId", COUNT(*)::int AS n
+          FROM (
+            SELECT e."tenantId", e."vehicleId", e."visitorId"
+            FROM ev e WHERE e."eventType" = 'VIEW_VDP'
+            GROUP BY 1, 2, 3
+            HAVING MAX(e."createdAt") - MIN(e."createdAt") > INTERVAL '30 minutes'
+          ) x
+          GROUP BY 1, 2
+        )
+        SELECT e."tenantId", e."vehicleId", MAX(e."vehicleTitle") AS title,
+          COUNT(*) FILTER (WHERE e."eventType" = 'VIEW_VDP')::int AS views,
+          COUNT(DISTINCT e."visitorId") FILTER (WHERE e."eventType" = 'VIEW_VDP')::int AS visitors,
+          COUNT(*) FILTER (WHERE e."eventType" = 'CALL_CLICK')::int AS calls,
+          COUNT(*) FILTER (WHERE e."eventType" = 'WHATSAPP_CLICK')::int AS whatsapp,
+          COUNT(*) FILTER (WHERE e."eventType" = 'GET_DIRECTIONS')::int AS directions,
+          COUNT(*) FILTER (WHERE e."eventType" = 'LEAD_SUBMITTED')::int AS inquiries,
+          COALESCE(MAX(rv.n), 0)::int AS "repeatViewers",
+          MAX(e."createdAt") FILTER (WHERE e."eventType" = 'VIEW_VDP') AS "lastViewed"
+        FROM ev e
+        LEFT JOIN rv ON rv."tenantId" = e."tenantId" AND rv."vehicleId" = e."vehicleId"
+        GROUP BY e."tenantId", e."vehicleId"
+        HAVING COUNT(*) FILTER (WHERE e."eventType" = 'VIEW_VDP') > 0`,
+      this.prisma.lead.groupBy({ by: ['vehicleId'], where: { ...lw, vehicleId: { not: null }, createdAt: { gte: r.from, lt: r.to } }, _count: { _all: true } }),
+      this.prisma.tenant.findMany({ where: scope === null ? {} : { id: { in: scope } }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
+      // people who viewed at least one vehicle (each counted once, however many cars they viewed)
+      this.prisma.$queryRaw<{ n: number }[]>`
+        SELECT COUNT(DISTINCT (a."tenantId", a."visitorId"))::int AS n
+        FROM "VisitorActivity" a
+        WHERE a."eventType" = 'VIEW_VDP' AND a."vehicleId" IS NOT NULL AND a."createdAt" >= ${r.from} AND a."createdAt" < ${r.to} ${t}`,
+    ]);
+
+    const ids = [...new Set(rows.map((x) => x.vehicleId))];
+    const vehicles = ids.length
+      ? await this.prisma.vehicle.findMany({
+          where: { id: { in: ids } },
+          select: { id: true, tenantId: true, slug: true, title: true, year: true, make: true, model: true, trim: true, stockNumber: true, vin: true, price: true, mileage: true, status: true, images: true },
+        })
+      : [];
+    const vById = new Map(vehicles.map((x) => [x.id, x]));
+    const leadsOf = new Map(leads.map((x) => [x.vehicleId as string, x._count._all]));
+    const names = new Map(tenants.map((x) => [x.id, x.name]));
+
+    const term = clean(q.q, 80).toLowerCase();
+    let items = rows.map((x) => {
+      const v = vById.get(x.vehicleId);
+      const leads = Math.max(leadsOf.get(x.vehicleId) || 0, x.inquiries);
+      const name = v ? [v.year, v.make, v.model].filter(Boolean).join(' ') : '';
+      return {
+        tenantId: x.tenantId,
+        dealerName: names.get(x.tenantId) || x.tenantId,
+        vehicleId: x.vehicleId,
+        title: name || v?.title || x.title || 'Vehicle',
+        trim: v?.trim || '',
+        stockNumber: v?.stockNumber || '',
+        vin: v?.vin || '',
+        price: v?.price != null ? Number(v.price) : null,
+        mileage: v?.mileage ?? null,
+        status: v?.status || null,
+        image: v?.images?.[0] || null,
+        slug: v?.slug || null,
+        /** false = the vehicle was removed from inventory (title from the tracked events) */
+        inInventory: !!v,
+        views: x.views,
+        visitors: x.visitors,
+        repeatViewers: x.repeatViewers,
+        calls: x.calls,
+        whatsapp: x.whatsapp,
+        directions: x.directions,
+        leads,
+        lastViewed: x.lastViewed,
+        points: demandPoints({ ...x, leads }),
+        demand: 0,
+      };
+    });
+    if (term) items = items.filter((x) => [x.title, x.trim, x.stockNumber, x.vin, x.dealerName].some((s) => s.toLowerCase().includes(term)));
+    items.sort((a, b) => b.points - a.points || b.views - a.views);
+    const best = items[0]?.points || 0;
+    for (const x of items) x.demand = best ? Math.max(1, Math.round((x.points / best) * 100)) : 0;
+    const sum = (k: 'views' | 'visitors' | 'calls' | 'whatsapp' | 'leads') => items.reduce((a, x) => a + x[k], 0);
+
+    return {
+      range: { key: r.key, from: r.fromYmd, to: r.toYmd, days: r.days, timeZone: r.timeZone },
+      tenantId: tenantId || null,
+      totals: { vehicles: items.length, views: sum('views'), visitors: term ? sum('visitors') : people[0]?.n ?? 0, contacts: sum('calls') + sum('whatsapp'), leads: sum('leads') },
+      items: items.slice(0, limit),
+      dealerships: tenants.map((x) => ({ id: x.id, name: x.name })),
+    };
+  }
+
+  /** today's calendar day in the Visitor Intelligence time zone (for the admin's date pickers) */
+  todayInfo() {
+    return { today: ymdIn(TZ), timeZone: TZ };
   }
 }
 

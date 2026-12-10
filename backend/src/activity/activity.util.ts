@@ -237,3 +237,107 @@ export function timeline(rows: ActivityRow[]): TimelineItem[] {
   }
   return out;
 }
+
+/* ───────────────────────── Countries & calendar days (Visitor Intelligence) ───────────────────────── */
+
+/** ISO 3166 alpha-2 from a proxy header (CF-IPCountry, X-Vercel-IP-Country, GeoIP2); "XX" / "T1" (Tor) / junk → '' */
+export const cleanCountry = (v: unknown): string => {
+  const s = String(v ?? '').trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(s) && !['XX', 'T1', 'ZZ', 'A1', 'A2', 'O1'].includes(s) ? s : '';
+};
+
+/** a valid IANA time zone, else UTC */
+export function validTimeZone(tz: unknown): string {
+  const s = String(tz ?? '').trim();
+  if (!s) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: s });
+    return s;
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** tz offset (ms, local − UTC) at an instant */
+function offsetMs(tz: string, at: number): number {
+  const p: Record<string, string> = {};
+  for (const x of new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(at))) p[x.type] = x.value;
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - Math.floor(at / 1000) * 1000;
+}
+
+/** "2026-12-10" → the instant of 12:00 AM that day in tz (daylight-saving safe) */
+export function zonedMidnight(tz: string, ymd: string): Date {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const guess = Date.UTC(y, m - 1, d);
+  let t = guess - offsetMs(tz, guess);
+  t = guess - offsetMs(tz, t);
+  return new Date(t);
+}
+
+/** the calendar day (YYYY-MM-DD) of an instant in tz */
+export const ymdIn = (tz: string, at: number | Date = Date.now()): string =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(at));
+
+export const addDaysYmd = (ymd: string, n: number): string => {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+const okYmd = (s: unknown): s is string => typeof s === 'string' && YMD.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
+
+export type RangeKey = 'today' | 'yesterday' | '7' | '30' | '90' | 'custom';
+
+/** a period made of whole calendar days, 12:00 AM → 12:00 AM: from (inclusive) … to (exclusive) */
+export interface DayRange {
+  key: RangeKey;
+  timeZone: string;
+  fromYmd: string;
+  /** last day included */
+  toYmd: string;
+  from: Date;
+  to: Date;
+  days: number;
+}
+
+/**
+ * ?range= today | yesterday | 7 | 30 | 90 | custom (&from=YYYY-MM-DD&to=YYYY-MM-DD); old ?days= 1 | 7 | 30 | 90 still works.
+ * "Last 7 days" = today and the 6 days before it, each from midnight to midnight in the platform time zone.
+ */
+export function dayRange(q: { range?: string; days?: string; from?: string; to?: string }, tz: string, now = Date.now()): DayRange {
+  const today = ymdIn(tz, now);
+  let key = String(q.range || '') as RangeKey;
+  if (!['today', 'yesterday', '7', '30', '90', 'custom'].includes(key)) {
+    const d = String(q.days || '');
+    key = d === '1' ? 'today' : (['7', '30', '90'].includes(d) ? d : '7') as RangeKey;
+  }
+  let fromYmd = today;
+  let toYmd = today;
+  if (key === 'yesterday') fromYmd = toYmd = addDaysYmd(today, -1);
+  else if (key === '7' || key === '30' || key === '90') fromYmd = addDaysYmd(today, -(Number(key) - 1));
+  else if (key === 'custom') {
+    if (!okYmd(q.from) || !okYmd(q.to)) {
+      key = '7';
+      fromYmd = addDaysYmd(today, -6);
+    } else {
+      fromYmd = q.from <= q.to ? q.from : q.to;
+      toYmd = q.from <= q.to ? q.to : q.from;
+      if (toYmd > today) toYmd = today;
+      if (fromYmd > toYmd) fromYmd = toYmd;
+      // at most a year
+      if (addDaysYmd(fromYmd, 365) < toYmd) fromYmd = addDaysYmd(toYmd, -365);
+    }
+  }
+  const days = Math.round((Date.parse(`${toYmd}T00:00:00Z`) - Date.parse(`${fromYmd}T00:00:00Z`)) / 86400_000) + 1;
+  return { key, timeZone: tz, fromYmd, toYmd, from: zonedMidnight(tz, fromYmd), to: zonedMidnight(tz, addDaysYmd(toYmd, 1)), days };
+}
+
+/**
+ * Vehicle demand (Top viewed vehicles): raw points, shown as 0–100 relative to the best vehicle of the list.
+ *   page views 1 · unique visitors 3 · visitors who came back to it 6 · call / WhatsApp clicks 10 · directions 5 · leads 20
+ */
+export const demandPoints = (v: { views: number; visitors: number; repeatViewers: number; calls: number; whatsapp: number; directions: number; leads: number }) =>
+  v.views + v.visitors * 3 + v.repeatViewers * 6 + (v.calls + v.whatsapp) * 10 + v.directions * 5 + v.leads * 20;
