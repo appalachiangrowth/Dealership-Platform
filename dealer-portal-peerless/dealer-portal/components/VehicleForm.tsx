@@ -10,7 +10,7 @@ import { autoDescription } from '@/lib/vehicle-description';
 import { FacebookIcon } from '@/lib/facebook';
 import { FbPostModal } from './fb/FbPostModal';
 import { brandRun } from '@/lib/branding';
-import { BODY_STYLES, DRIVETRAINS, checkVin, normBodyStyle, normDrive, normVin, VinDup, checkStock, stockInUse, StockDup, STOCK_TAKEN_RE } from '@/lib/vin-check';
+import { BODY_STYLES, DRIVETRAINS, VEHICLE_TYPE_OPTIONS, checkVin, normBodyStyle, normDrive, normVin, VinDup, checkStock, stockInUse, StockDup, STOCK_TAKEN_RE } from '@/lib/vin-check';
 import { trimOptions } from '@/lib/trims';
 import { useMobileFormFocus } from '@/lib/use-mobile-form';
 import { PriceInput, rawPrice } from './PriceInput';
@@ -22,7 +22,6 @@ import { Button, Modal, cx } from './ui';
 import { vehicleName } from '@/lib/format';
 import {
   VEHICLE_MAKES,
-  VEHICLE_TYPES,
   VEHICLE_CONDITIONS,
   EXTERIOR_COLORS,
   INTERIOR_COLORS,
@@ -862,7 +861,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
               {field('make', 'Make', dl('make', 'makes-list', VEHICLE_MAKES, { placeholder: 'e.g. Toyota' }))}
               {field('model', 'Model', dl('model', 'models-list', availableModels, { placeholder: v.make ? `Models for ${v.make}…` : 'e.g. Corolla' }))}
               {field('trim', 'Trim', dl('trim', 'trims-list', trimOptions(v.make, v.model), { placeholder: 'e.g. XLT', autoComplete: 'off' }))}
-              {field('vehicleType', 'Vehicle type', dl('vehicleType', 'vehicle-types-list', VEHICLE_TYPES, { placeholder: 'e.g. Car, SUV, Truck' }))}
+              {field('vehicleType', 'Vehicle type', sel('vehicleType', VEHICLE_TYPE_OPTIONS, 'Choose…'))}
               {field('bodyStyle', 'Body style', sel('bodyStyle', BODY, 'Select body style'))}
             </div>
           </Sec>

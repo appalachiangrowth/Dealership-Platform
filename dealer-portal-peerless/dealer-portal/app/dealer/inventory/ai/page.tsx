@@ -26,7 +26,7 @@ import { AQ_CSS } from '@/components/ai/aqStyles';
 import { ChoiceSelect } from '@/components/ChoiceSelect';
 import { PhotoGrid, type PendingPhoto } from '@/components/PhotoGrid';
 import { api, mediaUrl } from '@/lib/api';
-import { BODY_STYLES, DRIVETRAINS, checkStock, checkVin, normBodyStyle, normDrive, normVin, StockDup, STOCK_TAKEN_RE, VinDup } from '@/lib/vin-check';
+import { BODY_STYLES, DRIVETRAINS, VEHICLE_TYPE_OPTIONS, checkStock, checkVin, normBodyStyle, normDrive, normVin, StockDup, STOCK_TAKEN_RE, VinDup } from '@/lib/vin-check';
 import { trimOptions } from '@/lib/trims';
 import { PriceInput, rawPrice } from '@/components/PriceInput';
 import { useMobileFormFocus } from '@/lib/use-mobile-form';
@@ -42,7 +42,7 @@ import {
 
 /* ======================= fields of the results page ======================= */
 const OPT: Record<string, string[]> = {
-  vtype: ['Car', 'Truck', 'SUV', 'Van', 'Motorcycle'],
+  vtype: VEHICLE_TYPE_OPTIONS,
   body: BODY_STYLES,
   condition: ['Used', 'New'],
   ext: ['Black', 'White', 'Silver', 'Gray', 'Blue', 'Red', 'Green', 'Brown', 'Beige', 'Gold', 'Orange', 'Yellow', 'Purple'],
@@ -2452,7 +2452,7 @@ export default function AiAddVehiclePage() {
                         Worth a quick look ({toCheck.length})
                       </div>
                       <div className="hint" style={{ padding: '0 8px 6px' }}>
-                        AI wasn’t fully sure. Already filled in; change it only if it’s wrong.
+                        Low-confidence AI values — pre-filled for you; please review and update if needed.
                       </div>
                       {toCheck.map((k) => (
                         <button key={k} type="button" className="miss-item" onClick={() => goField(k)}>

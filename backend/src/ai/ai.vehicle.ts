@@ -54,12 +54,17 @@ function mapFuel(r: Rec) {
   if (/gasoline|flexible/.test(f)) return 'Gasoline';
   return '';
 }
+/** NHTSA VehicleType → the forms' Vehicle type (Car, SUV, Truck, Van, Commercial Truck, Bus, RV / Camper, Trailer, Specialty / Off-Road, Motorcycle, Other) */
 function mapType(t: string) {
   const x = t.toLowerCase();
+  if (x.includes('trailer')) return 'Trailer';
+  if (x.includes('bus')) return 'Bus';
+  if (x.includes('motorcycle')) return 'Motorcycle';
+  if (x.includes('off road') || x.includes('low speed')) return 'Specialty / Off-Road';
+  if (x.includes('incomplete')) return 'Commercial Truck';
   if (x.includes('truck')) return 'Truck';
   if (x.includes('multipurpose') || x.includes('mpv')) return 'SUV';
-  if (x.includes('motorcycle')) return 'Motorcycle';
-  if (x.includes('bus') || x.includes('van')) return 'Van';
+  if (x.includes('van')) return 'Van';
   if (x.includes('passenger car')) return 'Car';
   return '';
 }
