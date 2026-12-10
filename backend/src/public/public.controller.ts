@@ -101,9 +101,10 @@ export class PublicController {
     @Headers('x-visitor-user-agent') vua?: string,
     @Headers('user-agent') ua?: string,
     @Headers('x-dealer-slug') slugHeader?: string,
+    @Query('tenant') tenantQuery?: string,
   ) {
     const siteHost = this.host(host, h);
-    const slug = String(b?.dealerSlug || b?.dealerId || slugHeader || '').trim().toLowerCase();
+    const slug = String(b?.dealerSlug || b?.dealerId || slugHeader || tenantQuery || '').trim().toLowerCase();
     const t = await this.leadTenant(siteHost, slug);
     return this.leads.submit(t.id, b, ip, vua || ua || '');
   }
@@ -111,7 +112,9 @@ export class PublicController {
   /**
    * Trade-in photos (storefront /api/leads/upload → here), sent BEFORE the inquiry: multipart field "photos", up to 10
    * JPG / PNG / WebP files of at most 8 MB each → { urls: ["/uploads/<dealer>/trade-in/<YYYY>/<MM>/<file>.jpeg", …] }.
-   * The inquiry (POST /public/leads) then carries those addresses in "photos". Same dealership rules as /public/leads.
+   * The inquiry (POST /public/leads) then carries those addresses in "photos". Same dealership rules as /public/leads:
+   * the website host (?host= / X-Site-Host) first, else the dealer id (X-Dealer-Slug, ?tenant= / ?dealerSlug=, or the
+   * form fields tenant / dealerSlug — the shared address https://sites.…/?tenant=<dealer>).
    */
   @Post('leads/upload')
   @HttpCode(200)
@@ -128,8 +131,12 @@ export class PublicController {
     @ClientIp() ip: string,
     @Headers('x-dealer-slug') slugHeader?: string,
     @Query('dealerSlug') slugQuery?: string,
+    @Query('tenant') tenantQuery?: string,
+    // text fields of the multipart form (multer): dealerSlug / tenant
+    @Body() form?: { dealerSlug?: string; tenant?: string },
   ) {
-    const t = await this.leadTenant(this.host(host, h), String(slugHeader || slugQuery || '').trim().toLowerCase());
+    const slug = String(slugHeader || slugQuery || tenantQuery || form?.dealerSlug || form?.tenant || '').trim().toLowerCase();
+    const t = await this.leadTenant(this.host(host, h), slug);
     return this.leads.uploadPhotos(t.id, files || [], ip);
   }
 

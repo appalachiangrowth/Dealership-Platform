@@ -270,7 +270,10 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
     const at = TRADE_ORDER.indexOf(norm(k));
     return at < 0 ? 99 : at;
   };
-  const tradeRows = trade
+  // "Vehicle: 2018 Toyota Camry SE" next to its own Year / Make / Model rows says the same thing twice
+  const has = (k: string) => trade.some(([tk]) => norm(tk) === k);
+  const tradeList = has('year') && has('make') && has('model') ? trade.filter(([k]) => !['vehicle', 'car'].includes(norm(k))) : trade;
+  const tradeRows = tradeList
     .map(([k, v], at) => ({ k: k === 'Vin' ? 'VIN' : k, v: /^(mileage|miles|odometer)$/.test(norm(k)) ? miles(v) : v, at }))
     .sort((a, b) => rank(a.k) - rank(b.k) || a.at - b.at)
     .map(({ k, v }) => [k, v] as [string, string]);

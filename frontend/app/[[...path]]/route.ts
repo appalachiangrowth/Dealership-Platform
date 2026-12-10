@@ -20,7 +20,7 @@ import { injectNav, renderCustomPage, type ChromeOpts, type CustomPage, type Foo
 import { rel, siteTokens } from '@/lib/tokens';
 import { applyFavicon, applyMediaMeta, cleanInventoryPosts, faviconResponse, hideCertified, richPostRuntime } from '@/lib/site-extras';
 import { activityTrackerScript } from '@/lib/activity-tracker';
-import { leadPhotosScript } from '@/lib/lead-photos';
+import { injectLeadPhotos } from '@/lib/lead-photos';
 import { existsSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { join, normalize } from 'path';
@@ -215,7 +215,7 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts)
   const out = await finishPage(html, ctx, theme, host, origin, o);
-  return injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || '', vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }) + leadPhotosScript());
+  return injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || '', vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle })));
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
