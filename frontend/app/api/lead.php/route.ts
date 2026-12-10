@@ -1,6 +1,7 @@
 /**
  * POST api/lead.php — the theme forms (vehicle request, contact, test drive, trade-in, financing, Pages & SEO contact
  * forms) post here, exactly as before. Saved for the dealer first, then e-mailed (backend /public/leads).
+ * Trade-in photos are uploaded before (api/leads/upload) and arrive here as "photos" (their /uploads/… addresses).
  *
  * Sent to the backend with every inquiry:
  *  · the website host (hostOf: pinned NEXT_PUBLIC_TENANT, ?tenant= / pa_tenant cookie, or the domain)
@@ -61,6 +62,8 @@ export async function POST(req: Request) {
         dealerSlug: dealer,
         // links the inquiry to the visitor's website journey (Dealership Portal › Leads)
         visitorId: visitorIdOf(req, b),
+        // trade-in photos uploaded first (api/leads/upload, lib/lead-photos.ts): "/uploads/<dealer>/trade-in/…"
+        photos: Array.isArray(b.photos) ? b.photos.slice(0, 10).map((u) => String(u).slice(0, 300)) : [],
       }),
       signal: AbortSignal.timeout(20000),
     });

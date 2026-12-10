@@ -2,12 +2,39 @@
 
 import { Suspense, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { Download, Mail, Phone, Search, Send, Trash2 } from 'lucide-react';
-import { api, download } from '@/lib/api';
+import { Camera, Download, Mail, Phone, Search, Send, Trash2 } from 'lucide-react';
+import { api, download, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
 import { Badge, Button, Card, Drawer, Empty, ErrorBox, Field, Input, Loading, PageHeader, Pagination, Select, StatusBadge, Table, Td, Textarea, cx } from '@/components/ui';
 import { ago, dateTime, vehicleName } from '@/lib/format';
+
+/** the trade-in photos the customer attached on the website: thumbnails, click = full size in a new tab */
+function TradeInPhotos({ photos }: { photos: string[] }) {
+  return (
+    <div>
+      <div className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-slate-500">
+        <Camera className="h-4 w-4" /> Trade-in photos ({photos.length})
+      </div>
+      <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+        {photos.map((u, i) => (
+          <a
+            key={u}
+            href={mediaUrl(u)}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={`Open photo ${i + 1} full size`}
+            className="group relative block aspect-[4/3] overflow-hidden rounded-lg border border-slate-200 bg-slate-100"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={`${mediaUrl(u)}?w=600`} alt={`Trade-in photo ${i + 1}`} loading="lazy" className="h-full w-full object-cover transition group-hover:scale-105" />
+            <span className="absolute bottom-1 left-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold text-white">{i + 1}</span>
+          </a>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function LeadEmail() {
   const { data, setData } = useApi('/dealer/leads/email');
@@ -109,6 +136,7 @@ function LeadDrawer({ id, onClose, onChange }: { id: string; onClose: () => void
             <p className="whitespace-pre-line text-sm text-slate-800">{data.message}</p>
             {data.vehicle && <div className="mt-3 text-xs font-semibold text-slate-600">Vehicle: {vehicleName(data.vehicle)} {data.vehicle.stockNumber && `(stock ${data.vehicle.stockNumber})`}</div>}
           </div>
+          {Array.isArray(data.photos) && data.photos.length > 0 && <TradeInPhotos photos={data.photos} />}
           {data.replies.map((r: any) => (
             <div key={r.id} className="ml-8 rounded-xl bg-blue-50 p-4">
               <div className="mb-1 text-xs text-slate-500">

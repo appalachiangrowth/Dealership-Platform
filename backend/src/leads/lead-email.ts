@@ -4,10 +4,12 @@
  *   Header   — inquiry type (Vehicle / Financing / Trade-In / Website Inquiry)
  *              "Lead Submission from Appalachian Growth Solutions • <Dealership>"
  *   Contact Details — name, phone (tel:), email (mailto:), topic — shown ONCE (copies inside the message are removed)
- *   Vehicle Details — only with a vehicle: Vehicle, Stock, VIN, Mileage, Engine, Drive Train, Price, Listing
- *   Trade-In Details — only for trade-in submissions
+ *   Trade-In Vehicle (Customer's Current Vehicle) — trade-ins: year, make, model, trim, mileage, VIN, condition …
+ *   Trade-In Photos — the photos the customer attached (thumbnails + direct links)
+ *   Vehicle Details / Vehicle Interested In (Dealership Inventory) — with a vehicle: Vehicle, Stock, VIN, Mileage,
+ *              Engine, Drive Train, Price, Listing
  *   Comments — the customer's own words + any other answers (financing company, best time to call …)
- *   Footer   — Page, Submitted (readable date / time + time zone), visitor area
+ *   (no page / time / location footer)
  *
  * Website forms send one free-text message; structured forms put "Key: Value" lines and UPPERCASE section headings
  * (FINANCING INQUIRY, INTERESTED VEHICLE, TRADE-IN VEHICLE …) in it. parseLeadMessage() sorts those lines out.
@@ -49,6 +51,10 @@ export interface ParsedMessage {
   comments: string;
   /** section headings seen (upper case), e.g. FINANCING INQUIRY */
   headings: string[];
+  /** 'heading' = the vehicle fields were under a vehicle heading (INTERESTED VEHICLE …), 'top' = loose lines */
+  vehicleSource: '' | 'heading' | 'top';
+  /** the form's own photo line ("Photos: 8 selected (could not be uploaded …)"), '' if none */
+  photosNote: string;
 }
 
 const norm = (k: string) => k.toLowerCase().replace(/[^a-z0-9#]+/g, ' ').trim();
@@ -92,8 +98,24 @@ function headingOf(line: string): string | null {
 }
 
 type Section = 'contact' | 'vehicle' | 'trade' | 'other';
+/**
+ * CURRENT VEHICLE / YOUR VEHICLE / TRADE-IN VEHICLE → the customer's own car (trade);
+ * INTERESTED VEHICLE / VEHICLE OF INTEREST → the dealership's car; TRADE-IN REQUEST (the form's title) → neither.
+ */
 const sectionOf = (h: string): Section =>
-  /TRADE/.test(h) ? 'trade' : /VEHICLE|INTERESTED|\bCAR\b/.test(h) ? 'vehicle' : /CONTACT|CUSTOMER|APPLICANT|PERSONAL|YOUR INFO/.test(h) ? 'contact' : 'other';
+  /CURRENT|YOUR (CAR|VEHICLE)|MY (CAR|VEHICLE)|TRADE[- ]?IN (VEHICLE|CAR|DETAILS|INFO)|VEHICLE TO TRADE|TRADE VEHICLE|TRADING IN|^TRADE[- ]?IN$/.test(h)
+    ? 'trade'
+    : /INTERESTED|OF INTEREST|DESIRED|LOOKING FOR|SELECTED VEHICLE|INVENTORY|WANTED/.test(h)
+      ? 'vehicle'
+      : /TRADE|FINANC|CREDIT|INQUIRY|REQUEST|APPLICATION|FORM/.test(h)
+        ? 'other'
+        : /VEHICLE|\bCAR\b/.test(h)
+          ? 'vehicle'
+          : /CONTACT|CUSTOMER|APPLICANT|PERSONAL|YOUR INFO/.test(h)
+            ? 'contact'
+            : 'other';
+
+const PHOTO_KEYS = new Set(['photos', 'photo', 'pictures', 'picture', 'images', 'image', 'vehicle photos', 'trade in photos', 'trade photos', 'attachments']);
 
 const KV = /^\s*[-•*]?\s*([A-Za-z][A-Za-z0-9 #/().'&-]{0,40}?)\s*[:：]\s*(.*)$/;
 
@@ -108,6 +130,8 @@ export function parseLeadMessage(message: string): ParsedMessage {
     details: [],
     comments: '',
     headings: [],
+    vehicleSource: '',
+    photosNote: '',
   };
   let first = '', last = '';
   let section: Section = 'other';
@@ -137,12 +161,7 @@ export function parseLeadMessage(message: string): ParsedMessage {
     const key = norm(kv![1]);
     const value = kv![2].trim();
     if (!value) continue;
-    // trade-in: its own section, or "Trade-In Year: 2015" style keys anywhere
-    const tradeKey = key.match(/^trade(?: in)?\s+(.+)$/);
-    if (section === 'trade' || (tradeKey && !['in', 'in vehicle'].includes(tradeKey[1]))) {
-      out.tradeIn.push([titleCase(section === 'trade' ? kv![1] : tradeKey ? tradeKey[1] : kv![1]), value]);
-      continue;
-    }
+    // name / phone / email: ONE Contact Details block, whichever section repeats them
     const c = CONTACT_KEYS[key];
     if (c) {
       if (c === 'first') first = value;
@@ -150,9 +169,23 @@ export function parseLeadMessage(message: string): ParsedMessage {
       else if (!out.contact[c]) out.contact[c] = value;
       continue;
     }
+    // the form's photo line: the uploaded photos get their own section instead
+    if (PHOTO_KEYS.has(key)) {
+      if (!/^(none|no|0|n\/a|-)$/i.test(value)) out.photosNote = value;
+      continue;
+    }
+    // trade-in: its own section, or "Trade-In Year: 2015" style keys anywhere
+    const tradeKey = key.match(/^trade(?: in)?\s+(.+)$/);
+    if (section === 'trade' || (tradeKey && !['in', 'in vehicle'].includes(tradeKey[1]))) {
+      out.tradeIn.push([titleCase(section === 'trade' ? kv![1] : tradeKey ? tradeKey[1] : kv![1]), value]);
+      continue;
+    }
     const v = VEHICLE_KEYS[key];
     if (v && (section === 'vehicle' || v !== 'title' || key !== 'car')) {
-      if (!out.vehicle[v]) out.vehicle[v] = value;
+      if (!out.vehicle[v]) {
+        out.vehicle[v] = value;
+        if (out.vehicleSource !== 'heading') out.vehicleSource = section === 'vehicle' ? 'heading' : 'top';
+      }
       continue;
     }
     if (section === 'vehicle' && NOISY_VEHICLE_KEYS.has(key)) continue;
@@ -184,13 +217,10 @@ export interface LeadEmailInput {
   email: string;
   topic: string;
   message: string;
-  page: string;
-  createdAt: Date;
-  timeZone: string;
-  /** "Roanoke, Virginia, US" — where the visitor was (tracker), empty if unknown */
-  visitorArea?: string;
   /** the vehicle record of the inquiry (database), when there is one */
   vehicle?: Partial<VehicleSpecs> | null;
+  /** trade-in photos the customer uploaded: full https:// links */
+  photos?: string[];
 }
 
 export interface LeadEmail {
@@ -203,14 +233,13 @@ export interface LeadEmail {
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const httpUrl = (u: string) => (/^https?:\/\/[^\s<>"]+$/i.test(u.trim()) ? u.trim() : '');
 
-/** "Thu, Dec 10, 2026, 5:59 AM EST" */
-export function formatWhen(d: Date, timeZone: string): string {
-  try {
-    return new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(d);
-  } catch {
-    return d.toUTCString();
-  }
-}
+/** the order of the trade-in vehicle's rows (anything else follows) */
+const TRADE_ORDER = ['year', 'make', 'model', 'trim', 'mileage', 'miles', 'odometer', 'vin', 'condition', 'known mechanical issues', 'mechanical issues', 'additional vehicle information', 'additional information'];
+/** answers that describe the customer's car: moved into the trade-in section when they arrive as loose lines */
+const TRADE_HINT = /condition|mechanical|additional vehicle|payoff|pay off|owe|lien|loan balance|accident|title status|clean title|exterior color|interior color|color|keys|tires|damage|smok|warning light|modification|service history/;
+
+/** "Mileage 98000" → "98,000 mi" (keeps text like "about 98k" as it is) */
+const miles = (v: string) => (/^\d[\d,\s]*$/.test(v.trim()) ? `${Number(v.replace(/[^\d]/g, '')).toLocaleString('en-US')} mi` : v);
 
 export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
   const p = parseLeadMessage(i.message);
@@ -218,13 +247,43 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
   const phone = i.phone || p.contact.phone;
   const email = i.email || p.contact.email;
   const db = i.vehicle || null;
-  const pick = (k: keyof VehicleSpecs) => String((db && db[k]) || p.vehicle[k] || '').trim();
+  const kind = inquiryKind(i.topic, p, !!db);
+  const photos = (i.photos || []).map(httpUrl).filter(Boolean).slice(0, 10);
+
+  // trade-in: loose Year / Make / Model … lines (no INTERESTED VEHICLE heading) describe the customer's own car
+  const trade: [string, string][] = [...p.tradeIn];
+  const msgVehicle = { ...p.vehicle };
+  let details = [...p.details];
+  if (kind === 'tradein') {
+    if (p.vehicleSource === 'top') {
+      const v = p.vehicle;
+      const loose: [string, string][] = [['Year', v.year], ['Make', v.make], ['Model', v.model], ['Trim', v.trim], ['Mileage', v.mileage], ['VIN', v.vin]];
+      if (!v.year && !v.make && v.title) loose.unshift(['Vehicle', v.title]);
+      for (const [k, val] of loose) if (val && !trade.some(([tk]) => norm(tk) === norm(k))) trade.push([k, val]);
+      for (const k of Object.keys(msgVehicle) as (keyof typeof msgVehicle)[]) msgVehicle[k] = '';
+    }
+    const moved = details.filter(([k]) => TRADE_HINT.test(norm(k)));
+    trade.push(...moved);
+    details = details.filter((d) => !moved.includes(d));
+  }
+  const rank = (k: string) => {
+    const at = TRADE_ORDER.indexOf(norm(k));
+    return at < 0 ? 99 : at;
+  };
+  const tradeRows = trade
+    .map(([k, v], at) => ({ k: k === 'Vin' ? 'VIN' : k, v: /^(mileage|miles|odometer)$/.test(norm(k)) ? miles(v) : v, at }))
+    .sort((a, b) => rank(a.k) - rank(b.k) || a.at - b.at)
+    .map(({ k, v }) => [k, v] as [string, string]);
+  // without uploaded photos the form's own photo note stays (e.g. "8 selected (could not be uploaded …)")
+  if (!photos.length && p.photosNote && kind === 'tradein') tradeRows.push(['Photos', p.photosNote]);
+
+  const pick = (k: keyof VehicleSpecs) => String((db && db[k]) || msgVehicle[k] || '').trim();
   const specs: VehicleSpecs = {
     title: pick('title'), stock: pick('stock'), vin: pick('vin'), mileage: pick('mileage'), engine: pick('engine'),
     drivetrain: pick('drivetrain'), price: pick('price'), listing: httpUrl(pick('listing')),
   };
+  if (!db && specs.mileage) specs.mileage = miles(specs.mileage);
   const hasVehicle = !!(specs.title || specs.stock || specs.vin);
-  const kind = inquiryKind(i.topic, p, !!db);
   const title = KIND_TITLE[kind];
   const dealer = i.dealerName || 'your dealership';
   const who = name || phone || email || 'Website visitor';
@@ -257,14 +316,10 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
         ['Listing', specs.listing ? 'View listing' : '', specs.listing || undefined],
       ]
     : [];
-  const pageUrl = httpUrl(i.page);
-  const when = formatWhen(i.createdAt, i.timeZone);
-  const footRows: [string, string, string?][] = [
-    ['Page', i.page, pageUrl || undefined],
-    ['Submitted', when],
-    ['Visitor area', i.visitorArea || ''],
-  ];
+  const vehicleTitle = kind === 'tradein' ? 'Vehicle Interested In (Dealership Inventory)' : 'Vehicle Details';
+  const tradeTitle = "Trade-In Vehicle (Customer's Current Vehicle)";
   const brand = `Lead Submission from ${LEAD_FROM_NAME} • ${dealer}`;
+  const commentsText = [p.comments, details.map(([k, v]) => `${k}: ${v}`).join('\n')].filter(Boolean).join('\n\n');
 
   /* ── plain text ── */
   const tRows = (rows: [string, string, string?][]) =>
@@ -273,10 +328,10 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
   const text = [
     `${title}\n${brand}\n${'='.repeat(Math.min(60, brand.length))}`,
     tSection('Contact Details', tRows(contactRows)),
-    tSection('Vehicle Details', tRows(vehicleRows)),
-    tSection('Trade-In Details', p.tradeIn.map(([k, v]) => `${k}: ${v}`).join('\n')),
-    tSection('Comments', [p.comments, p.details.map(([k, v]) => `${k}: ${v}`).join('\n')].filter(Boolean).join('\n\n') || '(no comments)'),
-    `\n${tRows(footRows)}\n`,
+    tSection(tradeTitle, tRows(tradeRows)),
+    tSection('Trade-In Photos', photos.map((u, n) => `Photo ${n + 1}: ${u}`).join('\n')),
+    tSection(vehicleTitle, tRows(vehicleRows)),
+    tSection('Comments', commentsText || '(no comments)'),
     `\nReply to this email to answer ${name || 'the customer'} directly.\n`,
   ].join('');
 
@@ -287,7 +342,7 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
       .filter(([, v]) => v)
       .map(
         ([k, v, href]) =>
-          `<tr><td style="padding:7px 0;width:120px;vertical-align:top;color:#64748b;font-size:13px">${esc(k)}</td><td style="padding:7px 0;vertical-align:top;color:#0f172a;font-size:14px;word-break:break-word">${link(v, href)}</td></tr>`,
+          `<tr><td style="padding:7px 0;width:150px;vertical-align:top;color:#64748b;font-size:13px">${esc(k)}</td><td style="padding:7px 0;vertical-align:top;color:#0f172a;font-size:14px;word-break:break-word">${link(v, href)}</td></tr>`,
       )
       .join('');
   const hSection = (h: string, inner: string) =>
@@ -295,9 +350,22 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
       ? `<tr><td style="padding:20px 28px 4px"><div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#1d4ed8;padding-bottom:6px;border-bottom:1px solid #e2e8f0">${esc(h)}</div>${inner}</td></tr>`
       : '';
   const table = (rows: string) => (rows ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:6px">${rows}</table>` : '');
+  // thumbnails, 3 per row (card-size copies: /uploads/…?w=600), each linking to the full photo; then direct links
+  const thumb = (u: string, n: number) =>
+    `<td width="33%" style="padding:4px;vertical-align:top"><a href="${esc(u)}" style="text-decoration:none"><img src="${esc(u + (u.includes('?') ? '&' : '?') + 'w=600')}" alt="Trade-in photo ${n + 1}" width="168" style="display:block;width:100%;max-width:168px;height:auto;border-radius:6px;border:1px solid #e2e8f0"></a></td>`;
+  const grid: string[] = [];
+  for (let r = 0; r < photos.length; r += 3) {
+    const cells = photos.slice(r, r + 3).map((u, k) => thumb(u, r + k));
+    while (cells.length < 3) cells.push('<td width="33%" style="padding:4px"></td>');
+    grid.push(`<tr>${cells.join('')}</tr>`);
+  }
+  const photosHtml = photos.length
+    ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px">${grid.join('')}</table>` +
+      `<div style="margin-top:8px;font-size:13px;color:#475569">Full size: ${photos.map((u, n) => `<a href="${esc(u)}" style="color:#1d4ed8;text-decoration:none;font-weight:600">Photo ${n + 1}</a>`).join(' &middot; ')}</div>`
+    : '';
   const commentsHtml =
     (p.comments ? `<div style="margin-top:10px;padding:12px 14px;background:#f8fafc;border-left:3px solid #1d4ed8;border-radius:4px;font-size:14px;line-height:1.55;color:#0f172a;white-space:pre-wrap">${esc(p.comments)}</div>` : '') +
-    table(hRows(p.details.map(([k, v]) => [k, v] as [string, string]))) ||
+      table(hRows(details.map(([k, v]) => [k, v] as [string, string]))) ||
     `<div style="margin-top:10px;font-size:13px;color:#94a3b8">No comments.</div>`;
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head>
 <body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
@@ -308,13 +376,12 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
 <div style="margin-top:4px;font-size:13px;color:#cbd5e1">Lead Submission from <strong style="color:#ffffff">${esc(LEAD_FROM_NAME)}</strong> &bull; ${esc(dealer)}</div>
 </td></tr>
 ${hSection('Contact Details', table(hRows(contactRows)))}
-${hSection('Vehicle Details', table(hRows(vehicleRows)))}
-${hSection('Trade-In Details', table(hRows(p.tradeIn.map(([k, v]) => [k, v] as [string, string]))))}
+${hSection(tradeTitle, table(hRows(tradeRows)))}
+${hSection('Trade-In Photos', photosHtml)}
+${hSection(vehicleTitle, table(hRows(vehicleRows)))}
 ${hSection('Comments', commentsHtml)}
-<tr><td style="padding:20px 28px 24px"><div style="border-top:1px solid #e2e8f0;padding-top:12px">${table(hRows(footRows).replace(/font-size:14px/g, 'font-size:12px').replace(/color:#0f172a/g, 'color:#475569'))}</div>
-<div style="margin-top:12px;font-size:12px;color:#94a3b8">Hit <strong>Reply</strong> to answer ${esc(name || 'the customer')} directly.</div></td></tr>
+<tr><td style="padding:16px 28px 22px"><div style="font-size:12px;color:#94a3b8">Hit <strong>Reply</strong> to answer ${esc(name || 'the customer')} directly.</div></td></tr>
 </table>
-<div style="padding-top:12px;font-size:11px;color:#94a3b8">Sent by ${esc(LEAD_FROM_NAME)} for ${esc(dealer)}</div>
 </td></tr></table></body></html>`;
 
   return { kind, subject: subject.slice(0, 250), text, html };

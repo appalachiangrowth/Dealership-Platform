@@ -411,7 +411,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   /** used in the rolling 24 hours, per kind (one query), and when the oldest one leaves the window */
   private async usage(tenantId: string, uk: string): Promise<Usage> {
     const since = new Date(Date.now() - WINDOW_MS);
-    const g = (await this.prisma.fbPostAttempt.groupBy({
+    // cast: Prisma 7's groupBy overloads do not type-check this call (orderBy / _min combination)
+    const g = (await (this.prisma.fbPostAttempt.groupBy as any)({
       by: ['kind'],
       where: { tenantId, userKey: uk, createdAt: { gt: since } },
       _count: { _all: true },

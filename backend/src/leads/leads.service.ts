@@ -1,10 +1,15 @@
-import { BadRequestException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { existsSync } from 'fs';
+import { mkdir, writeFile } from 'fs/promises';
+import { join } from 'path';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MailService } from '../mail/mail.service.js';
 import { ActivityService } from '../activity/activity.service.js';
 import { cleanVisitorId, type ActivitySummary } from '../activity/activity.util.js';
-import { clean, cleanMl, isEmail, rateLimit, toCsv } from '../common/util.js';
+import { clean, cleanMl, isEmail, randomHex, rateLimit, toCsv } from '../common/util.js';
+import { UPLOAD_ROOT, sniffImage } from '../media/media.service.js';
+import { toJpeg } from '../media/jpeg.js';
 import { LEAD_FROM_NAME, buildLeadEmail, parseLeadMessage, vehicleSpecsOf, type VehicleSpecs } from './lead-email.js';
 import type { LeadStatus, Prisma } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
@@ -20,6 +25,8 @@ export interface PublicLeadInput {
   website?: string; // honeypot
   /** anonymous website visitor id (storefront tracker): links the inquiry to the visitor's browsing history */
   visitorId?: string;
+  /** trade-in photos uploaded first with POST /public/leads/upload ("/uploads/<dealer>/trade-in/…") */
+  photos?: string[];
   /** dealership id the storefront belongs to: used only when the website host matches no dealership (public.controller) */
   dealerSlug?: string;
   dealerId?: string;
@@ -27,19 +34,23 @@ export interface PublicLeadInput {
 
 const STATUSES: LeadStatus[] = ['UNREAD', 'READ', 'REPLIED', 'CLOSED'];
 
-/** time zone of the "Submitted" time in lead e-mails (same setting as Visitor Intelligence) */
-const LEAD_TZ = (() => {
-  const tz = process.env.LEAD_EMAIL_TIMEZONE || process.env.VISITOR_TIMEZONE || process.env.PLATFORM_TIMEZONE || 'America/New_York';
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return tz;
-  } catch {
-    return 'UTC';
-  }
-})();
-
 /** display name of lead e-mails (the sender address stays the configured SMTP sender) */
 const LEAD_SENDER_NAME = (process.env.LEAD_EMAIL_FROM_NAME || '').trim() || LEAD_FROM_NAME;
+
+/** trade-in photos: at most 10 per inquiry, 8 MB each, JPG / PNG / WebP (stored as JPEG, without the camera's location data) */
+export const LEAD_PHOTO_MAX_FILES = 10;
+export const LEAD_PHOTO_MAX_BYTES = 8 * 1024 * 1024;
+const LEAD_PHOTO_TYPES = ['jpg', 'png', 'webp'];
+
+/** full address of an uploaded photo for the e-mail: the dealer's website serves /uploads/… (frontend next.config.ts) */
+function absoluteUrl(page: string, path: string): string {
+  try {
+    const base = /^https?:\/\//i.test(page) ? new URL(page).origin : (process.env.PUBLIC_UPLOADS_URL || process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+    return base ? base + path : '';
+  } catch {
+    return '';
+  }
+}
 
 const VEHICLE_EMAIL_SELECT = {
   id: true, slug: true, legacyId: true, title: true, year: true, make: true, model: true, trim: true, stockNumber: true, vin: true,
@@ -48,6 +59,7 @@ const VEHICLE_EMAIL_SELECT = {
 
 @Injectable()
 export class LeadsService {
+  private readonly log = new Logger('Leads');
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -86,8 +98,9 @@ export class LeadsService {
       vehicleLabel = [vehicle.year, vehicle.make, vehicle.model, vehicle.trim].filter(Boolean).join(' ') + (vehicle.stockNumber ? ` (stock ${vehicle.stockNumber})` : '');
     }
     const visitorId = cleanVisitorId(b.visitorId) || null;
+    const photos = this.ownPhotos(tenantId, b.photos);
     const lead = await this.prisma.lead.create({
-      data: { tenantId, name, email, phone, topic, message, page: clean(b.page, 300), vehicleId, visitorId, source: vehicleId || topic.startsWith('Vehicle') ? 'VEHICLE' : 'CONTACT' },
+      data: { tenantId, name, email, phone, topic, message, page: clean(b.page, 300), vehicleId, visitorId, photos, source: vehicleId || topic.startsWith('Vehicle') ? 'VEHICLE' : 'CONTACT' },
     });
     // the visitor's earlier (anonymous) website activity becomes part of this lead + the inquiry joins the journey
     if (visitorId) await this.activity.onLeadCreated(tenantId, lead.id, visitorId, { pagePath: lead.page, vehicleId, vehicleTitle: vehicleLabel.replace(/ \(stock [^)]*\)$/, ''), userAgent });
@@ -103,17 +116,70 @@ export class LeadsService {
         email,
         topic,
         message,
-        page: lead.page,
-        createdAt: lead.createdAt,
-        timeZone: LEAD_TZ,
-        visitorArea: visitorId ? await this.visitorArea(tenantId, visitorId) : '',
         vehicle: vehicle ? vehicleSpecsOf(vehicle, this.listingUrl(lead.page, vehicle)) : null,
+        photos: photos.map((u) => absoluteUrl(lead.page, u)).filter(Boolean),
       });
       // From: "Appalachian Growth Solutions" <configured sender>; Reply goes straight to the customer
       emailed = (await this.mail.send({ tenantId, to, subject: mail.subject, text: mail.text, html: mail.html, replyTo: email || undefined, fromName: LEAD_SENDER_NAME })).sent;
       if (emailed) await this.prisma.lead.update({ where: { id: lead.id }, data: { emailed: true } });
     }
     return { ok: true, emailed };
+  }
+
+  /**
+   * POST /public/leads/upload — trade-in photos from the website, BEFORE the inquiry is sent (the form then sends their
+   * addresses in "photos"). Up to 10 JPG / PNG / WebP files of at most 8 MB. Each is checked by its bytes (not its name),
+   * converted to JPEG when the converter is installed (drops the camera's GPS data, phone photos stand upright) and
+   * stored as uploads/<dealer>/trade-in/<YYYY>/<MM>/<random>.jpeg. Rate-limited per visitor IP and per dealership.
+   */
+  async uploadPhotos(tenantId: string, files: { buffer: Buffer; originalname?: string; size: number }[], ip: string): Promise<{ urls: string[] }> {
+    const list = (files || []).filter((f) => f?.buffer?.length);
+    if (!list.length) throw new BadRequestException('No photo received');
+    if (list.length > LEAD_PHOTO_MAX_FILES) throw new BadRequestException(`Please attach at most ${LEAD_PHOTO_MAX_FILES} photos`);
+    if (!rateLimit(`leadphotos|${ip}`, 8, 600) || !rateLimit(`leadphotos|t|${tenantId}`, 120, 3600)) {
+      throw new HttpException('Too many uploads, please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    const d = new Date();
+    const sub = [tenantId, 'trade-in', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0')].join('/');
+    await mkdir(join(UPLOAD_ROOT, sub), { recursive: true });
+    const urls: string[] = [];
+    for (const f of list) {
+      if (f.size > LEAD_PHOTO_MAX_BYTES || f.buffer.length > LEAD_PHOTO_MAX_BYTES) throw new BadRequestException('Each photo must be 8 MB or smaller');
+      const kind = sniffImage(f.buffer);
+      if (!kind || !LEAD_PHOTO_TYPES.includes(kind.ext)) throw new BadRequestException('Only JPG, PNG or WebP photos can be attached');
+      let buffer = f.buffer;
+      let ext = kind.ext === 'jpg' ? 'jpeg' : kind.ext;
+      try {
+        const jpg = await toJpeg(f.buffer);
+        if (jpg) {
+          buffer = jpg.buffer;
+          ext = 'jpeg';
+        }
+      } catch (e) {
+        this.log.warn(`Trade-in photo kept as uploaded (could not convert): ${(e as Error).message}`);
+      }
+      const name = `${randomHex(8)}.${ext}`;
+      await writeFile(join(UPLOAD_ROOT, sub, name), buffer);
+      urls.push(`/uploads/${sub}/${name}`);
+    }
+    return { urls };
+  }
+
+  /** the photo addresses sent with an inquiry: only this dealership's own trade-in uploads that exist (max 10) */
+  private ownPhotos(tenantId: string, raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const re = new RegExp(`^/uploads/${tenantId.replace(/[^a-z0-9-]/g, '')}/trade-in/\\d{4}/\\d{2}/[a-f0-9]{16}\\.(jpeg|jpg|png|webp)$`);
+    const out: string[] = [];
+    for (const v of raw) {
+      let u = String(v ?? '').trim();
+      // a full link to the website's /uploads/… is fine too
+      const at = u.indexOf('/uploads/');
+      if (at > 0) u = u.slice(at);
+      u = u.split(/[?#]/)[0];
+      if (re.test(u) && !out.includes(u) && existsSync(join(UPLOAD_ROOT, u.slice('/uploads/'.length)))) out.push(u);
+      if (out.length >= LEAD_PHOTO_MAX_FILES) break;
+    }
+    return out;
   }
 
   /** the inquiry was sent from the vehicle's own page (VDP): that page is its listing link */
@@ -128,18 +194,6 @@ export class LeadsService {
     }
     const refs = [v.slug, v.id, v.legacyId, v.stockNumber, v.vin].filter((x): x is string => !!x && x.length >= 3).map((x) => x.toLowerCase());
     return refs.some((r) => path.includes(r)) ? page : '';
-  }
-
-  /** "Roanoke, Virginia, US": where the visitor was, from the website tracker ('' if unknown) */
-  private async visitorArea(tenantId: string, visitorId: string): Promise<string> {
-    const where = { tenantId, visitorId, OR: [{ city: { not: null } }, { region: { not: null } }] };
-    const row = await this.prisma.visitorActivity
-      .findFirst({ where, orderBy: { createdAt: 'desc' }, select: { city: true, region: true, country: true } })
-      // database without the country column yet (prisma/sql/2026-12-10_visitor_country.sql)
-      .catch(() => this.prisma.visitorActivity.findFirst({ where, orderBy: { createdAt: 'desc' }, select: { city: true, region: true } }).catch(() => null));
-    if (!row) return '';
-    const country = 'country' in row ? (row as { country?: string | null }).country : null;
-    return [row.city, row.region && row.region !== row.city ? row.region : '', country].filter(Boolean).join(', ');
   }
 
   async list(tenantId: string, q: { status?: string; q?: string; page?: string; pageSize?: string }) {

@@ -20,6 +20,7 @@ import { injectNav, renderCustomPage, type ChromeOpts, type CustomPage, type Foo
 import { rel, siteTokens } from '@/lib/tokens';
 import { applyFavicon, applyMediaMeta, cleanInventoryPosts, faviconResponse, hideCertified, richPostRuntime } from '@/lib/site-extras';
 import { activityTrackerScript } from '@/lib/activity-tracker';
+import { leadPhotosScript } from '@/lib/lead-photos';
 import { FIXED_TENANT } from '@/lib/backend';
 import { existsSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
@@ -212,10 +213,11 @@ const customSlugs = (ctx: ThemeContext) => new Set((ctx.pages || []).map((p) => 
  * for single-page designs (lib/spa.ts) and the small helper scripts. Nothing changes when SEO data is unavailable.
  */
 async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
-  // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker;
+  // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
+  // trade-in photo uploader for the design's forms (lib/lead-photos.ts);
   // the dealership is the one this site is pinned to (NEXT_PUBLIC_TENANT, lib/backend.ts) / resolved from the host
   const out = await finishPage(html, ctx, theme, host, origin, o);
-  return injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }));
+  return injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }) + leadPhotosScript());
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {

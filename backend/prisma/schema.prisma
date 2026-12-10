@@ -530,6 +530,8 @@ model Lead {
   emailed   Boolean    @default(false)
   /// anonymous website visitor id (pa_vid cookie) that sent this inquiry: links the lead to its browsing history
   visitorId String?
+  /// trade-in photos the customer attached ("/uploads/<dealer>/trade-in/<YYYY>/<MM>/<file>.jpeg"), max 10
+  photos    String[]   @default([])
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
 

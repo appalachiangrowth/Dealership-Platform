@@ -1,7 +1,9 @@
-import { Body, Controller, ForbiddenException, Get, Header, Headers, Logger, NotFoundException, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Header, Headers, HttpCode, Logger, NotFoundException, Param, Post, Query, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { FilesInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
 import { PublicService } from './public.service.js';
 import type { PublicVehicleQuery, StorefrontFeedQuery } from './public.service.js';
-import { LeadsService } from '../leads/leads.service.js';
+import { LEAD_PHOTO_MAX_BYTES, LEAD_PHOTO_MAX_FILES, LeadsService } from '../leads/leads.service.js';
 import type { PublicLeadInput } from '../leads/leads.service.js';
 import { FeedsService } from '../feeds/feeds.service.js';
 import { CargurusService } from '../cargurus/cargurus.service.js';
@@ -104,6 +106,31 @@ export class PublicController {
     const slug = String(b?.dealerSlug || b?.dealerId || slugHeader || '').trim().toLowerCase();
     const t = await this.leadTenant(siteHost, slug);
     return this.leads.submit(t.id, b, ip, vua || ua || '');
+  }
+
+  /**
+   * Trade-in photos (storefront /api/leads/upload → here), sent BEFORE the inquiry: multipart field "photos", up to 10
+   * JPG / PNG / WebP files of at most 8 MB each → { urls: ["/uploads/<dealer>/trade-in/<YYYY>/<MM>/<file>.jpeg", …] }.
+   * The inquiry (POST /public/leads) then carries those addresses in "photos". Same dealership rules as /public/leads.
+   */
+  @Post('leads/upload')
+  @HttpCode(200)
+  @UseInterceptors(
+    FilesInterceptor('photos', LEAD_PHOTO_MAX_FILES, {
+      storage: memoryStorage(),
+      limits: { fileSize: LEAD_PHOTO_MAX_BYTES, files: LEAD_PHOTO_MAX_FILES, fields: 10, fieldSize: 1024, parts: LEAD_PHOTO_MAX_FILES + 10 },
+    }),
+  )
+  async leadUpload(
+    @Query('host') host: string,
+    @Headers('x-site-host') h: string,
+    @UploadedFiles() files: { buffer: Buffer; originalname: string; size: number }[],
+    @ClientIp() ip: string,
+    @Headers('x-dealer-slug') slugHeader?: string,
+    @Query('dealerSlug') slugQuery?: string,
+  ) {
+    const t = await this.leadTenant(this.host(host, h), String(slugHeader || slugQuery || '').trim().toLowerCase());
+    return this.leads.uploadPhotos(t.id, files || [], ip);
   }
 
   /** host → dealership; else the dealer id sent with the inquiry. Logs every inquiry that cannot be placed. */
