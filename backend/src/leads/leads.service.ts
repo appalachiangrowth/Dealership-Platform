@@ -5,6 +5,7 @@ import { MailService } from '../mail/mail.service.js';
 import { ActivityService } from '../activity/activity.service.js';
 import { cleanVisitorId, type ActivitySummary } from '../activity/activity.util.js';
 import { clean, cleanMl, isEmail, rateLimit, toCsv } from '../common/util.js';
+import { LEAD_FROM_NAME, buildLeadEmail, parseLeadMessage, vehicleSpecsOf, type VehicleSpecs } from './lead-email.js';
 import type { LeadStatus, Prisma } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
 
@@ -25,6 +26,25 @@ export interface PublicLeadInput {
 }
 
 const STATUSES: LeadStatus[] = ['UNREAD', 'READ', 'REPLIED', 'CLOSED'];
+
+/** time zone of the "Submitted" time in lead e-mails (same setting as Visitor Intelligence) */
+const LEAD_TZ = (() => {
+  const tz = process.env.LEAD_EMAIL_TIMEZONE || process.env.VISITOR_TIMEZONE || process.env.PLATFORM_TIMEZONE || 'America/New_York';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch {
+    return 'UTC';
+  }
+})();
+
+/** display name of lead e-mails (the sender address stays the configured SMTP sender) */
+const LEAD_SENDER_NAME = (process.env.LEAD_EMAIL_FROM_NAME || '').trim() || LEAD_FROM_NAME;
+
+const VEHICLE_EMAIL_SELECT = {
+  id: true, slug: true, legacyId: true, title: true, year: true, make: true, model: true, trim: true, stockNumber: true, vin: true,
+  mileage: true, engine: true, drivetrain: true, price: true,
+} as const;
 
 @Injectable()
 export class LeadsService {
@@ -48,12 +68,22 @@ export class LeadsService {
     if (email && !isEmail(email)) throw new BadRequestException('Please check your email address.');
     let vehicleId: string | null = null;
     let vehicleLabel = '';
-    if (b.vehicleId) {
-      const v = await this.prisma.vehicle.findFirst({ where: { tenantId, OR: [{ id: String(b.vehicleId) }, { slug: String(b.vehicleId) }, { legacyId: String(b.vehicleId) }] } });
-      if (v) {
-        vehicleId = v.id;
-        vehicleLabel = [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ') + (v.stockNumber ? ` (stock ${v.stockNumber})` : '');
-      }
+    const vehicleRef = clean(b.vehicleId, 120);
+    type EmailVehicle = Prisma.VehicleGetPayload<{ select: typeof VEHICLE_EMAIL_SELECT }>;
+    let vehicle: EmailVehicle | null = null;
+    if (vehicleRef) {
+      vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, OR: [{ id: vehicleRef }, { slug: vehicleRef }, { legacyId: vehicleRef }] }, select: VEHICLE_EMAIL_SELECT });
+    }
+    // no vehicle id sent: the stock # / VIN written in the form, if it is one of this dealership's vehicles
+    if (!vehicle) {
+      const pv = parseLeadMessage(message).vehicle;
+      const vin = pv.vin.replace(/[\s-]/g, '').toUpperCase();
+      if (/^[A-HJ-NPR-Z0-9]{11,17}$/.test(vin)) vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, vin }, select: VEHICLE_EMAIL_SELECT });
+      if (!vehicle && pv.stock) vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, stockNumber: pv.stock.slice(0, 60) }, select: VEHICLE_EMAIL_SELECT });
+    }
+    if (vehicle) {
+      vehicleId = vehicle.id;
+      vehicleLabel = [vehicle.year, vehicle.make, vehicle.model, vehicle.trim].filter(Boolean).join(' ') + (vehicle.stockNumber ? ` (stock ${vehicle.stockNumber})` : '');
     }
     const visitorId = cleanVisitorId(b.visitorId) || null;
     const lead = await this.prisma.lead.create({
@@ -65,14 +95,51 @@ export class LeadsService {
     const to = s?.leadTo || s?.email || '';
     let emailed = false;
     if (to) {
-      const text =
-        `New website inquiry\n\nName: ${name}\nPhone: ${phone}\nEmail: ${email}\nTopic: ${topic}\n` +
-        (vehicleLabel ? `Vehicle: ${vehicleLabel}\n` : '') +
-        `\n${message}\n\nPage: ${lead.page}\nTime: ${lead.createdAt.toISOString()}\n`;
-      emailed = (await this.mail.send({ tenantId, to, subject: `${s?.name || 'Website'}: ${topic} - ${name}`, text, replyTo: email })).sent;
+      const dealerName = s?.name || (await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } }))?.name || tenantId;
+      const mail = buildLeadEmail({
+        dealerName,
+        name,
+        phone,
+        email,
+        topic,
+        message,
+        page: lead.page,
+        createdAt: lead.createdAt,
+        timeZone: LEAD_TZ,
+        visitorArea: visitorId ? await this.visitorArea(tenantId, visitorId) : '',
+        vehicle: vehicle ? vehicleSpecsOf(vehicle, this.listingUrl(lead.page, vehicle)) : null,
+      });
+      // From: "Appalachian Growth Solutions" <configured sender>; Reply goes straight to the customer
+      emailed = (await this.mail.send({ tenantId, to, subject: mail.subject, text: mail.text, html: mail.html, replyTo: email || undefined, fromName: LEAD_SENDER_NAME })).sent;
       if (emailed) await this.prisma.lead.update({ where: { id: lead.id }, data: { emailed: true } });
     }
     return { ok: true, emailed };
+  }
+
+  /** the inquiry was sent from the vehicle's own page (VDP): that page is its listing link */
+  private listingUrl(page: string, v: { id: string; slug: string; legacyId: string | null; stockNumber: string; vin: string }): VehicleSpecs['listing'] {
+    if (!/^https?:\/\//i.test(page)) return '';
+    let path = '';
+    try {
+      const u = new URL(page);
+      path = decodeURIComponent(u.pathname + u.search).toLowerCase();
+    } catch {
+      return '';
+    }
+    const refs = [v.slug, v.id, v.legacyId, v.stockNumber, v.vin].filter((x): x is string => !!x && x.length >= 3).map((x) => x.toLowerCase());
+    return refs.some((r) => path.includes(r)) ? page : '';
+  }
+
+  /** "Roanoke, Virginia, US": where the visitor was, from the website tracker ('' if unknown) */
+  private async visitorArea(tenantId: string, visitorId: string): Promise<string> {
+    const where = { tenantId, visitorId, OR: [{ city: { not: null } }, { region: { not: null } }] };
+    const row = await this.prisma.visitorActivity
+      .findFirst({ where, orderBy: { createdAt: 'desc' }, select: { city: true, region: true, country: true } })
+      // database without the country column yet (prisma/sql/2026-12-10_visitor_country.sql)
+      .catch(() => this.prisma.visitorActivity.findFirst({ where, orderBy: { createdAt: 'desc' }, select: { city: true, region: true } }).catch(() => null));
+    if (!row) return '';
+    const country = 'country' in row ? (row as { country?: string | null }).country : null;
+    return [row.city, row.region && row.region !== row.city ? row.region : '', country].filter(Boolean).join(', ');
   }
 
   async list(tenantId: string, q: { status?: string; q?: string; page?: string; pageSize?: string }) {

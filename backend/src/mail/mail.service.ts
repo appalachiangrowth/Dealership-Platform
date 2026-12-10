@@ -62,7 +62,11 @@ export class MailService {
     };
   }
 
-  async send(opts: { tenantId?: string; to: string; subject: string; text: string; replyTo?: string }): Promise<SendResult> {
+  /**
+   * text = plain-text body (always sent); html = optional HTML version (mail apps show it, text is the fallback);
+   * fromName = display name to show instead of the configured one (the address stays the configured sender).
+   */
+  async send(opts: { tenantId?: string; to: string; subject: string; text: string; html?: string; replyTo?: string; fromName?: string }): Promise<SendResult> {
     const cfg = await this.config(opts.tenantId);
     if (!cfg) return { sent: false, error: 'No mail server is set up yet (Platform settings > Mail server).' };
     try {
@@ -75,10 +79,11 @@ export class MailService {
         connectionTimeout: 15_000,
       });
       await transport.sendMail({
-        from: cfg.fromName ? { name: cfg.fromName, address: cfg.from } : cfg.from,
+        from: (opts.fromName || cfg.fromName) ? { name: opts.fromName || cfg.fromName, address: cfg.from } : cfg.from,
         to: opts.to,
         subject: opts.subject.slice(0, 250),
         text: opts.text,
+        ...(opts.html ? { html: opts.html } : {}),
         replyTo: opts.replyTo || undefined,
       });
       return { sent: true, from: cfg.from };
