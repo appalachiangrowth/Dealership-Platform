@@ -3,7 +3,7 @@
 /**
  * Every "+ Add vehicle" link in the portal asks first:
  *  · Add Manually → /dealer/inventory/ai?mode=manual: VIN + Decode VIN, photos and the full form (no mode cards)
- *  · Add with AI  → /dealer/inventory/ai: Photos & VIN or Walk-around video
+ *  · Add with AI  → /dealer/inventory/ai: Photos & VIN or Walkaround video
  * (Clicks on links to /dealer/inventory/new are caught here; openAddVehicleChooser() opens it from code.)
  */
 import { useEffect, useState } from 'react';

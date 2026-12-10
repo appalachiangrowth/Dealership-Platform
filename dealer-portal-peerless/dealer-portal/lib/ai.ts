@@ -76,7 +76,7 @@ export function shrink(file: Blob, name = 'photo'): Promise<Photo> {
   });
 }
 
-/** Standard dealer order: exterior walk-around → interior → trunk/engine → details. Best front ¾ first (cover). */
+/** Standard dealer order: exterior walkaround → interior → trunk/engine → details. Best front ¾ first (cover). */
 export function arrangePhotos(list: Photo[], coverId: number | null): Photo[] {
   const rank = (p: Photo) => {
     const i = ANGLE_ORDER.indexOf(p.angle || 'other');

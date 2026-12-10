@@ -27,7 +27,7 @@ export async function checkVin(vin: string, exceptId?: string): Promise<VinDup |
 }
 
 /** body styles offered in the forms ("Pickup Truck" is now "Truck") */
-export const BODY_STYLES = ['SUV', 'Sedan', 'Truck', 'Hatchback', 'Coupe', 'Convertible', 'Wagon', 'Minivan', 'Van / Passenger Van', 'Cargo Van'];
+export const BODY_STYLES = ['SUV', 'Sedan', 'Truck', 'Hatchback', 'Coupe', 'Convertible', 'Wagon', 'Minivan', 'Van / Passenger Van', 'Cargo Van', 'Other'];
 
 /** older vehicles saved as "Pickup Truck" / "Pickup" show (and save) as "Truck" */
 export const normBodyStyle = (v: unknown) => {

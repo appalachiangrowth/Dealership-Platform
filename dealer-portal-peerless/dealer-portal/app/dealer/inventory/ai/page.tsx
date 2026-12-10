@@ -7,7 +7,7 @@
  *  · Add with AI (default) — two cards at the top:
  *     · Photos & VIN — type or scan the VIN (looks itself up), upload photos (AI reads them when it is on).
  *       The full vehicle form is always open below, so a dealer can also simply fill it in by hand.
- *     · Walk-around video — one video; AI takes the photos, VIN, mileage and spoken notes from it.
+ *     · Walkaround video — one video; AI takes the photos, VIN, mileage and spoken notes from it.
  * "Only you can answer these" (price, mileage, stock number, history) stays at the top. Every form value is tagged
  * VIN / AI / You / Needs you and can be changed; values the dealer changed are kept when AI finishes later. A VIN
  * decode, the photo reading and the video reading fill the form in place (no popups). Publishing uploads the
@@ -128,7 +128,7 @@ type You = { price: string; condition: string; owners: string; accidents: string
 type Res = { v: Record<string, string>; src: Record<string, string>; ev: Record<string, string>; ok: Record<string, boolean> };
 type Note = { kind: 'ok' | 'bad' | 'warn' | 'info'; icon: string; html: React.ReactNode };
 type AiState = 'idle' | 'waiting' | 'running' | 'done' | 'error';
-/** manual = Add Manually (VIN + Decode VIN, photos, full form) · photos = Photos & VIN · video = Walk-around video */
+/** manual = Add Manually (VIN + Decode VIN, photos, full form) · photos = Photos & VIN · video = Walkaround video */
 type Mode = 'manual' | 'photos' | 'video';
 const MANUAL_HINT = 'Enter VIN and click Decode VIN to continue.';
 // no standing hint under the VIN box (it still looks up by itself at 17 characters; decoding / error messages still show)
@@ -1275,8 +1275,10 @@ export default function AiAddVehiclePage() {
           icon: 'ℹ',
           html: (
             <>
-              <b>Tip: hold steady for 1 second at each corner of the car for more angles.</b> No sharp, whole-car photo of:{' '}
-              {vMissing.current.map((g) => ANGLE_LABEL[g] || g).join(', ')}. You can also add photos below.
+              <b>Filming tip</b>
+              <br />
+              Keep the entire vehicle in frame as you walk around it. Hold the camera steady for one second at each corner and when facing the front, rear, and
+              each side. For the interior, turn the ignition on and pause briefly on the dashboard for mileage, and on the seats.
             </>
           ),
         });
@@ -1528,6 +1530,8 @@ export default function AiAddVehiclePage() {
     ['year', 'make', 'model', 'trim', 'body', 'engine', 'fuel', 'drive', 'trans', 'ext', 'int', 'itype', 'condition', 'owners', 'accidents'].forEach((k) => {
       if (res.v[k]) facts[LABEL[k]] = res.v[k];
     });
+    const miles = Number(String(res.v.mileage || '').replace(/[^0-9]/g, ''));
+    if (miles > 0) facts.Mileage = `${miles.toLocaleString('en-US')} miles`;
     facts.Features = lines(res.v.options);
     facts['Safety features'] = lines(res.v.safety);
     if (you.notes) facts['Dealer notes'] = you.notes;
@@ -1706,7 +1710,7 @@ export default function AiAddVehiclePage() {
     const n = photos.length;
     if (mode === 'manual' || (status && !status.hasKey))
       return n ? <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>📷 {n} photo{n > 1 ? 's' : ''}. The first one is the cover; drag, ◀ ▶ or ★ to change the order.</div> : null;
-    if (mode === 'video') return n ? <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>🎥 {n} photos taken from your video and arranged in the best order. Drag, ◀ ▶ or ★ to change it.</div> : null;
+    if (mode === 'video') return n ? <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>🎥 {n} photo{n === 1 ? '' : 's'} extracted from your video and arranged in the best order. Drag to reorder.</div> : null;
     if (!n) return null;
     if (!decoded) return <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>✨ AI will read and arrange the photos as soon as the VIN is found.</div>;
     if (aiState === 'waiting' || aiState === 'running')
@@ -1918,7 +1922,7 @@ export default function AiAddVehiclePage() {
               <p>
                 {mode === 'manual'
                   ? 'Decode the VIN to fill in the details, then check and complete the form below.'
-                  : 'Choose how: Photos & VIN, or one walk-around video. The VIN and AI fill in the details; check and complete the form below.'}
+                  : 'Choose how: Photos & VIN, or one walkaround video. The VIN and AI fill in the details; check and complete the form below.'}
               </p>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
@@ -1970,7 +1974,7 @@ export default function AiAddVehiclePage() {
                 >
                   <span className="ic">🎥</span>
                   <span>
-                    <b style={{ fontSize: 15 }}>Walk-around video</b> <span className="chip s-ai">Fastest</span>
+                    <b style={{ fontSize: 15 }}>Walkaround video</b> <span className="chip s-ai">Fastest</span>
                     <br />
                     <span className="hint">Step 1: Upload one video. AI captures the VIN, photos, mileage, and spoken details.</span>
                   </span>
@@ -1984,7 +1988,7 @@ export default function AiAddVehiclePage() {
                   <div className="hd">
                     {numMark(1, vDone)}
                     <div style={{ flex: 1 }}>
-                      <h2>Walk-around video</h2>
+                      <h2>Walkaround video</h2>
                       <p>One short video around and inside the car. We take the photos, VIN and mileage from it.</p>
                     </div>
                   </div>
@@ -2062,7 +2066,7 @@ export default function AiAddVehiclePage() {
                     <h2>{mode === 'video' ? 'VIN (Found in Your Video)' : 'VIN'}</h2>
                     <p>
                       {mode === 'video'
-                        ? 'Found on the VIN sticker in your video. Double-check it here, or enter it manually if needed.'
+                        ? 'Filled in from the VIN sticker in your video. Verify it here, or enter it manually.'
                         : 'Type or scan your VIN, and we’ll fill in most of your car’s details from the official US vehicle database.'}
                     </p>
                   </div>
@@ -2151,7 +2155,7 @@ export default function AiAddVehiclePage() {
                   {numMark(mode === 'video' ? (photos.length ? 4 : 3) : 3, Number(rawPrice(you.price)) > 0 && !!String(res.v.mileage || '').trim() && !!String(res.v.stock || '').trim())}
                   <div style={{ flex: 1 }}>
                     <h2>Only You Can Answer These</h2>
-                    <p>AI won’t fill in the price, stock number, or history. If AI pulls the mileage from your photos, double-check it here.</p>
+                    <p>AI won’t fill in the price, stock number, or vehicle history. If AI detects the mileage from your photos, verify it here.</p>
                   </div>
                 </div>
                 <div className="bd">
@@ -2181,7 +2185,7 @@ export default function AiAddVehiclePage() {
                       </div>
                       {(res.src.mileage === 'ai' || res.src.mileage === 'unsure') && !!res.v.mileage && (
                         <span className="hint" style={{ color: '#5B3FD6' }}>
-                          ✨ Read by AI from the dashboard in your {mode === 'video' ? 'video' : 'photos'}. Please check it.
+                          ✨ Mileage detected by AI from your {mode === 'video' ? 'video' : 'photos'}. Please verify it.
                         </span>
                       )}
                     </div>
@@ -2256,7 +2260,7 @@ export default function AiAddVehiclePage() {
               {!formOpen && (
                 <div className="card" style={{ padding: '16px 20px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14 }}>
                   <div style={{ flex: '1 1 260px', display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <b>{mode === 'video' ? 'Upload the walk-around video to start' : 'Enter the VIN to start'}</b>
+                    <b>{mode === 'video' ? 'Upload the walkaround video to start' : 'Enter the VIN to start'}</b>
                     <span className="hint">
                       {mode === 'video'
                         ? 'Once AI processes your video, your completed vehicle form opens here automatically.'
@@ -2282,10 +2286,8 @@ export default function AiAddVehiclePage() {
                           {aiBusy ? ' · AI is still reading…' : ''}
                         </h2>
                         <p>
-                          {decodedKeys.length
-                            ? 'Filled in for you from the official VIN record and by AI. Check them in the form below and change any value.'
-                            : 'Nothing filled in yet. Fill in the form below.'}{' '}
-                          {emptyKeys.length ? `${emptyKeys.length} field${emptyKeys.length === 1 ? '' : 's'} still empty.` : 'Every field has a value.'}
+                          {decodedKeys.length ? 'Pre-filled using official VIN data and AI.' : 'Nothing filled in yet. Fill in the form below.'}{' '}
+                          {emptyKeys.length ? `${emptyKeys.length} field${emptyKeys.length === 1 ? ' is' : 's are'} still empty.` : 'Every field has a value.'}
                         </p>
                       </div>
                       {aiBusy && <span className="spin" />}

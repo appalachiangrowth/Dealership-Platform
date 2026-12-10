@@ -49,7 +49,7 @@ export const EMPTY_VEHICLE: Vehicle = {
 const TYPES = ['Car', 'Truck', 'SUV'];
 const BODY = BODY_STYLES;
 const FUEL = ['Gasoline', 'Diesel', 'Biodiesel', 'Hybrid', 'Electric'];
-const STATUS_TXT: Record<string, string> = { PUBLISHED: 'for sale', DRAFT: 'draft', SOLD: 'sold' };
+const STATUS_TXT: Record<string, string> = { PUBLISHED: 'For Sale', DRAFT: 'Draft', SOLD: 'Sold' };
 const SERVER_ONLY = ['id', 'tenantId', 'createdAt', 'updatedAt', 'soldAt', 'legacyId', 'cargurus'];
 
 const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
@@ -717,7 +717,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
               <div className="border-b border-[#EEF1F6] px-3.5 py-2 text-xs text-[#526077]">
                 {isNew ? 'New vehicle' : <>Status: <b className="text-[#0F172A]">{STATUS_TXT[status0]}</b></>}
                 <div className={cx('mt-0.5 font-semibold', left === 0 ? 'text-[#15803D]' : 'text-[#526077]')}>
-                  {left === 0 ? '✓ Everything needed is filled in' : `${left} Field${left === 1 ? '' : 's'} remaining`}
+                  {left === 0 ? '✓ All required fields are complete.' : `${left} Field${left === 1 ? '' : 's'} remaining`}
                 </div>
               </div>
               {!isNew && status0 === 'PUBLISHED' && tenant && (
@@ -801,7 +801,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
               </button>
             </div>
             <span className={cx('text-xs font-semibold', left === 0 ? 'text-[#15803D]' : 'text-[#526077]')}>
-              {left === 0 ? '✓ Everything needed is filled in' : `${left} Field${left === 1 ? '' : 's'} remaining`}
+              {left === 0 ? '✓ All required fields are complete.' : `${left} Field${left === 1 ? '' : 's'} remaining`}
             </span>
           </div>
         </div>
@@ -1005,7 +1005,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
               <div className="mx-5 mb-[18px] flex items-start gap-2.5 rounded-[10px] border border-[#BBE5CB] bg-[#E8F7EE] px-3.5 py-3">
                 <CheckCircle2 className="mt-px h-[18px] w-[18px] shrink-0 text-[#15803D]" />
                 <span className="text-[13px] text-[#14532D]">
-                  <b>All set.</b> Press <b>{publishLabel}</b> to put it live.
+                  <b>All set!</b> Click <b>&lsquo;{publishLabel}&rsquo;</b> to publish it.
                 </span>
               </div>
             )}

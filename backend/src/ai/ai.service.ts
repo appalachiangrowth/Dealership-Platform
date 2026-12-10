@@ -304,14 +304,28 @@ export class AiService {
   async writeDescription(tenantId: string, body: { facts?: unknown }) {
     this.guard(tenantId);
     const facts = body.facts && typeof body.facts === 'object' ? body.facts : {};
-    const prompt = `Write a vehicle listing description for a car dealership website.
+    const prompt = `Write the description for a vehicle listing on a car dealership's website.
 
-RULES
-- 70 to 120 words, friendly and professional, plain text, no headings, no emojis.
-- Use ONLY the facts in the JSON below. Do not add features, condition claims, history, warranty, financing or anything not listed.
-- If previous owners or accidents are given, you may mention them exactly as given; if missing, do not mention them.
-- Do not mention the price or VIN.
-- End with one short invitation to contact or visit the dealership named in the facts.
+STRUCTURE (plain text, 2 or 3 short paragraphs, 90 to 150 words; no headings, bullet symbols, markdown or emojis)
+1. Open with the vehicle itself: Year, Make, Model and Trim, and its strongest real appeal shown by the facts (for example
+   4x4 diesel towing capability, low mileage, a well-equipped trim, a sought-after colour combination).
+   Never open with "Welcome", the dealership's name, "We are pleased", "Check out", "Look no further" or a question.
+2. Present the key specs and equipment in specific, natural sentences: engine, transmission, drivetrain, mileage,
+   exterior and interior colour / material, the most useful features and safety features, and the dealer's notes or
+   history exactly as given. Group related items; name concrete features instead of vague praise.
+3. Finish with ONE short, welcoming call to action that names the dealership, e.g. inviting the buyer to schedule a test
+   drive or reach out with questions.
+
+TONE
+- An experienced salesperson writing for a buyer: confident, clear and specific. Every sentence must carry information.
+- No filler or clichés: never write "reliable option for your driving needs", "straightforward", "capable experience",
+  "pleased to offer", "we invite you", "don't miss out", "won't last long", "look no further", "this gem", "must-see".
+
+FACTS ONLY
+- Use ONLY the facts in the JSON below; skip any that are empty. Never invent features, condition, history, warranty,
+  inspections, financing, or claims such as "one owner", "accident-free", "clean history" or "well maintained".
+- Previous owners or accidents: mention them only exactly as given; if missing, do not mention them.
+- Never mention the price or the VIN. Mileage only when it is given (write it like "48,200 miles").
 
 FACTS:
 ${JSON.stringify(facts, null, 2).slice(0, 8000)}

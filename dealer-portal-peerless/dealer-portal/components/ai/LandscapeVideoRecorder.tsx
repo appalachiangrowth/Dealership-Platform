@@ -615,7 +615,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
       ref={containerRef}
       role="dialog"
       aria-modal="true"
-      aria-label="Walk-around video recorder"
+      aria-label="Walkaround video recorder"
       className="lvr-root"
       style={{
         background: stage === 'camera' ? '#000' : 'rgba(15, 23, 42, 0.72)',
@@ -660,7 +660,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               >
                 Before You Record
               </span>
-              <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>How to Film the Walk-Around</h2>
+              <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>How to Film the Walkaround</h2>
             </div>
             <button
               type="button"
