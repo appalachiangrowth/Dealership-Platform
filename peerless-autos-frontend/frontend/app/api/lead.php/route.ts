@@ -114,7 +114,9 @@ export async function POST(req: Request) {
         topic: b.topic ?? 'Website inquiry',
         // the design's own photo line ("Photos: 5 attached") → what really arrived
         message: photos.length ? String(b.message ?? '').replace(/^[ \t]*(photos?|pictures?|images?)[ \t]*:[^\n]*$/im, `Photos: ${photos.length} uploaded`) : b.message ?? '',
-        page: b.page ?? '',
+        // the page the form was sent from (the backend builds the e-mail's "View listing" link on that website);
+        // designs that leave it out: the browser's Referer
+        page: String(b.page ?? '').trim() || req.headers.get('referer') || '',
         vehicleId: b.vehicleId ?? '',
         dealerSlug: dealer,
         // links the inquiry to the visitor's website journey (Dealership Portal › Leads)

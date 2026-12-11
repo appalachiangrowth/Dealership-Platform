@@ -7,10 +7,11 @@ import { AuditService } from '../audit/audit.service.js';
 import { MailService } from '../mail/mail.service.js';
 import { ActivityService } from '../activity/activity.service.js';
 import { cleanVisitorId, type ActivitySummary } from '../activity/activity.util.js';
-import { clean, cleanMl, isEmail, randomHex, rateLimit, toCsv } from '../common/util.js';
+import { clean, cleanMl, isEmail, randomHex, rateLimit, sitesDomains, toCsv } from '../common/util.js';
+import { DEFAULT_INVENTORY_BASE } from '../seo/seo.util.js';
 import { UPLOAD_ROOT, sniffImage } from '../media/media.service.js';
 import { toJpeg } from '../media/jpeg.js';
-import { LEAD_FROM_NAME, buildLeadEmail, parseLeadMessage, vehicleSpecsOf, type VehicleSpecs } from './lead-email.js';
+import { LEAD_FROM_NAME, buildLeadEmail, parseLeadMessage, repairListingUrl, vehicleSpecsOf } from './lead-email.js';
 import type { LeadStatus, Prisma } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
 
@@ -57,6 +58,28 @@ const VEHICLE_EMAIL_SELECT = {
   mileage: true, engine: true, drivetrain: true, price: true,
 } as const;
 
+const isLocalHost = (h: string) => /(^|\.)localhost$|^127\.|^0\.0\.0\.0$|^\[?::1\]?$/i.test(h);
+
+/**
+ * The vehicle a website address points at: vehicle.html?id=<id> (any folder), #/vehicle/<id>, or the clean address
+ * /<base>/<slug> → "<id>" / "<slug>"; "" when the address is not a vehicle page.
+ */
+function listingRef(url: string): string {
+  const u0 = repairListingUrl(url);
+  if (!u0) return '';
+  try {
+    const u = new URL(u0);
+    const id = u.searchParams.get('id');
+    if (/\/vehicle(?:\.html?)?$/i.test(u.pathname) && id) return id.trim();
+    const hash = u.hash.match(/#\/?vehicles?\/([^/?#]+)/i);
+    if (hash) return decodeURIComponent(hash[1]);
+    const parts = u.pathname.split('/').filter(Boolean);
+    return parts.length === 2 && /^[a-z0-9-]{3,160}$/i.test(parts[1]) && !/\.html?$/i.test(parts[1]) ? decodeURIComponent(parts[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
 @Injectable()
 export class LeadsService {
   private readonly log = new Logger('Leads');
@@ -84,13 +107,16 @@ export class LeadsService {
     type EmailVehicle = Prisma.VehicleGetPayload<{ select: typeof VEHICLE_EMAIL_SELECT }>;
     let vehicle: EmailVehicle | null = null;
     if (vehicleRef) {
-      vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, OR: [{ id: vehicleRef }, { slug: vehicleRef }, { legacyId: vehicleRef }] }, select: VEHICLE_EMAIL_SELECT });
+      vehicle = await this.vehicleByRef(tenantId, vehicleRef);
     }
     // no vehicle id sent: the stock # / VIN written in the form, if it is one of this dealership's vehicles
     if (!vehicle) {
       const pv = parseLeadMessage(message).vehicle;
+      // the listing link the design wrote into the form (financing / trade-in forms: "Listing: …vehicle.html?id=…")
+      const ref = listingRef(pv.listing) || listingRef(String(b.page || ''));
+      if (ref) vehicle = await this.vehicleByRef(tenantId, ref);
       const vin = pv.vin.replace(/[\s-]/g, '').toUpperCase();
-      if (/^[A-HJ-NPR-Z0-9]{11,17}$/.test(vin)) vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, vin }, select: VEHICLE_EMAIL_SELECT });
+      if (!vehicle && /^[A-HJ-NPR-Z0-9]{11,17}$/.test(vin)) vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, vin }, select: VEHICLE_EMAIL_SELECT });
       if (!vehicle && pv.stock) vehicle = await this.prisma.vehicle.findFirst({ where: { tenantId, stockNumber: pv.stock.slice(0, 60) }, select: VEHICLE_EMAIL_SELECT });
     }
     if (vehicle) {
@@ -116,7 +142,7 @@ export class LeadsService {
         email,
         topic,
         message,
-        vehicle: vehicle ? vehicleSpecsOf(vehicle, this.listingUrl(lead.page, vehicle)) : null,
+        vehicle: vehicle ? vehicleSpecsOf(vehicle, await this.listingUrl(tenantId, lead.page, vehicle.id)) : null,
         photos: photos.map((u) => absoluteUrl(lead.page, u)).filter(Boolean),
       });
       // From: "Appalachian Growth Solutions" <configured sender>; Reply goes straight to the customer
@@ -182,18 +208,71 @@ export class LeadsService {
     return out;
   }
 
-  /** the inquiry was sent from the vehicle's own page (VDP): that page is its listing link */
-  private listingUrl(page: string, v: { id: string; slug: string; legacyId: string | null; stockNumber: string; vin: string }): VehicleSpecs['listing'] {
-    if (!/^https?:\/\//i.test(page)) return '';
-    let path = '';
+  /** a vehicle of this dealership by its id / slug / legacy id or its clean address slug (SEO & URLs) */
+  private async vehicleByRef(tenantId: string, ref: string) {
+    const r = ref.slice(0, 160);
+    const v = await this.prisma.vehicle.findFirst({ where: { tenantId, OR: [{ id: r }, { slug: r }, { legacyId: r }] }, select: VEHICLE_EMAIL_SELECT });
+    if (v) return v;
+    const sv = await this.prisma.seoVehicle.findUnique({ where: { tenantId_slug: { tenantId, slug: r.toLowerCase() } }, select: { vehicleId: true } });
+    return sv ? this.prisma.vehicle.findFirst({ where: { tenantId, id: sv.vehicleId }, select: VEHICLE_EMAIL_SELECT }) : null;
+  }
+
+  /**
+   * "View listing" in the lead e-mail — the same for every inquiry type (vehicle, financing, trade-in) and every
+   * dealership (shared address ?tenant=…, own sub-domain or own domain like peerlessautosales1.com):
+   *  · the website: the one the visitor sent the form from (page) — the dealer's live domain; else the dealership's
+   *    own domain (Platform Admin › Dealers › Domains), its website address, or the shared address with ?tenant=
+   *  · the page: the vehicle's clean address /<inventory base>/<clean slug> (SEO & URLs — the address the storefronts
+   *    really serve), else vehicle.html?id=<id>, which every storefront 301s to that clean address
+   *  · ?tenant=<dealer> only on the shared address (sites.…), never on a dealer's own domain
+   */
+  private async listingUrl(tenantId: string, page: string, vehicleId: string): Promise<string> {
     try {
-      const u = new URL(page);
-      path = decodeURIComponent(u.pathname + u.search).toLowerCase();
-    } catch {
+      const site = await this.siteOf(tenantId, page);
+      if (!site.origin) return '';
+      const [seo, sv] = await Promise.all([
+        this.prisma.seoSettings.findUnique({ where: { tenantId }, select: { inventoryBase: true } }),
+        this.prisma.seoVehicle.findUnique({ where: { vehicleId }, select: { slug: true, tenantId: true } }),
+      ]);
+      const base = (seo?.inventoryBase || DEFAULT_INVENTORY_BASE).replace(/^\/+|\/+$/g, '') || DEFAULT_INVENTORY_BASE;
+      const u = new URL(sv?.slug && sv.tenantId === tenantId ? `/${base}/${encodeURIComponent(sv.slug)}` : '/vehicle.html', site.origin);
+      if (!(sv?.slug && sv.tenantId === tenantId)) u.searchParams.set('id', vehicleId);
+      if (site.tenant) u.searchParams.set('tenant', site.tenant);
+      return u.toString();
+    } catch (e) {
+      this.log.warn(`listing link for vehicle ${vehicleId}: ${(e as Error).message}`);
       return '';
     }
-    const refs = [v.slug, v.id, v.legacyId, v.stockNumber, v.vin].filter((x): x is string => !!x && x.length >= 3).map((x) => x.toLowerCase());
-    return refs.some((r) => path.includes(r)) ? page : '';
+  }
+
+  /** the dealership's live website for links in e-mails: { origin, tenant: the ?tenant= the address needs or "" } */
+  private async siteOf(tenantId: string, page: string): Promise<{ origin: string; tenant: string }> {
+    const shared = sitesDomains();
+    const sharedTenant = (host: string) => (shared.includes(host) ? tenantId : '');
+    if (/^https?:\/\//i.test(page)) {
+      try {
+        const u = new URL(page);
+        const host = u.hostname.toLowerCase();
+        if (!isLocalHost(host)) return { origin: u.origin, tenant: u.searchParams.get('tenant') ? tenantId : sharedTenant(host) };
+      } catch {
+        /* not an address: the dealership's own website below */
+      }
+    }
+    const [domains, s] = await Promise.all([
+      this.prisma.tenantDomain.findMany({ where: { tenantId }, orderBy: { isPrimary: 'desc' }, select: { domain: true } }),
+      this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { siteUrl: true } }),
+    ]);
+    const own = domains.map((d) => d.domain.toLowerCase()).find((d) => !isLocalHost(d) && !shared.includes(d));
+    if (own) return { origin: `https://${own}`, tenant: '' };
+    if (s?.siteUrl && /^https?:\/\//i.test(s.siteUrl)) {
+      try {
+        const u = new URL(s.siteUrl);
+        if (!isLocalHost(u.hostname)) return { origin: u.origin, tenant: sharedTenant(u.hostname.toLowerCase()) };
+      } catch {
+        /* ignore a broken website address */
+      }
+    }
+    return shared[0] ? { origin: `https://${shared[0]}`, tenant: tenantId } : { origin: '', tenant: '' };
   }
 
   async list(tenantId: string, q: { status?: string; q?: string; page?: string; pageSize?: string }) {

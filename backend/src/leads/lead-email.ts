@@ -233,6 +233,16 @@ export interface LeadEmail {
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const httpUrl = (u: string) => (/^https?:\/\/[^\s<>"]+$/i.test(u.trim()) ? u.trim() : '');
 
+/**
+ * A listing link written by a website design: the theme scripts build "<this folder>/vehicle.html?id=…", which on a
+ * clean vehicle address (/inventory/2017-toyota-tacoma-sr5) became /inventory/vehicle.html?id=… → Page not found.
+ * Every storefront serves vehicle.html at the root (it 301s to the vehicle's clean address), so the folder is dropped.
+ */
+export function repairListingUrl(u: string): string {
+  const url = httpUrl(u);
+  return url.replace(/^(https?:\/\/[^/?#]+)\/(?:[^?#]*\/)?vehicle\.html?(?=[?#]|$)/i, '$1/vehicle.html');
+}
+
 /** the order of the trade-in vehicle's rows (anything else follows) */
 const TRADE_ORDER = ['year', 'make', 'model', 'trim', 'mileage', 'miles', 'odometer', 'vin', 'condition', 'known mechanical issues', 'mechanical issues', 'additional vehicle information', 'additional information'];
 /** answers that describe the customer's car: moved into the trade-in section when they arrive as loose lines */
@@ -283,7 +293,7 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
   const pick = (k: keyof VehicleSpecs) => String((db && db[k]) || msgVehicle[k] || '').trim();
   const specs: VehicleSpecs = {
     title: pick('title'), stock: pick('stock'), vin: pick('vin'), mileage: pick('mileage'), engine: pick('engine'),
-    drivetrain: pick('drivetrain'), price: pick('price'), listing: httpUrl(pick('listing')),
+    drivetrain: pick('drivetrain'), price: pick('price'), listing: repairListingUrl(pick('listing')),
   };
   if (!db && specs.mileage) specs.mileage = miles(specs.mileage);
   const hasVehicle = !!(specs.title || specs.stock || specs.vin);
@@ -374,9 +384,9 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
 <body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 12px"><tr><td align="center">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e2e8f0">
-<tr><td style="background:#0f172a;padding:22px 28px">
+<tr><td bgcolor="#374151" style="background:#374151;background-color:#374151;padding:22px 28px">
 <div style="font-size:22px;font-weight:800;color:#ffffff;letter-spacing:-.01em">${esc(title)}</div>
-<div style="margin-top:4px;font-size:13px;color:#cbd5e1">Lead Submission from <strong style="color:#ffffff">${esc(LEAD_FROM_NAME)}</strong> &bull; ${esc(dealer)}</div>
+<div style="margin-top:4px;font-size:13px;color:#e5e7eb">Lead Submission from <strong style="color:#ffffff">${esc(LEAD_FROM_NAME)}</strong> &bull; ${esc(dealer)}</div>
 </td></tr>
 ${hSection('Contact Details', table(hRows(contactRows)))}
 ${hSection(tradeTitle, table(hRows(tradeRows)))}
