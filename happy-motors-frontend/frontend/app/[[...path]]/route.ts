@@ -21,6 +21,7 @@ import { rel, siteTokens } from '@/lib/tokens';
 import { applyFavicon, applyMediaMeta, cleanInventoryPosts, faviconResponse, hideCertified, richPostRuntime } from '@/lib/site-extras';
 import { activityTrackerScript } from '@/lib/activity-tracker';
 import { injectLeadPhotos } from '@/lib/lead-photos';
+import { injectStorefrontUx } from '@/lib/storefront-ux';
 import { FIXED_TENANT } from '@/lib/backend';
 import { existsSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
@@ -217,7 +218,7 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts);
   // the dealership is the one this site is pinned to (NEXT_PUBLIC_TENANT, lib/backend.ts) / resolved from the host
   const out = await finishPage(html, ctx, theme, host, origin, o);
-  return injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle })));
+  return injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {

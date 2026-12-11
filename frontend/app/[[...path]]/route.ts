@@ -21,6 +21,7 @@ import { rel, siteTokens } from '@/lib/tokens';
 import { applyFavicon, applyMediaMeta, cleanInventoryPosts, faviconResponse, hideCertified, richPostRuntime } from '@/lib/site-extras';
 import { activityTrackerScript } from '@/lib/activity-tracker';
 import { injectLeadPhotos } from '@/lib/lead-photos';
+import { injectStorefrontUx } from '@/lib/storefront-ux';
 import { existsSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { join, normalize } from 'path';
@@ -213,9 +214,10 @@ const customSlugs = (ctx: ThemeContext) => new Set((ctx.pages || []).map((p) => 
  */
 async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
   // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
-  // trade-in photo uploader for the design's forms (lib/lead-photos.ts)
+  // trade-in photo uploader for the design's forms (lib/lead-photos.ts), and the storefront touches every design gets
+  // (live inventory filters, inquiry form below the details on phones, "Ask about this vehicle" → that form: lib/storefront-ux.ts)
   const out = await finishPage(html, ctx, theme, host, origin, o);
-  return injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || '', vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle })));
+  return injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || '', vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
