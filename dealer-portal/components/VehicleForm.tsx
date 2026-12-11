@@ -74,7 +74,7 @@ const TIPS: Record<string, string> = {
   vehicleType: 'The general category of vehicle. It decides which section of your website the vehicle is listed in.',
   bodyStyle: 'The shape of the vehicle: sedan, SUV, pickup, coupe and so on. Facebook Marketplace needs this to list the vehicle.',
   price: 'The selling price buyers see, in US dollars. It must be more than $0.',
-  processingFee: 'Any documentation or processing fee added at the time of sale. It is added to the price CarGurus shows. Leave empty if you do not charge one.',
+  processingFee: 'Your documentation or processing fee for this vehicle. New vehicles start with the default fee from Business details; change it here for this vehicle only. It is never added to the price CarGurus shows. Leave empty if you do not charge one.',
   msrp: 'The manufacturer’s suggested retail price when the vehicle was new. Optional; shown to buyers as a comparison.',
   mileage: 'The current odometer reading, in miles. Facebook Marketplace needs more than 0.',
   vin: 'The 17-character Vehicle Identification Number. You will find it on the dashboard at the bottom of the windshield, or on the driver’s door frame. It never contains the letters I, O or Q.',
@@ -313,11 +313,25 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     setV((x) => ({ ...x, [k]: val }));
   };
 
+  // Business details: the default processing fee (pre-filled in a NEW vehicle) and the dealership for the description
+  const [dealerInfo, setDealerInfo] = useState<{ name?: string; city?: string; state?: string; phone?: string; fee?: number | null }>({});
+  useEffect(() => {
+    api('/dealer/vehicles/defaults')
+      .then((r: { processingFee?: number | null; dealer?: { name?: string; city?: string; state?: string; phone?: string } }) => {
+        const fee = Number(r?.processingFee) || 0;
+        setDealerInfo({ ...(r?.dealer || {}), fee: fee || null });
+        if (isNew && fee > 0 && !String(initial.processingFee ?? '').trim())
+          setV((x) => (String(x.processingFee ?? '').trim() ? x : { ...x, processingFee: String(fee) }));
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (!descAuto) return;
-    const t = autoDescription(v, lines(featText), lines(safeText));
+    const t = autoDescription(v, lines(featText), lines(safeText), { name: dealerInfo.name || tenant?.name, fee: dealerInfo.fee });
     if (t !== (v.description || '')) setV((x) => ({ ...x, description: t }));
-  }, [descAuto, v, featText, safeText]);
+  }, [descAuto, v, featText, safeText, dealerInfo, tenant?.name]);
 
   // the rest of the inventory: "already in your inventory" warning + duplicate VIN / stock checks
   useEffect(() => {

@@ -14,6 +14,7 @@ import {
   type Action, type Car, type Change, type DealerSnap, type LeadRow,
 } from './ai.actions.js';
 import { aiAllowed, aiConfig, AiError, aiText, claudeCall, claudeText, extractJson, httpJson, oaiCall, visionModelInUse } from './ai.provider.js';
+import { cleanListingText } from '../vehicles/listing-description.js';
 import { FINGERPRINT_RE, VERSION_RE, videoCacheGet as cacheGet, videoCacheKey, videoCachePut as cachePut } from './ai.video-cache.js';
 import { bottomEdgeOf, CHECK_FACING, CHECK_VIEWS, CLOSEUP_PROMPT, EDGE_TO_ROT, FAST_RULES, FAST_SHAPE, mapNhtsa, normalize, normFrames, normVideoFrames, PHOTO_PROBLEMS, UPRIGHT_PROMPT, VIDEO_RULES, VIDEO_SERVER_VERSION, VIDEO_SHAPE, vinOk } from './ai.vehicle.js';
 
@@ -126,7 +127,7 @@ export class AiService {
       usage = j.usage ?? null;
     }
     const f = normalize(raw);
-    f.description = String(raw?.description ?? '').trim();
+    f.description = cleanListingText(raw?.description);
     f.photos = normFrames(raw?.photos, imgs.length);
     f.best_cover_photo = Number.isFinite(Number(raw?.best_cover_photo)) && raw?.best_cover_photo !== null ? Math.trunc(Number(raw.best_cover_photo)) : null;
     return { findings: f, usage, model: c.model, ms: Date.now() - t0 };
@@ -304,35 +305,30 @@ export class AiService {
   async writeDescription(tenantId: string, body: { facts?: unknown }) {
     this.guard(tenantId);
     const facts = body.facts && typeof body.facts === 'object' ? body.facts : {};
-    const prompt = `Write the description for a vehicle listing on a car dealership's website.
+    // The AI writes only the middle of the dealership description: short factual sentences. The portal / CarGurus
+    // writer (vehicles/listing-description.ts) adds "YEAR MAKE MODEL TRIM" before them and "Come check it out before
+    // it's gone. We have a $… processing fee." plus the "197k miles White $6500 <VIN>" line after them.
+    const prompt = `Write the notes of a used-car listing for a small car dealership, in the dealer's own plain style.
 
-STRUCTURE (plain text, 2 or 3 short paragraphs, 90 to 150 words; no headings, bullet symbols, markdown or emojis)
-1. Open with the vehicle itself: Year, Make, Model and Trim, and its strongest real appeal shown by the facts (for example
-   4x4 diesel towing capability, low mileage, a well-equipped trim, a sought-after color combination).
-   Never open with "Welcome", the dealership's name, "We are pleased", "Check out", "Look no further" or a question.
-2. Present the key specs and equipment in specific, natural sentences: engine, transmission, drivetrain, mileage,
-   exterior and interior color / material, the most useful features and safety features, and the dealer's notes or
-   history exactly as given. Group related items; name concrete features instead of vague praise.
-3. Finish with ONE short, welcoming call to action that names the dealership, e.g. inviting the buyer to schedule a test
-   drive or reach out with questions.
+STYLE (match this example exactly in tone and sentence length):
+"Clean Title. Only 2 owners per Autocheck. We purchased this car from a Honda Dealership. The car runs and drives Great. Both heat and AC work good. Clean car. 3 key fobs, backup camera, sunroof, Bluetooth. A very well maintained car."
 
-TONE
-- An experienced salesperson writing for a buyer: confident, clear and specific. Every sentence must carry information.
-- No filler or clichés: never write "reliable option for your driving needs", "straightforward", "capable experience",
-  "pleased to offer", "we invite you", "don't miss out", "won't last long", "look no further", "this gem", "must-see".
-
-FACTS ONLY
-- Use ONLY the facts in the JSON below; skip any that are empty. Never invent features, condition, history, warranty,
-  inspections, financing, or claims such as "one owner", "accident-free", "clean history" or "well maintained".
-- Previous owners or accidents: mention them only exactly as given; if missing, do not mention them.
-- Never mention the price or the VIN. Mileage only when it is given (write it like "48,200 miles").
+RULES
+- 3 to 8 short sentences in ONE paragraph, plain US English. No headings, lists, markdown, emojis or exclamation marks.
+- Do NOT write the year, make, model or trim, the price, the mileage, the color, the VIN, any processing / doc fee, or a
+  closing line such as "Come check it out" — those are added automatically.
+- If "Dealer notes" are given, start with them word for word (only fix spelling and add full stops), then add facts
+  that the notes do not already say.
+- Otherwise use ONLY the facts below: engine / transmission / drivetrain in one short sentence, previous owners and
+  accidents exactly as given, and the key features as a short comma list (e.g. "Backup camera, sunroof, Bluetooth.").
+- Never invent condition, title status, history, service, inspections, warranty or financing.
 
 FACTS:
 ${JSON.stringify(facts, null, 2).slice(0, 8000)}
 
-Reply with the description only.`;
+Reply with the sentences only.`;
     const r = await aiText(prompt, 4000);
-    return { text: r.text.trim() };
+    return { text: cleanListingText(r.text) };
   }
 
   /** Voice (browsers without speech recognition): the recording is turned into words by the AI. */

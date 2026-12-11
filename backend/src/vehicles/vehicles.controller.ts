@@ -34,6 +34,12 @@ export class VehiclesController {
     return this.vehicles.import(t, body, u);
   }
 
+  /** Defaults for a new vehicle from Business details (Default processing fee) — before ':id' */
+  @Get('defaults')
+  defaults(@TenantId() t: string) {
+    return this.vehicles.defaults(t);
+  }
+
   /** Auto White Studio Background progress for imported photo links (before ':id') */
   @Get('photo-jobs')
   photoJob(@TenantId() t: string) {

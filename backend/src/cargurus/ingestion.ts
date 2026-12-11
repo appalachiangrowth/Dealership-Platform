@@ -10,7 +10,14 @@
  * 20 original columns + Engine, Fuel Type, Horsepower, Body Style, Drivetrain, Doors (empty when unknown).
  * Other vehicle details and the dealer's own extra file columns (Interior Color, MSRP, Condition…) never go in.
  *  6. audit()        summary for the Platform Admin banner
+ *
+ * Price: the vehicle's ORIGINAL listing price, exactly as entered — the processing / doc fee is never added to it.
+ * Dealer comments: written by cargurusComments() (vehicles/listing-description.ts) in the dealership's format —
+ * "2014 TOYOTA COROLLA LE PLUS <notes> Come check it out before it's gone. We have a $199 processing fee." and, after a
+ * blank line, "197k miles White $6500 <VIN>". The fee is named in the text only, never added to the Price column.
+ * The Facebook Marketplace rotating templates (facebook/fb-copy.ts) are never used for CarGurus.
  */
+import { cargurusComments } from '../vehicles/listing-description.js';
 
 export type ColumnKey =
   | 'vin' | 'make' | 'model' | 'year' | 'trim' | 'price' | 'mileage' | 'images' | 'ext' | 'comments' | 'stock' | 'trans' | 'options' | 'processing_fee'
@@ -135,6 +142,8 @@ export interface DealerMeta {
   crmFormat: string;
   phone: string;
   site: string;
+  /** Business details › Default processing fee (named in the Dealer comments when a vehicle has no fee of its own) */
+  fee?: string;
 }
 
 export const headerRow = () => COLUMNS.map((c) => c[1]);
@@ -143,10 +152,9 @@ export const columnsInfo = () => COLUMNS.map(([key, lab, mandatory, source]) => 
 export const norm = (h: string) => String(h).trim().toLowerCase().replace(/[^a-z0-9#]/g, '');
 
 /**
- * Dealer comments for CarGurus never mention the processing fee: it is already added to the Price column
- * (exportValues / ingestRows), so a "Processing fee: $499." line would show a fee CarGurus has already counted.
- * Removes the fee wording only (amounts, "plus $499 doc fee", whole fee sentences or lines) and tidies the
- * punctuation and spacing left behind. The price is never touched here.
+ * Dealer comments for CarGurus never mention the processing fee (CarGurus gets the original price; the fee is the
+ * dealership's business, shown at the sale). Removes the fee wording only (amounts, "plus $499 doc fee", whole fee
+ * sentences or lines) and tidies the punctuation and spacing left behind. The price is never touched here.
  */
 const FEE_WORDS = String.raw`(?:processing|doc(?:ument(?:ation)?)?|dealer|admin(?:istrative)?|handling)[ \t]*fees?`;
 const MONEY = String.raw`\$?[ \t]*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?(?:[ \t]*(?:usd|dollars))?`;
@@ -259,7 +267,6 @@ export function validateFeedPayload(text: string) {
   const badImg: string[] = [];
   const httpImg: string[] = [];
   const noImg: string[] = [];
-  const fee: string[] = [];
   const emptyReq: string[] = [];
   const maxYear = new Date().getFullYear() + 2;
   // vehicle details may be empty (sent as they are); the dealer columns come from the dealership profile
@@ -290,22 +297,19 @@ export function validateFeedPayload(text: string) {
         else if (/^http:/i.test(u)) httpImg.push(`row ${line}`);
       }
     }
-    const comments = at(r, 'Dealer comments on vehicle');
-    if (stripFeeText(comments) !== comments.trim()) fee.push(`row ${line} (${vin || 'no VIN'})`);
     for (const name of required) if (col(name) > -1 && !at(r, name).trim()) emptyReq.push(`row ${line}: ${name}`);
     for (const name of dealerRequired) if (col(name) > -1 && !at(r, name).trim()) emptyDealer.push(`row ${line}: ${name}`);
   });
   // vehicle details: reported, never blocking — every vehicle is sent as it is (missing details are empty columns)
   add('vin', 'Every VIN given is 17 valid characters', badVin, false);
   add('vinUnique', 'No VIN appears twice', dupVin, false);
-  add('price', 'Prices given are plain numbers above 0 (processing fee already included)', badPrice, false);
+  add('price', 'Prices given are plain numbers above 0 (the original listing price, no processing fee added)', badPrice, false);
   add('mileage', 'Mileages given are whole numbers', badMiles, false);
   add('year', `Years given are between 1980 and ${maxYear}`, badYear, false);
   add('required', 'Vehicle details CarGurus shows best are filled in', emptyReq, false);
   add('images', 'Every vehicle has at least one photo', noImg, false);
   add('imagesPublic', 'Photo links are absolute, public internet addresses', [...new Set(badImg)], false);
   add('imagesHttps', 'Photo links use https', [...new Set(httpImg)], false);
-  add('comments', 'Dealer comments contain no processing-fee wording', fee, false);
   // the dealer columns (dealership profile) stay required
   add('dealer', 'Dealer columns are filled in (dealership profile)', emptyDealer);
   return { header, dataRows: data.length, checks, errors, warnings };
@@ -436,14 +440,12 @@ export function ingestRows(headers: string[] | null, rows: (string[] | Record<st
     if (y === '') add('year', 'Missing Year');
     else if (!/^\d{4}$/.test(y) || +y < 1980 || +y > maxYear) add('year', `Invalid Year "${y}": use a 4-digit year between 1980 and ${maxYear}`);
 
+    // the ORIGINAL listing price: a processing / doc fee column (or vehicle setting) is never added to it
     const pRaw = raw.price.replace(/,/g, '').replace(/[^0-9.]/g, '');
-    const feeRaw = (raw.processing_fee || '').replace(/,/g, '').replace(/[^0-9.]/g, '');
     const basePrice = pRaw !== '' && !isNaN(+pRaw) ? +pRaw : 0;
-    const fee = feeRaw !== '' && !isNaN(+feeRaw) ? +feeRaw : 0;
-    const combinedPrice = basePrice + fee;
 
     if (raw.price === '') add('price', 'Missing Price');
-    else if (pRaw === '' || isNaN(+pRaw) || combinedPrice <= 0) add('price', `Invalid Price "${raw.price}": must be a number greater than 0`);
+    else if (pRaw === '' || isNaN(+pRaw) || basePrice <= 0) add('price', `Invalid Price "${raw.price}": must be a number greater than 0`);
 
     const mRaw = raw.mileage;
     const m = mRaw.replace(/\s*(mi|miles|km)\.?$/i, '').replace(/,/g, '').replace(/[^0-9.]/g, '');
@@ -497,7 +499,7 @@ export function ingestRows(headers: string[] | null, rows: (string[] | Record<st
       model,
       year: /^\d{4}$/.test(y) ? +y : 0,
       trim: raw.trim.replace(/\s+/g, ' '),
-      price: combinedPrice > 0 ? Math.round(combinedPrice * 100) / 100 : 0,
+      price: basePrice > 0 ? Math.round(basePrice * 100) / 100 : 0,
       mileage: m !== '' && !isNaN(+m) ? Math.trunc(+m) : 0,
       images: imgs,
       ext: raw.ext.replace(/\s+/g, ' '),
@@ -519,7 +521,8 @@ export function ingestRows(headers: string[] | null, rows: (string[] | Record<st
       _issues: iss,
       _warn: wrn,
     };
-    for (const k of ['trim', 'ext', 'comments', 'trans'] as const) if (rec[k] === '') add(k, `Missing ${label(k)}`);
+    // Dealer comments are always written for the vehicle (cargurusComments), so an empty description is no problem
+    for (const k of ['trim', 'ext', 'trans'] as const) if (rec[k] === '') add(k, `Missing ${label(k)}`);
     out.push(rec);
   });
   return out;
@@ -552,22 +555,48 @@ export function profile(m: DealerMeta) {
   return { complete: missing.length === 0, percent: Math.round((100 * done) / keys.length), done, total: keys.length, missing, issues: iss };
 }
 
+/** The vehicle's original listing price: the price as entered (batches saved before this change stored the price
+ *  with the processing fee added — their entered price, `_raw.price`, is used instead). Never a fee on top. */
+export function originalPrice(r: CgRecord): number {
+  const raw = r._raw ? String(r._raw.price ?? '').replace(/,/g, '').replace(/[^0-9.]/g, '') : '';
+  const entered = raw !== '' && !isNaN(+raw) ? +raw : 0;
+  return entered > 0 ? Math.round(entered * 100) / 100 : Number(r.price) || 0;
+}
+
+/**
+ * CarGurus "Dealer comments on vehicle" for a record: the dealership description (vehicles/listing-description.ts) —
+ * "YEAR MAKE MODEL TRIM <the dealer's notes> Come check it out before it's gone. We have a $<fee> processing fee."
+ * then a blank line and "<mileage>k miles <Color> $<original price> <VIN>". Rebuilt every time from the record (the
+ * writer recognises its own header / closing / spec line), so it always shows the current price, mileage and fee.
+ */
+export function commentsFor(r: CgRecord, m: Partial<DealerMeta> | null | undefined): string {
+  return cargurusComments(
+    {
+      year: r.year || '',
+      make: r.make,
+      model: r.model,
+      trim: r.trim,
+      exteriorColor: r.ext,
+      engine: r.engine,
+      transmission: r.trans,
+      drivetrain: r.drivetrain,
+      mileage: r._raw ? r._raw.mileage : r.mileage,
+      price: originalPrice(r),
+      vin: r.vin,
+      processingFee: r._raw ? r._raw.processing_fee : '',
+      features: String(r.options ?? '').split(/\s*,\s*/).filter(Boolean),
+      notes: String(r.comments ?? ''),
+    },
+    { name: m?.name, city: m?.city, state: m?.state, phone: m?.phone, fee: m?.fee },
+  );
+}
+
 export function exportValues(r: CgRecord, m: DealerMeta): string[] {
   // never throws on a vehicle with missing details or photos (older stored batches may lack fields too): every
   // missing value is "" and the row always has exactly the 26 columns
   const s = (x: unknown) => (x === null || x === undefined ? '' : String(x));
-  let price = Number(r.price) || 0;
-  const ex = r._extra || {};
-  const feeKeys = ['processingfee', 'processing_fee', 'profee', 'docfee', 'documentationfee', 'dealerfee', 'adminfee'];
-  for (const [k, v] of Object.entries(ex)) {
-    if (feeKeys.includes(norm(k))) {
-      const f = parseFloat(String(v || '').replace(/[^0-9.]/g, ''));
-      if (!isNaN(f) && f > 0) {
-        price += f;
-        break;
-      }
-    }
-  }
+  // the original listing price — no processing / doc fee is ever added
+  const price = originalPrice(r);
   // mileage: "" when the vehicle has none (0 only when 0 was given)
   const milesGiven = r._raw ? s(r._raw.mileage).trim() !== '' : Number.isFinite(Number(r.mileage)) && r.mileage !== null && r.mileage !== undefined;
   const miles = Number(r.mileage);
@@ -581,7 +610,7 @@ export function exportValues(r: CgRecord, m: DealerMeta): string[] {
     milesGiven && Number.isFinite(miles) ? String(Math.trunc(miles)) : '',
     (Array.isArray(r.images) ? r.images : []).filter(Boolean).map((u) => s(u).replace(/,/g, '%2C')).join(','),
     s(r.ext),
-    stripFeeText(s(r.comments)),
+    commentsFor(r, m),
     s(r.stock),
     s(r.trans),
     s(r.options),

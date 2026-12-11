@@ -22,6 +22,7 @@ import {
   Store,
   Upload,
   FileSignature,
+  Receipt,
 } from 'lucide-react';
 import { useSettings } from '@/lib/useSettings';
 import { api, mediaUrl } from '@/lib/api';
@@ -39,6 +40,7 @@ const KEYS = [
   'facebook', 'instagram', 'google', 'googleReviews', 'youtube', 'tiktok', 'messenger',
   'feedOperation',
   'dealerLicenseNumber', 'dealDocFee', 'dealTaxRate', 'dealTitleFee',
+  'defaultProcessingFee',
 ];
 
 /* ---------- shared look (same tokens as the other redesigned pages) ---------- */
@@ -890,6 +892,33 @@ export default function BusinessPage() {
                   </label>
                 );
               })}
+            </div>
+          </section>
+
+          {/* Vehicle pricing: the dealership's standard processing fee, pre-filled in every new vehicle */}
+          <section aria-labelledby="pf-h" className={CARD}>
+            <CardHead
+              icon={<Receipt className="h-[18px] w-[18px]" />}
+              title="Vehicle pricing"
+              sub="Your standard processing fee, filled in automatically on every new vehicle."
+              tip="Every vehicle you add (VIN lookup, AI photos, walkaround video or the manual form) starts with this processing fee. You can still change it on a single vehicle. It is never added to the price sent to CarGurus: CarGurus always gets the vehicle's original price."
+            />
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-x-4 gap-y-[18px] p-5">
+              <div className="flex flex-col gap-1.5">
+                <FieldLabel htmlFor="b-defaultProcessingFee" label="Default processing fee" optional />
+                <div className={FLD}>
+                  <span className="flex items-center border-r border-[#E5E9F0] bg-[#F8FAFC] px-3 text-sm font-semibold text-[#526077]">$</span>
+                  <input
+                    id="b-defaultProcessingFee"
+                    className={INP}
+                    inputMode="decimal"
+                    value={val('defaultProcessingFee')}
+                    onChange={(e) => put('defaultProcessingFee', e.target.value.replace(/[^0-9.]/g, ''))}
+                    placeholder="e.g. 499"
+                  />
+                </div>
+                <span className="text-xs text-[#526077]">Leave empty if you do not charge one.</span>
+              </div>
             </div>
           </section>
 

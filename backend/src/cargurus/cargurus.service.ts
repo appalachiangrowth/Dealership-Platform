@@ -694,8 +694,149 @@ export class CargurusService implements OnModuleInit, OnModuleDestroy {
     // CarGurus switched off in Business details: nothing is served or uploaded
     if (!(await this.cargurusOn(tenantId))) return null;
     const sub = await this.prisma.cargurusSubmission.findFirst({ where: { tenantId, status: 'APPROVED' }, orderBy: { reviewedAt: 'desc' } });
-    // feeds approved before the fee wording was removed: clean the comments on the way out (prices unchanged)
-    return cg.scrubFeedCsv(await this.upgradeFeed(tenantId, sub?.feedCsv ?? null));
+    if (!sub?.feedCsv) return null;
+    // feeds approved before these changes: original prices + clean descriptions on the way out (fixLiveCsv)
+    const csv = await this.upgradeFeed(tenantId, sub.feedCsv);
+    return csv ? this.fixLiveCsv(csv, (sub.records || []) as unknown as cg.CgRecord[], await this.meta(tenantId)) : csv;
+  }
+
+  /**
+   * An approved feed brought up to the current rules, changing only two columns of each row:
+   *  - Price: the vehicle's ORIGINAL listing price. Feeds approved before had the processing fee added: a row whose
+   *    price is the batch's fee-added price gets the price the dealer entered (record._raw.price), matched by VIN,
+   *    then stock number. `current` (refreshLiveFeed): the vehicles' own prices from the inventory are used instead.
+   *  - Dealer comments: the dealership description (cg.commentsFor) built from the row's own columns, the approved
+   *    batch's processing fee (else the Default processing fee) and the corrected price.
+   * Idempotent: running it on its own output changes nothing. Rows, photos and every other column stay as approved.
+   */
+  fixLiveCsv(csv: string, approved: cg.CgRecord[], meta: cg.DealerMeta, current?: Map<string, number>): string {
+    const [h, rows] = cg.parse(csv);
+    if (h.join('|') !== cg.headerRow().join('|')) return csv;
+    const col = (name: string) => h.indexOf(name);
+    const iVin = col('VIN'), iStock = col('Stock Number'), iPrice = col('Price'), iCom = col('Dealer comments on vehicle');
+    // approved row price with the fee added → the price the dealer entered
+    const entered = new Map<string, { withFee: number; price: number }>();
+    // each vehicle's own processing fee (for the "We have a $… processing fee." sentence)
+    const fees = new Map<string, string>();
+    for (const r of approved || []) {
+      if (!r) continue;
+      const fee = r._raw ? String(r._raw.processing_fee ?? '').trim() : '';
+      if (fee) {
+        const fv = keyOf(r.vin, '');
+        const fs = keyOf('', r.stock);
+        if (fv) fees.set(fv, fee);
+        if (fs && !fees.has(fs)) fees.set(fs, fee);
+      }
+      const p = cg.originalPrice(r);
+      const withFee = Number(r.price) || 0;
+      if (!(p > 0) || Math.abs(withFee - p) < 0.005) continue;
+      const kv = keyOf(r.vin, '');
+      const ks = keyOf('', r.stock);
+      if (kv) entered.set(kv, { withFee, price: p });
+      if (ks && !entered.has(ks)) entered.set(ks, { withFee, price: p });
+    }
+    const fmt = (p: number) => (Number.isInteger(p) ? String(p) : p.toFixed(2));
+    const cell = (r: string[], name: string) => String(r[col(name)] ?? '');
+    const out = rows.map((row) => {
+      const r = [...row];
+      const kv = keyOf(r[iVin], '');
+      const ks = keyOf('', r[iStock]);
+      const cur = current ? ((kv && current.get(kv)) || (ks && current.get(ks)) || 0) : 0;
+      if (cur > 0) r[iPrice] = fmt(cur);
+      else {
+        const e = (kv && entered.get(kv)) || (ks && entered.get(ks)) || null;
+        if (e && Math.abs((Number(r[iPrice]) || 0) - e.withFee) < 0.005) r[iPrice] = fmt(e.price);
+      }
+      const pseudo = {
+        _row: 0,
+        vin: cell(r, 'VIN'),
+        make: cell(r, 'Make'),
+        model: cell(r, 'Model'),
+        year: Number(cell(r, 'Year')) || 0,
+        trim: cell(r, 'Trim'),
+        price: Number(r[iPrice]) || 0,
+        mileage: Number(cell(r, 'Mileage')) || 0,
+        images: [],
+        ext: cell(r, 'Exterior Color'),
+        comments: String(r[iCom] ?? ''),
+        stock: cell(r, 'Stock Number'),
+        trans: cell(r, 'Transmission Type'),
+        options: cell(r, 'Installed Options'),
+        engine: cell(r, 'Engine'),
+        fuel_type: cell(r, 'Fuel Type'),
+        horsepower: cell(r, 'Horsepower'),
+        body_style: cell(r, 'Body Style'),
+        drivetrain: cell(r, 'Drivetrain'),
+        doors: cell(r, 'Doors'),
+        _raw: { mileage: cell(r, 'Mileage'), price: String(r[iPrice] ?? ''), processing_fee: (kv && fees.get(kv)) || (ks && fees.get(ks)) || '' },
+        _issues: {},
+        _warn: {},
+      } as cg.CgRecord;
+      r[iCom] = cg.commentsFor(pseudo, meta);
+      return r;
+    });
+    return [h, ...out].map((r) => r.map(csvCell).join(',')).join('\n') + '\n';
+  }
+
+  /**
+   * Rewrites the stored live feed with fixLiveCsv (original prices, clean descriptions) and checks it the way CarGurus
+   * reads it. Used once after the update (scripts/cargurus-refresh-live.ts); nothing is uploaded here.
+   */
+  async refreshLiveFeed(tenantId: string) {
+    const sub = await this.liveSub(tenantId);
+    if (!sub?.feedCsv) return { tenantId, changed: false, rows: 0, csv: null as string | null, check: null as ReturnType<typeof cg.validateFeedPayload> | null };
+    // the vehicles' own prices (Inventory › price, never with the fee) for the rows of vehicles still in the inventory
+    const vehicles = await this.prisma.vehicle.findMany({ where: { tenantId }, select: { vin: true, stockNumber: true, price: true } });
+    const current = new Map<string, number>();
+    for (const v of vehicles) {
+      const p = v.price !== null && v.price !== undefined ? Number(v.price) : 0;
+      if (!(p > 0)) continue;
+      const kv = keyOf(v.vin, '');
+      const ks = keyOf('', v.stockNumber);
+      if (kv) current.set(kv, p);
+      if (ks && !current.has(ks)) current.set(ks, p);
+    }
+    const upgraded = (await this.upgradeFeed(tenantId, sub.feedCsv)) || sub.feedCsv;
+    const csv = this.fixLiveCsv(upgraded, (sub.records || []) as unknown as cg.CgRecord[], await this.meta(tenantId), current);
+    const changed = csv !== sub.feedCsv;
+    if (changed) {
+      await this.prisma.cargurusSubmission.update({ where: { id: sub.id }, data: { feedCsv: csv } });
+      await this.log2(tenantId, 'live_refreshed', { id: sub.id, rows: cg.parse(csv)[1].length, reason: 'original prices (no processing fee) + clean descriptions' });
+    }
+    return { tenantId, changed, rows: cg.parse(csv)[1].length, csv, check: cg.validateFeedPayload(csv) };
+  }
+
+  /**
+   * Vehicles whose saved price still has the processing fee in it (the CSV import used to add the fee to the price):
+   * the fee is set on the vehicle AND its description names a dollar amount equal to price − fee (and not the price).
+   * apply = true puts price − fee back as the vehicle's price. Used by scripts/cargurus-refresh-live.ts.
+   */
+  async feeInPrice(tenantId: string, apply = false) {
+    const vehicles = await this.prisma.vehicle.findMany({ where: { tenantId }, select: { id: true, vin: true, year: true, make: true, model: true, price: true, extra: true, description: true } });
+    const out: { id: string; vin: string; name: string; price: number; fee: number; original: number }[] = [];
+    for (const v of vehicles) {
+      const price = v.price !== null && v.price !== undefined ? Number(v.price) : 0;
+      let ex: unknown = v.extra;
+      if (typeof ex === 'string') {
+        try {
+          ex = JSON.parse(ex);
+        } catch {
+          ex = null;
+        }
+      }
+      const fee = ex && typeof ex === 'object' && !Array.isArray(ex) ? Number((ex as Record<string, unknown>).processingFee) || 0 : 0;
+      if (!(price > 0) || !(fee > 0) || price - fee <= 0) continue;
+      const amounts = [...String(v.description || '').matchAll(/\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?/g)].map((m) => Number(m[1].replace(/,/g, '')));
+      const original = Math.round((price - fee) * 100) / 100;
+      if (!amounts.some((a) => Math.abs(a - original) < 0.5) || amounts.some((a) => Math.abs(a - price) < 0.5)) continue;
+      out.push({ id: v.id, vin: v.vin, name: [v.year || '', v.make, v.model].join(' ').trim(), price, fee, original });
+    }
+    if (apply)
+      for (const x of out) {
+        await this.prisma.vehicle.update({ where: { id: x.id }, data: { price: x.original } });
+        await this.audit.record('vehicle.price_fee_removed', { tenantId, actor: 'system', detail: { id: x.id, from: x.price, to: x.original, fee: x.fee } });
+      }
+    return out;
   }
 
   /** one upload at a time per dealership (an inventory change and the daily job must never write the file together) */

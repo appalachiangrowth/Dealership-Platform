@@ -34,6 +34,7 @@ import { VinScannerModal } from '@/components/VinScannerModal';
 import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
+import { listingDescription } from '@/lib/listing-description';
 import {
   aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, seekVerified, sigOfData, slotKindMismatch, walkaroundPhoto, walkaroundStatus, walkaroundUpload, WALK_ANGLE, WALK_MISSING_LABEL, type WalkError, type WalkStatus, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
   VIDEO_PIPELINE_VERSION, videoCacheGet, videoCachePut, VideoCacheRecord, videoFingerprint, verifiedAngle, withSnapsFingerprint,
@@ -67,7 +68,7 @@ const SECTIONS: [string, string, FieldDef[]][] = [
   ]],
   ['Pricing & Details', '', [
     ['price', 'Price', 1, 'The selling price buyers see, in US dollars.', '$'],
-    ['fee', 'Processing fee', 0, 'Any documentation fee added at sale. Leave empty if none.', '$'],
+    ['fee', 'Processing fee', 0, 'Your documentation / processing fee. Filled in from Business details (Default processing fee); change it for this vehicle only. Never added to the CarGurus price.', '$'],
     ['msrp', 'MSRP', 0, 'The original manufacturer price when new. Optional.', '$'],
     ['mileage', 'Mileage', 1, 'The odometer reading in miles. AI reads it from the dashboard photo; please double-check it.', '', 'mi'],
     ['vin', 'VIN', 1, 'The 17-character Vehicle Identification Number.', '', '', 'wide'],
@@ -334,6 +335,8 @@ function Thumbs({
   );
 }
 
+const FEE_NOTE = 'Your default processing fee from Business details. Change it here for this vehicle only.';
+
 /* ================================ page ================================ */
 export default function AiAddVehiclePage() {
   const router = useRouter();
@@ -433,6 +436,42 @@ export default function AiAddVehiclePage() {
   const [formOpen, setFormOpen] = useState(true);
   // fields the dealer changed in the form: kept when the VIN / AI values arrive later
   const touched = useRef<Set<string>>(new Set());
+
+  // Business details: the default processing fee (pre-filled in every new vehicle, VIN / photos / video / manual)
+  // and the dealership for the description's call to action
+  const defaultsRef = useRef<{ fee: string; dealer: { name?: string; city?: string; state?: string; phone?: string } }>({ fee: '', dealer: {} });
+  useEffect(() => {
+    api('/dealer/vehicles/defaults')
+      .then((r: { processingFee?: number | null; dealer?: { name?: string; city?: string; state?: string; phone?: string } }) => {
+        const fee = Number(r?.processingFee) > 0 ? String(r.processingFee) : '';
+        defaultsRef.current = { fee, dealer: r?.dealer || {} };
+        // the form may already be open (Add Manually): fill the fee unless the dealer typed one
+        if (fee)
+          setRes((R) =>
+            touched.current.has('fee') || String(R.v.fee || '').trim() || !('price' in R.v)
+              ? R
+              : { ...R, v: { ...R.v, fee }, src: { ...R.src, fee: 'auto' }, ev: { ...R.ev, fee: FEE_NOTE } },
+          );
+      })
+      .catch(() => {});
+  }, []);
+  /**
+   * The description in the dealership's format, from the details in the form:
+   *   "2014 TOYOTA COROLLA LE PLUS <notes> Come check it out before it's gone. We have a $199 processing fee."
+   *   (blank line) "197k miles White $6500 <VIN>"
+   * notes = the dealer's own notes word for word; else the AI's short sentences (photos / video / Rewrite with AI);
+   * else short facts from the details. It keeps up with the form (price, mileage, fee …) until the dealer types in it.
+   */
+  const aiNotesRef = useRef('');
+  const descFrom = (v: Record<string, string>, notes: string) =>
+    listingDescription(
+      {
+        year: v.year, make: v.make, model: v.model, trim: v.trim, exteriorColor: v.ext, engine: v.engine, transmission: v.trans,
+        drivetrain: v.drive, mileage: v.mileage, price: v.price, vin: v.vin, processingFee: v.fee, owners: v.owners, accidents: v.accidents,
+        features: lines(v.options || ''), safetyFeatures: lines(v.safety || ''), notes,
+      },
+      { name: defaultsRef.current.dealer.name || dealer, fee: defaultsRef.current.fee },
+    );
 
   const setPhotos = useCallback((p: Photo[]) => {
     photosRef.current = p;
@@ -1369,8 +1408,13 @@ export default function AiAddVehiclePage() {
     set('condition', y.condition, 'you');
     set('owners', y.owners, 'you');
     set('accidents', y.accidents, 'you');
-    ['fee', 'msrp', 'badge', 'mpg', 'tank'].forEach((k) => set(k, '', ''));
+    ['msrp', 'badge', 'mpg', 'tank'].forEach((k) => set(k, '', ''));
+    // the dealership's default processing fee (Business details); the dealer can change it for this vehicle
+    const defFee = defaultsRef.current.fee;
+    set('fee', defFee, defFee ? 'auto' : '', defFee ? FEE_NOTE : undefined);
     const vinSafety = d?.safety || [];
+    // the dealer's own notes win; otherwise the AI's short sentences about what it saw
+    aiNotesRef.current = String(y.notes || '').trim() ? '' : String(a?.description || '').trim();
     if (a) {
       aiSet('ext', a.exterior_color);
       if (!R.v.trans && a.transmission?.value) aiSet('trans', a.transmission); // the VIN record often leaves it out
@@ -1383,12 +1427,6 @@ export default function AiAddVehiclePage() {
         if (!safe.some((s) => s.toLowerCase() === n.toLowerCase())) safe.push(n);
       });
       set('safety', safe.join('\n'), aiSafe.length ? 'ai' : safe.length ? 'vin' : '', vinSafety.length ? `${vinSafety.length} from the official VIN record${aiSafe.length ? `, ${aiSafe.length} seen in photos` : ''}` : '');
-      set(
-        'description',
-        (a.description || '') + (y.notes ? ` ${y.notes}` : ''),
-        a.description ? 'ai' : 'miss',
-        a.description ? `Written from the VIN record and the photos${y.notes ? ', plus your notes' : ''}.` : 'Please write a short description.',
-      );
     } else {
       ['ext', 'mileage'].forEach((k) => {
         R.v[k] = '';
@@ -1397,7 +1435,6 @@ export default function AiAddVehiclePage() {
       });
       set('options', '', '');
       set('safety', vinSafety.join('\n'), vinSafety.length ? 'vin' : '');
-      set('description', y.notes || '', y.notes ? 'you' : 'miss', y.notes ? '' : 'Please write a short description.');
     }
     // interior color and interior material (cloth, leather …): never from the VIN record, photos or video —
     // always the dealer's own choice
@@ -1417,6 +1454,15 @@ export default function AiAddVehiclePage() {
             return i >= 0 ? `Photo ${i + 1}` : m;
           });
       });
+    // the description in the dealership's format (it keeps up as the form is filled in)
+    {
+      const t = descFrom(R.v, aiNotesRef.current || y.notes || '');
+      R.v.description = t;
+      R.src.description = t ? 'auto' : 'miss';
+      R.ev.description = t
+        ? `Written from ${y.notes ? 'your notes' : aiNotesRef.current ? 'the VIN record and the photos' : 'the details above'}; price, mileage and fee update as you fill them in. Type in it to make it your own.`
+        : 'Please write a short description.';
+    }
     const name = [R.v.year, R.v.make, R.v.model, R.v.trim].filter(Boolean).join(' ');
     set('seoTitle', `${name} for sale | ${dealer}`, 'auto');
     set('slug', slugify(name), 'auto');
@@ -1433,6 +1479,14 @@ export default function AiAddVehiclePage() {
       return R;
     });
   };
+
+  // an automatic description keeps up with the details until the dealer types in it
+  useEffect(() => {
+    if (res.src.description !== 'auto' || touched.current.has('description')) return;
+    const t = descFrom(res.v, aiNotesRef.current || you.notes || '');
+    if (t && t !== res.v.description) setRes((R) => (R.src.description === 'auto' ? { ...R, v: { ...R.v, description: t } } : R));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [res.v, res.src.description, you.notes]);
 
   // open the full form as soon as the VIN is decoded or AI has read the video
   useEffect(() => {
@@ -1537,7 +1591,10 @@ export default function AiAddVehiclePage() {
     if (you.notes) facts['Dealer notes'] = you.notes;
     try {
       const r = await aiApi<{ text: string }>('write-description', { facts });
-      setRes((R) => ({ ...R, v: { ...R.v, description: r.text }, src: { ...R.src, description: 'ai' }, ev: { ...R.ev, description: '' } }));
+      // the AI writes the sentences; the header, closing line, fee and spec line are added around them
+      aiNotesRef.current = r.text;
+      touched.current.delete('description');
+      setRes((R) => ({ ...R, v: { ...R.v, description: descFrom(R.v, r.text) }, src: { ...R.src, description: 'auto' }, ev: { ...R.ev, description: '' } }));
     } catch (e) {
       toast.error((e as Error).message);
     } finally {

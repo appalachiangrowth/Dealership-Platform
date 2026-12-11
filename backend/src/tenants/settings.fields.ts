@@ -1,6 +1,6 @@
 import { clean, isColor, isEmail, safeUrl } from '../common/util.js';
 
-type Kind = 'text' | 'email' | 'url' | 'image' | 'favicon' | 'color' | 'int' | 'bool' | 'secret' | 'hours' | 'enum';
+type Kind = 'text' | 'money' | 'email' | 'url' | 'image' | 'favicon' | 'color' | 'int' | 'bool' | 'secret' | 'hours' | 'enum';
 interface FieldDef {
   kind: Kind;
   max?: number;
@@ -44,6 +44,8 @@ export const SETTINGS_FIELDS: Record<string, FieldDef> = {
   dealDocFee: { kind: 'text', max: 12, group: 'business' },
   dealTaxRate: { kind: 'text', max: 8, group: 'business' },
   dealTitleFee: { kind: 'text', max: 12, group: 'business' },
+  // the dealership's standard processing / doc fee: pre-filled in every new vehicle (never added to CarGurus prices)
+  defaultProcessingFee: { kind: 'money', max: 12, group: 'business' },
 
   leadTo: { kind: 'email', max: 160, group: 'settings' },
   smtpHost: { kind: 'text', max: 120, group: 'settings' },
@@ -172,6 +174,14 @@ export function cleanSettingsPatch(
       case 'text':
         data[k] = clean(v, f.max);
         break;
+      case 'money': {
+        // a dollar amount ("$499", "499.00") stored as plain digits; "" = none
+        const t = clean(v, 20).replace(/[$,\s]/g, '');
+        if (t === '') data[k] = '';
+        else if (/^\d{1,7}(\.\d{1,2})?$/.test(t)) data[k] = String(Number(t));
+        else invalid.push(k);
+        break;
+      }
       case 'email': {
         const e = clean(v, f.max).toLowerCase();
         if (e && !isEmail(e)) invalid.push(k);

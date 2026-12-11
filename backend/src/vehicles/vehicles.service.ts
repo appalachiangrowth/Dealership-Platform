@@ -21,6 +21,18 @@ import type { AuthUser } from '../common/auth.types.js';
 
 type CgReady = Awaited<ReturnType<CargurusService['readiness']>>;
 
+/** a processing / doc fee in a vehicle's extra details or a file's additional columns (null = none given) */
+const FEE_KEYS = ['processingfee', 'profee', 'docfee', 'documentationfee', 'dealerfee', 'adminfee'];
+function feeIn(x: unknown): number | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  for (const [k, v] of Object.entries(x as Record<string, unknown>)) {
+    if (!FEE_KEYS.includes(k.toLowerCase().replace(/[^a-z0-9]/g, ''))) continue;
+    const n = parseFloat(String(v ?? '').replace(/[^0-9.]/g, ''));
+    return Number.isFinite(n) ? n : 0;
+  }
+  return null;
+}
+
 /** Additional file columns sent by the import: { header: value }, at most 60 columns. */
 function cleanExtra(v: unknown): Record<string, string> | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
@@ -287,9 +299,32 @@ export class VehiclesService {
     if (r.status === 'active') throw new BadRequestException({ message: stockInUse(r.stock, r.vehicle), code: 'stock_in_use', vehicle: r.vehicle });
   }
 
+  /** Business details › Default processing fee (or the deal doc fee when that is not set); 0 = none */
+  private async defaultFee(tenantId: string): Promise<number> {
+    const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { defaultProcessingFee: true, dealDocFee: true } });
+    const n = parseFloat(String(s?.defaultProcessingFee || s?.dealDocFee || '').replace(/[^0-9.]/g, ''));
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+  }
+
+  /** What a new vehicle starts with (the Add Vehicle forms pre-fill these; each vehicle can still change them). */
+  async defaults(tenantId: string) {
+    const [fee, s, t] = await Promise.all([
+      this.defaultFee(tenantId),
+      this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { name: true, city: true, state: true, phone: true } }),
+      this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } }),
+    ]);
+    // dealer: for the description's call to action ("Schedule a test drive at <name> in <city>, <ST> …")
+    return { processingFee: fee > 0 ? fee : null, dealer: { name: s?.name || t?.name || '', city: s?.city || '', state: s?.state || '', phone: s?.phone || '' } };
+  }
+
   async create(tenantId: string, body: Record<string, unknown>, user: AuthUser) {
     const data = cleanVehicleInput(body) as Record<string, unknown>;
     if (!data.status) data.status = 'PUBLISHED';
+    // no processing fee given at all (API, assistant): the dealership's default from Business details
+    if (!('processingFee' in body) && !('processing_fee' in body) && feeIn(data.extra) === null) {
+      const fee = await this.defaultFee(tenantId);
+      if (fee > 0) data.extra = { ...(data.extra && typeof data.extra === 'object' ? (data.extra as Record<string, unknown>) : {}), processingFee: fee };
+    }
     this.check(data);
     if (data.vin) await this.assertVinFree(tenantId, data.vin);
     if (data.status === 'PUBLISHED' && data.stockNumber) await this.assertStockFree(tenantId, data.stockNumber);
@@ -401,6 +436,7 @@ export class VehiclesService {
     const existing = await this.prisma.vehicle.findMany({ where: { tenantId }, select: { id: true, vin: true, stockNumber: true } });
     const byVin = new Map<string, string>(existing.filter((v) => v.vin).map((v) => [v.vin, v.id]));
     const byStock = new Map<string, string>(existing.filter((v) => v.stockNumber).map((v) => [v.stockNumber.toLowerCase(), v.id]));
+    const defFee = await this.defaultFee(tenantId);
 
     for (let i = 0; i < rows.length; i++) {
       const rowNo = Number((rows[i] as { _row?: unknown })._row) || i + 1;
@@ -430,12 +466,16 @@ export class VehiclesService {
           let status = (data.status as VehicleStatus | undefined) ?? 'PUBLISHED';
           if (body.mode === 'draft') status = 'DRAFT';
           const slug = await this.uniqueSlug(tenantId, vehicleName(data as never));
+          // the file's own processing fee wins; otherwise the dealership's default (Business details)
+          const own = data.extra && typeof data.extra === 'object' ? (data.extra as Record<string, unknown>) : {};
+          const allExtra: Record<string, unknown> = { ...own, ...(extra || {}) };
+          if (feeIn(allExtra) === null && defFee > 0) allExtra.processingFee = defFee;
           const v = await this.prisma.vehicle.create({
             data: {
               vehicleType: 'Car',
               condition: 'Used',
               ...(data as Prisma.VehicleUncheckedCreateInput),
-              ...(extra ? ({ extra } as object) : {}),
+              ...(Object.keys(allExtra).length ? ({ extra: allExtra } as object) : {}),
               tenantId,
               slug,
               status,

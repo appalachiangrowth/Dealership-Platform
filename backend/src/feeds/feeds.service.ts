@@ -46,7 +46,7 @@ export function vehicleExtra(v: Vehicle): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [h, raw] of Object.entries(stored as Record<string, unknown>)) {
     const nh = cg.norm(h);
-    // Never export processing_fee as an extra column at the end because it's combined into Price
+    // the processing fee is never an extra column (and never added to the price)
     if (['processingfee', 'processing_fee', 'profee', 'docfee', 'documentationfee', 'dealerfee', 'adminfee'].includes(nh)) {
       continue;
     }
@@ -132,6 +132,15 @@ export class FeedsService {
   }
 
   dealerMeta(t: Tenant, s: TenantSettings | null, site: string): cg.DealerMeta {
+    const fee = parseFloat(String(s?.defaultProcessingFee || s?.dealDocFee || '').replace(/[^0-9.]/g, ''));
+    return {
+      ...this.buildMeta(t, s, site),
+      // Business details › Default processing fee: named in the Dealer comments of vehicles without their own fee
+      fee: Number.isFinite(fee) && fee > 0 ? String(Math.round(fee * 100) / 100) : '',
+    };
+  }
+
+  private buildMeta(t: Tenant, s: TenantSettings | null, site: string): cg.DealerMeta {
     return cg.buildDealerMeta({
       dealerCode: t.dealerCode,
       name: s?.name || t.name,
@@ -152,22 +161,19 @@ export class FeedsService {
    * to the last 8 characters of the VIN).
    */
   inventoryRows(vehicles: Vehicle[], site: string) {
-    const feeKeys = ['processingfee', 'processing_fee', 'profee', 'docfee', 'documentationfee', 'dealerfee', 'adminfee'];
     return vehicles.map((v) => {
-      let fee = 0;
-      const ex = (v as unknown as { extra?: Record<string, unknown> }).extra;
-      if (ex && typeof ex === 'object' && !Array.isArray(ex)) {
-        for (const [k, val] of Object.entries(ex)) {
-          if (feeKeys.includes(cg.norm(k))) {
-            const num = parseFloat(String(val || '').replace(/[^0-9.]/g, ''));
-            if (!isNaN(num) && num > 0) {
-              fee = num;
-              break;
-            }
-          }
+      // CarGurus gets the ORIGINAL listing price: the vehicle's processing fee is never added to it (it is only named
+      // in the Dealer comments: "We have a $199 processing fee.")
+      const rawPrice = v.price !== null && v.price !== undefined ? Number(v.price) : 0;
+      let ex: unknown = (v as unknown as { extra?: unknown }).extra;
+      if (typeof ex === 'string') {
+        try {
+          ex = JSON.parse(ex);
+        } catch {
+          ex = null;
         }
       }
-      const rawPrice = v.price !== null && v.price !== undefined ? Number(v.price) : 0;
+      const fee = ex && typeof ex === 'object' && !Array.isArray(ex) ? Number((ex as Record<string, unknown>).processingFee) || 0 : 0;
       return {
         vin: v.vin,
         make: v.make,
@@ -180,7 +186,9 @@ export class FeedsService {
         // , ; | separate photos in the CarGurus file: inside one address they are percent-encoded so a link is never split
         images: v.images.map((u) => this.absUrl(u, site).replace(/,/g, '%2C').replace(/;/g, '%3B').replace(/\|/g, '%7C')),
         ext: v.exteriorColor,
-        comments: cg.stripFeeText(v.description), // CarGurus Dealer Comments: no processing fee wording (it is in Price)
+        // the dealer's own description: the CarGurus file gets the dealership format built from it at export
+        // (cg.commentsFor: header, notes, closing line, fee sentence, then mileage / color / price / VIN)
+        comments: v.description,
         stock: v.stockNumber,
         trans: v.transmission,
         options: [...v.features, ...v.safetyFeatures],
@@ -258,7 +266,7 @@ export class FeedsService {
           tag('dealLabel', v.dealLabel),
           tag('featured', v.featured ? 'true' : 'false'),
           tag('status', 'published'),
-          tag('description', cg.stripFeeText(v.description)), // the fee is in the price, never in the text
+          tag('description', cg.stripFeeText(v.description)), // website description, without fee wording
           list('features', 'feature', v.features),
           list('safetyFeatures', 'feature', v.safetyFeatures),
           tag('vehicleUrl', `${site}/index.html#/vehicle/${encodeURIComponent(v.legacyId || v.id)}`),

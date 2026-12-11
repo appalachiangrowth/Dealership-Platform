@@ -217,9 +217,8 @@ function impVehicle(rec: Rec, map: Record<string, string>): V {
     else v[f] = raw;
   }
   if (imgs.length) v.images = imgs.filter((u, i, a) => a.indexOf(u) === i);
-  if (typeof v.processingFee === 'number' && v.processingFee > 0 && typeof v.price === 'number') {
-    v.price = Math.round((v.price + v.processingFee) * 100) / 100;
-  }
+  // the price stays the vehicle's original price: a processing fee column is kept as the vehicle's own fee and is
+  // never added to the price (CarGurus and the website show the original price)
   return v;
 }
 

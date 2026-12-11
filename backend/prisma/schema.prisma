@@ -378,6 +378,10 @@ model TenantSettings {
   dealTaxRate         String @default("4.15")
   dealTitleFee        String @default("")
 
+  /// Business details › Default processing fee: pre-filled in every new vehicle (VIN, AI photos / walkaround video,
+  /// manual form); a vehicle can still have its own. Never added to the price CarGurus receives.
+  defaultProcessingFee String @default("")
+
   updatedAt DateTime @updatedAt
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
