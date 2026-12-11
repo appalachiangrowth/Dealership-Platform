@@ -42,7 +42,7 @@ export default function DesignPage() {
     setBusy('colors');
     try {
       setData(await api('/dealer/design/colors', { method: 'PUT', body: { colors } }));
-      toast.ok('Colours saved');
+      toast.ok('Colors saved');
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -53,11 +53,11 @@ export default function DesignPage() {
   return (
     <>
       <PageHeader
-        title="② Design & colours"
+        title="② Design & colors"
         desc="Pick how your website looks. Your text, vehicles and business details follow you to any design."
       />
 
-      <Card title={`Brand colours · ${data.current.name}`} className="mb-6" actions={<Button size="sm" onClick={saveColors} loading={busy === 'colors'}>Save colours</Button>}>
+      <Card title={`Brand colors · ${data.current.name}`} className="mb-6" actions={<Button size="sm" onClick={saveColors} loading={busy === 'colors'}>Save colors</Button>}>
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {data.colors.slots.map((s: { key: string; label: string; default: string; hint: string }) => (
             <Field key={s.key} label={s.label} hint={s.hint}>

@@ -20,7 +20,7 @@ export type RecordingMeta = { sidewaysLocked: boolean };
 
 /** what the pre-recording guide explains, in order */
 const GUIDE_STEPS: { icon: string; title: string; text: string }[] = [
-  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the whole car in the frame, from the roof to the tyres. Don’t stand too close.' },
+  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the whole car in the frame, from the roof to the tires. Don’t stand too close.' },
   { icon: '🚶', title: 'Walk slowly around the whole car', text: 'Front Right 3/4 → Front Left 3/4 → Front → Left Side → Rear Left 3/4 → Rear → Rear Right 3/4 → Right Side → Wheel.' },
   { icon: '🚪', title: 'Then the inside, trunk and engine', text: 'Cluster & Dashboard → Trunk (open) → Front & Rear Seats (straight and from the rear door) → Engine Bay (hood open): 1–2 seconds on each, moving smoothly.' },
   { icon: '📸', title: 'Tap “Capture Photo” any time', text: 'While recording, snap sharp photos of corners, the interior, wheels, the odometer or the VIN. They are added to the photos from your video automatically.' },

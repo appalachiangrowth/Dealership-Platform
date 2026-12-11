@@ -27,7 +27,7 @@ export const SECTION_DEFS: SectionDef[] = [
     type: 'header',
     label: 'Custom header',
     icon: '🎨',
-    desc: 'A page header you design yourself: background colour, gradient or picture, text colour, alignment, height, buttons and custom HTML / CSS.',
+    desc: 'A page header you design yourself: background color, gradient or picture, text color, alignment, height, buttons and custom HTML / CSS.',
     make: () => ({
       type: 'header',
       eyebrow: '',
@@ -116,7 +116,7 @@ export const SECTION_DEFS: SectionDef[] = [
     type: 'cta',
     label: 'Call to action',
     icon: '📣',
-    desc: 'A coloured band with a short message and buttons.',
+    desc: 'A colored band with a short message and buttons.',
     make: () => ({ type: 'cta', headingTag: 'h2', title: 'Ready to find your next car?', text: 'Browse our inventory or give us a call — we are happy to help.', buttons: [{ label: 'View inventory', link: 'inventory' }, { label: 'Call {phone}', link: 'call', style: 'ghost' }] }),
   },
   {
@@ -306,7 +306,7 @@ export const TONES: [string, string][] = [
   ['page', 'Page background'],
   ['alt', 'Light tint'],
   ['dark', 'Dark'],
-  ['brand', 'Brand colour'],
+  ['brand', 'Brand color'],
 ];
 
 export const TOKENS = '{name} {phone} {email} {city} {state} {city_state} {address} {hours_week} {hours_weekend} {site_url}';

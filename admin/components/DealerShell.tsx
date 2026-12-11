@@ -78,7 +78,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
       title: 'Your website',
       items: [
         { href: '/dealer/business', label: 'Business details', icon: Building2, perm: ['business'], step: 1 },
-        { href: '/dealer/design', label: 'Design & colours', icon: Palette, perm: ['design'], step: 2 },
+        { href: '/dealer/design', label: 'Design & colors', icon: Palette, perm: ['design'], step: 2 },
         { href: '/dealer/content', label: 'Website content', icon: Type, perm: ['content'], step: 3 },
       ],
     },

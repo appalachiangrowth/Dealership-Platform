@@ -370,7 +370,7 @@ export default function PageEditor() {
             }
             banner={
               <div className="border-b border-blue-100 bg-blue-50 px-4 py-2 text-xs text-blue-900">
-                This page uses <b>{tenantThemeName}</b>, the theme {tenant?.name || 'the dealership'} has now. When the dealer switches theme or changes colours, the page — published or not — follows automatically.
+                This page uses <b>{tenantThemeName}</b>, the theme {tenant?.name || 'the dealership'} has now. When the dealer switches theme or changes colors, the page — published or not — follows automatically.
               </div>
             }
           />

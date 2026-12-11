@@ -394,7 +394,7 @@ export function CommandBar({ enabled = true }: { enabled?: boolean }) {
                     type="button"
                     onClick={() => {
                       setPlan(null);
-                      toast.ok('Cancelled. Nothing changed.');
+                      toast.ok('Canceled. Nothing changed.');
                     }}
                     className="inline-flex min-h-[38px] items-center rounded-lg border border-[#CBD5E1] bg-white px-4 text-sm font-semibold text-[#0F172A] hover:bg-[#F8FAFC]"
                   >

@@ -16,9 +16,14 @@
  *  3. "Ask about this vehicle" (and "Request info", "Check availability", "Inquire now") buttons/links: when the page
  *     has its own inquiry form, they scroll smoothly to it (below any fixed/sticky header) and put the cursor in its
  *     first field — instead of opening /contact. Pages without the form keep the normal link.
+ *  4. US English: UK spellings and UK dealer words in the page's visible text become US ones (tyres → tires,
+ *     enquiry → inquiry, part exchange → trade-in …), on the server and for text drawn later — see lib/us-english.ts
+ *     (switch off on its own with US_ENGLISH=off).
  *
  * Switch off with STOREFRONT_UX=off.
  */
+
+import { US_ENGLISH_RUNTIME, usEnglishHtml } from '@/lib/us-english';
 
 const CSS = '[data-pa-apply]{display:none!important}';
 
@@ -151,14 +156,16 @@ window.addEventListener("load",soon);
 /** the <style> + inline <script> for the <head> of a public page ('' when switched off with STOREFRONT_UX=off) */
 export function storefrontUxScript(): string {
   if (process.env.STOREFRONT_UX === 'off') return '';
-  return `<style data-pa-storefront-ux>${CSS}</style><script data-pa-storefront-ux>${RUNTIME}</script>`;
+  const us = US_ENGLISH_RUNTIME && process.env.US_ENGLISH !== 'off' ? `<script data-pa-us-english>${US_ENGLISH_RUNTIME}</script>` : '';
+  return `<style data-pa-storefront-ux>${CSS}</style><script data-pa-storefront-ux>${RUNTIME}</script>${us}`;
 }
 
 /**
- * Puts it into a page, whatever the design's markup: right after <head> (never a <header>), else right after <html>,
+ * Turns the page's visible text into US English (lib/us-english.ts), then puts the scripts into it, whatever the design's markup: right after <head> (never a <header>), else right after <html>,
  * else at the very top. Pages that already have it are left alone.
  */
-export function injectStorefrontUx(html: string): string {
+export function injectStorefrontUx(page: string): string {
+  const html = usEnglishHtml(page);
   const s = storefrontUxScript();
   if (!s || html.includes('data-pa-storefront-ux')) return html;
   const head = /<head(?:\s[^>]*)?>/i;

@@ -102,7 +102,7 @@ export default function ThemesPage() {
                 <p className="mt-1 text-xs text-slate-500">
                   {t.installed?.length > 0 && <>Installed {t.installed.join(', ')} · </>}
                   Stable <b>{t.stableVersion}</b>
-                  {t.betaVersion && <> · Beta <b>{t.betaVersion}</b></>} · {t.dealers} dealers · {t.priceLabel} · {t.licenses} licences
+                  {t.betaVersion && <> · Beta <b>{t.betaVersion}</b></>} · {t.dealers} dealers · {t.priceLabel} · {t.licenses} licenses
                 </p>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <Button size="sm" variant="secondary" onClick={() => setEdit({ ...t })}>
@@ -241,7 +241,7 @@ export default function ThemesPage() {
           <div className="space-y-2 text-sm">
             <p>
               <b>{del.name}</b> is removed from the platform for good: its files ({del.installed?.length ? `versions ${del.installed.join(', ')}` : 'all versions'}), its price,
-              {del.licenses ? ` ${del.licenses} unlocked licence${del.licenses === 1 ? '' : 's'},` : ''} its unlock requests and the colours dealers saved for it.
+              {del.licenses ? ` ${del.licenses} unlocked license${del.licenses === 1 ? '' : 's'},` : ''} its unlock requests and the colors dealers saved for it.
             </p>
             <p className="text-slate-500">No dealership uses it now. This cannot be undone — to bring it back you would install its ZIP again.</p>
           </div>

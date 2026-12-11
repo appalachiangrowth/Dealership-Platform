@@ -25,8 +25,8 @@ export const DEAL_KEYS: DealKey[] = [
   { key: 'owner.middleName', label: 'Owner middle name', group: 'Owner', hints: ['ownermiddlename', 'middlename', 'middle', 'mi'], get: (d) => d.buyer.middleName },
   { key: 'owner.fullName', label: 'Owner full name', group: 'Owner', hints: ['ownername', 'ownersname', 'applicantname', 'purchasername', 'buyername', 'name'], get: (d) => d.buyer.fullName },
   { key: 'owner.dob', label: 'Owner date of birth', group: 'Owner', hints: ['dateofbirth', 'birthdate', 'dob'], get: (d) => mdy(d.buyer.dob) },
-  { key: 'owner.dlNumber', label: "Owner driver's licence / customer number", group: 'Owner', hints: ['customernumber', 'dmvcustomer', 'driverslicense', 'licensenumber', 'dlnumber', 'license', 'customerno', 'dl'], get: (d) => d.buyer.licenseNumber },
-  { key: 'owner.dlState', label: 'Licence state', group: 'Owner', hints: ['licensestate', 'dlstate', 'issuingstate'], get: (d) => d.buyer.licenseState },
+  { key: 'owner.dlNumber', label: "Owner driver's license / customer number", group: 'Owner', hints: ['customernumber', 'dmvcustomer', 'driverslicense', 'licensenumber', 'dlnumber', 'license', 'customerno', 'dl'], get: (d) => d.buyer.licenseNumber },
+  { key: 'owner.dlState', label: 'License state', group: 'Owner', hints: ['licensestate', 'dlstate', 'issuingstate'], get: (d) => d.buyer.licenseState },
   { key: 'owner.phone', label: 'Owner phone', group: 'Owner', hints: ['telephone', 'phonenumber', 'phone'], get: (d) => d.buyer.phone },
   { key: 'owner.email', label: 'Owner email', group: 'Owner', hints: ['emailaddress', 'email'], get: (d) => d.buyer.email },
   { key: 'owner.street', label: 'Owner street address', group: 'Owner', hints: ['residenceaddress', 'streetaddress', 'mailingaddress', 'address', 'street'], get: (d) => d.buyer.address },
@@ -36,7 +36,7 @@ export const DEAL_KEYS: DealKey[] = [
   { key: 'owner.county', label: 'County / city of residence', group: 'Owner', hints: ['countyorcity', 'jurisdiction', 'locality', 'county'], get: (d) => d.buyer.county },
   // co-owner
   { key: 'coOwner.fullName', label: 'Co-owner name', group: 'Co-owner', hints: ['coownername', 'coowner', 'cobuyer', 'secondowner'], get: (d) => d.coBuyer.fullName },
-  { key: 'coOwner.dlNumber', label: 'Co-owner licence number', group: 'Co-owner', hints: ['coownercustomer', 'coownerlicense', 'coownerdl'], get: (d) => d.coBuyer.licenseNumber },
+  { key: 'coOwner.dlNumber', label: 'Co-owner license number', group: 'Co-owner', hints: ['coownercustomer', 'coownerlicense', 'coownerdl'], get: (d) => d.coBuyer.licenseNumber },
   // vehicle
   { key: 'vehicle.vin', label: 'VIN', group: 'Vehicle', hints: ['vehicleidentificationnumber', 'vin'], get: (d) => d.vehicle.vin },
   { key: 'vehicle.year', label: 'Year', group: 'Vehicle', hints: ['vehicleyear', 'modelyear', 'year', 'yr'], get: (d) => d.vehicle.year },
@@ -69,7 +69,7 @@ export const DEAL_KEYS: DealKey[] = [
   { key: 'title.plateNumber', label: 'Plate number', group: 'Title', hints: ['platenumber', 'licenseplate', 'plateno', 'plate'], get: (d) => d.plateNumber },
   // dealer
   { key: 'dealer.name', label: 'Dealer name', group: 'Dealer', hints: ['dealername', 'dealershipname', 'sellername', 'dealer'], get: (d) => d.dealer.legalName || d.dealer.name },
-  { key: 'dealer.license', label: 'Dealer licence / certificate number', group: 'Dealer', hints: ['dealercertificate', 'dealerlicense', 'dealernumber', 'certificatenumber'], get: (d) => d.dealer.licenseNumber },
+  { key: 'dealer.license', label: 'Dealer license / certificate number', group: 'Dealer', hints: ['dealercertificate', 'dealerlicense', 'dealernumber', 'certificatenumber'], get: (d) => d.dealer.licenseNumber },
   { key: 'dealer.address', label: 'Dealer address', group: 'Dealer', hints: ['dealeraddress', 'selleraddress'], get: (d) => dealerAddress(d.dealer) },
   { key: 'dealer.phone', label: 'Dealer phone', group: 'Dealer', hints: ['dealerphone', 'sellerphone'], get: (d) => d.dealer.phone },
 ];

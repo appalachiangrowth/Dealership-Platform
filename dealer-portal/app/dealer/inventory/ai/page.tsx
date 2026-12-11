@@ -2249,7 +2249,7 @@ export default function AiAddVehiclePage() {
                       <span className="hint">(optional)</span>
                     </div>
                     <div className="fld">
-                      <textarea id="aq-notes" style={{ minHeight: 70 }} placeholder="e.g. Clean title, full service records, new tyres" value={you.notes} onChange={(e) => setYou({ ...you, notes: e.target.value })} />
+                      <textarea id="aq-notes" style={{ minHeight: 70 }} placeholder="e.g. Clean title, full service records, new tires" value={you.notes} onChange={(e) => setYou({ ...you, notes: e.target.value })} />
                     </div>
                     <span className="hint">Only what you write here is shared—AI won’t add history details.</span>
                   </div>

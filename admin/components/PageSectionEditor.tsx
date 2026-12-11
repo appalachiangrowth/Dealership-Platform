@@ -313,7 +313,7 @@ function Heading({ s, set, intro = true, defaultTag = 'h2' }: { s: Section; set:
   return (
     <>
       <RichTxt s={s} k="eyebrow" set={set} label="Small text above the heading" />
-      <HeadingWithTag s={s} set={set} label="Heading" hint="Put *stars* around a word to show it in the brand colour." defaultTag={defaultTag} />
+      <HeadingWithTag s={s} set={set} label="Heading" hint="Put *stars* around a word to show it in the brand color." defaultTag={defaultTag} />
       {intro && <Area s={s} k="intro" set={set} label="Intro (optional)" rows={2} rich />}
     </>
   );
@@ -383,7 +383,7 @@ function ContentFields({ s, set }: { s: Section; set: SetFn }) {
               multiline={false}
               value={b.text}
               onChange={(next) => patch(i, { text: next.slice(0, 600) })}
-              placeholder="Heading text — *stars* show a word in the brand colour"
+              placeholder="Heading text — *stars* show a word in the brand color"
             />
           </div>
         ) : (
@@ -430,7 +430,7 @@ function CustomHeaderFields({ s, set }: { s: Section; set: SetFn }) {
   return (
     <>
       <RichTxt s={s} k="eyebrow" set={set} label="Small text above the heading (optional)" />
-      <HeadingWithTag s={s} set={set} label="Heading" hint="Put *stars* around a word to show it in the accent colour." defaultTag="h1" syncLevel />
+      <HeadingWithTag s={s} set={set} label="Heading" hint="Put *stars* around a word to show it in the accent color." defaultTag="h1" syncLevel />
       <Area s={s} k="subtitle" set={set} label="Subtitle" rows={2} rich />
 
       <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
@@ -441,13 +441,13 @@ function CustomHeaderFields({ s, set }: { s: Section; set: SetFn }) {
           onChange={(v) => set({ bg: v })}
           options={[
             ['theme', "Theme's dark header look"],
-            ['brand', 'Brand colour'],
-            ['color', 'One colour'],
+            ['brand', 'Brand color'],
+            ['color', 'One color'],
             ['gradient', 'Gradient'],
             ['image', 'Picture'],
           ]}
         />
-        {bg === 'color' && <ColorField label="Colour" value={s.bgColor} onChange={(v) => set({ bgColor: v })} />}
+        {bg === 'color' && <ColorField label="Color" value={s.bgColor} onChange={(v) => set({ bgColor: v })} />}
         {bg === 'gradient' && (
           <>
             <div className="grid grid-cols-2 gap-3">
@@ -465,15 +465,15 @@ function CustomHeaderFields({ s, set }: { s: Section; set: SetFn }) {
             <Field label={`Darken the picture: ${s.overlay ?? 50}%`}>
               <input type="range" min={0} max={90} value={s.overlay ?? 50} onChange={(e) => set({ overlay: Number(e.target.value) })} className="w-full" />
             </Field>
-            <Choice label="Picture focus" value={s.imagePos || 'center'} onChange={(v) => set({ imagePos: v })} options={[['center', 'Centre'], ['top', 'Top'], ['bottom', 'Bottom']]} />
+            <Choice label="Picture focus" value={s.imagePos || 'center'} onChange={(v) => set({ imagePos: v })} options={[['center', 'Center'], ['top', 'Top'], ['bottom', 'Bottom']]} />
           </>
         )}
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <Choice label="Text colour" value={s.textColor || 'auto'} onChange={(v) => set({ textColor: v })} options={[['auto', 'Automatic'], ['light', 'Light (white)'], ['dark', 'Dark']]} />
-        <ColorField label="Accent (optional)" value={s.accent} onChange={(v) => set({ accent: v })} hint="Starred word + small text. Empty = theme colour." />
-        <Choice label="Alignment" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Centre'], ['right', 'Right']]} />
+        <Choice label="Text color" value={s.textColor || 'auto'} onChange={(v) => set({ textColor: v })} options={[['auto', 'Automatic'], ['light', 'Light (white)'], ['dark', 'Dark']]} />
+        <ColorField label="Accent (optional)" value={s.accent} onChange={(v) => set({ accent: v })} hint="Starred word + small text. Empty = theme color." />
+        <Choice label="Alignment" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Center'], ['right', 'Right']]} />
         <Choice label="Height" value={s.height || 'm'} onChange={(v) => set({ height: v })} options={[['s', 'Small'], ['m', 'Medium'], ['l', 'Large'], ['xl', 'Full screen']]} />
         <Choice label="Text width" value={s.width || 'narrow'} onChange={(v) => set({ width: v })} options={[['narrow', 'Easy to read'], ['wide', 'Full width']]} />
       </div>
@@ -507,7 +507,7 @@ function Fields({ s, set }: { s: Section; set: SetFn }) {
       return (
         <>
           <RichTxt s={s} k="eyebrow" set={set} label="Small text above the headline" />
-          <HeadingWithTag s={s} set={set} label="Headline" hint="Put *stars* around a word to show it in the brand colour." defaultTag="h1" />
+          <HeadingWithTag s={s} set={set} label="Headline" hint="Put *stars* around a word to show it in the brand color." defaultTag="h1" />
           <Area s={s} k="text" set={set} label="Text under the headline" rows={3} rich />
           <ImageField value={s.image} onChange={(v) => set({ image: v })} label="Background picture (optional)" />
           {s.image && (
@@ -517,7 +517,7 @@ function Fields({ s, set }: { s: Section; set: SetFn }) {
           )}
           <div className="grid grid-cols-2 gap-3">
             <Choice label="Height" value={s.height || 'm'} onChange={(v) => set({ height: v })} options={[['s', 'Small'], ['m', 'Medium'], ['l', 'Large']]} />
-            <Choice label="Text position" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Centre']]} />
+            <Choice label="Text position" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Center']]} />
           </div>
           <Buttons s={s} set={set} />
         </>
@@ -531,7 +531,7 @@ function Fields({ s, set }: { s: Section; set: SetFn }) {
           <ContentFields s={s} set={set} />
           <div className="grid grid-cols-2 gap-3">
             <Choice label="Width" value={s.width || 'narrow'} onChange={(v) => set({ width: v })} options={[['narrow', 'Easy to read'], ['wide', 'Full width']]} />
-            <Choice label="Alignment" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Centre']]} />
+            <Choice label="Alignment" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Center']]} />
           </div>
           <Buttons s={s} set={set} />
         </>
@@ -552,7 +552,7 @@ function Fields({ s, set }: { s: Section; set: SetFn }) {
           <Heading s={s} set={set} />
           <div className="grid grid-cols-2 gap-3">
             <Choice label="Cards per row" value={String(s.columns || 3)} onChange={(v) => set({ columns: Number(v) })} options={[['2', '2'], ['3', '3'], ['4', '4']]} />
-            <Choice label="Heading" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Centre']]} />
+            <Choice label="Heading" value={s.align || 'left'} onChange={(v) => set({ align: v })} options={[['left', 'Left'], ['center', 'Center']]} />
           </div>
           <Items
             s={s}

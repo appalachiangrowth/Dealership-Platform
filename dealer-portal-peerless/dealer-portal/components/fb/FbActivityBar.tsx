@@ -41,7 +41,7 @@ function counts(b: MpBatch) {
     { n: b.queued, text: 'queued', tone: 'text-slate-600' },
     { n: b.attention, text: 'need attention', tone: 'text-amber-700' },
     { n: b.failed, text: 'failed', tone: 'text-red-600' },
-    { n: b.cancelled, text: 'cancelled', tone: 'text-slate-500' },
+    { n: b.cancelled, text: 'canceled', tone: 'text-slate-500' },
   ];
   return parts.filter((p, i) => p.n > 0 || i < 3);
 }

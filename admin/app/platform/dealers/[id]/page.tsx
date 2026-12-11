@@ -139,7 +139,7 @@ export default function DealerInspector() {
           { id: 'business', label: 'Business details' },
           { id: 'team', label: `Team (${data.users.length})` },
           { id: 'settings', label: 'Settings' },
-          { id: 'themes', label: 'Theme licences' },
+          { id: 'themes', label: 'Theme licenses' },
           { id: 'activity', label: 'Activity' },
         ]}
       />

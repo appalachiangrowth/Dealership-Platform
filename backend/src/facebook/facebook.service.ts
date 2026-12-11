@@ -715,7 +715,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     this.lastSweep = Date.now();
     const old = new Date(Date.now() - 3 * 86400_000);
     await this.prisma.fbQueueJob
-      .updateMany({ where: { action: PAGE_JOB, status: 'PAUSED', finishedAt: { lt: old } }, data: { status: 'CANCELLED', error: 'Cancelled: it waited more than 3 days.' } })
+      .updateMany({ where: { action: PAGE_JOB, status: 'PAUSED', finishedAt: { lt: old } }, data: { status: 'CANCELLED', error: 'Canceled: it waited more than 3 days.' } })
       .catch(() => undefined);
     let dirs: string[] = [];
     try {

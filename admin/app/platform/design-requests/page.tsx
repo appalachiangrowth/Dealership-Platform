@@ -58,7 +58,7 @@ const LAYOUTS: Record<string, string> = { CLEAN_INFO: 'Clean informational', LEA
 const AREAS: Record<string, string> = {
   FULL_THEME: 'Full custom theme',
   NEW_SECTION: 'New section on an existing page',
-  COLORS_TYPOGRAPHY: 'Colour scheme & typography',
+  COLORS_TYPOGRAPHY: 'Color scheme & typography',
   HEADER_FOOTER: 'Header / navigation / footer redesign',
   WIDGET_BANNER: 'Custom interactive widget / banner',
 };
@@ -127,7 +127,7 @@ export default function DesignRequestsPage() {
 
   return (
     <>
-      <PageHeader title="Design requests" desc="New pages (blue) and custom themes / design changes (green) requested by dealerships from Design & colours." />
+      <PageHeader title="Design requests" desc="New pages (blue) and custom themes / design changes (green) requested by dealerships from Design & colors." />
 
       {/* track: All / Add Page (blue) / Custom Theme (green) */}
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -199,7 +199,7 @@ export default function DesignRequestsPage() {
           <Loading />
         ) : (
           <>
-            <Table head={['Dealership', 'Request', 'Track', 'Status', 'Submitted']} empty={!data?.items.length && <Empty title="No design requests" desc="Requests dealers send from Design & colours show up here." />}>
+            <Table head={['Dealership', 'Request', 'Track', 'Status', 'Submitted']} empty={!data?.items.length && <Empty title="No design requests" desc="Requests dealers send from Design & colors show up here." />}>
               {data?.items.map((r) => {
                 const t = TRACK[r.requestCategory] || TRACK.CUSTOM_THEME;
                 return (
@@ -354,7 +354,7 @@ export default function DesignRequestsPage() {
                     </Section>
                   )}
                   {cp && (cp.primary || cp.accent || cp.font || cp.mode) && (
-                    <Section title="Colours & typography">
+                    <Section title="Colors & typography">
                       <div className="flex flex-wrap items-center gap-4">
                         {[
                           ['Primary', cp.primary],

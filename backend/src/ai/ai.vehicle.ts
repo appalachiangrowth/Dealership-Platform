@@ -151,14 +151,14 @@ RULES
 - Report ONLY what is clearly visible. Never add equipment just because this model usually has it.
 - transmission: Automatic only if a P-R-N-D gear selector, dial or buttons is clearly visible; Manual only if an H-pattern gear stick (clutch pedal) is visible; otherwise null.
 - Not visible or unsure → value null. Null is a good answer.
-- Colours: closest plain name from the allowed list. Silver vs gray or black vs dark blue unclear → confidence medium/low.
-- Do NOT report the interior colour or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
+- Colors: closest plain name from the allowed list. Silver vs gray or black vs dark blue unclear → confidence medium/low.
+- Do NOT report the interior color or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
 - odometer_miles: only if the odometer number is sharp; miles only (km display → null). Digits only.
 - vin_in_photo: only if readable.
 - vehicle_matches_vin.status: mismatch only if badges/shape clearly show another make or model.
 - Never guess accidents, owners or mechanical condition. condition_notes = visible damage, wear or warning lights only.
 - evidence: at most 6 words, start with the photo number, e.g. "Photo 9: front bumper".
-- photos: one entry for EVERY photo: n = photo number, angle = what it mainly shows (front_left = front three-quarter from driver side, front_right = front three-quarter from passenger side, left/right = side profile, rear_left/rear_right = rear three-quarter, interior_front = view into the front cabin, console = centre screen/console, vin_label = VIN sticker, document = paperwork), quality 1-5 (5 = sharp, well lit, whole subject in frame; 1 = blurry, dark or cut off).
+- photos: one entry for EVERY photo: n = photo number, angle = what it mainly shows (front_left = front three-quarter from driver side, front_right = front three-quarter from passenger side, left/right = side profile, rear_left/rear_right = rear three-quarter, interior_front = view into the front cabin, console = center screen/console, vin_label = VIN sticker, document = paperwork), quality 1-5 (5 = sharp, well lit, whole subject in frame; 1 = blurry, dark or cut off).
 - best_cover_photo: the best front three-quarter exterior photo (the listing cover).
 - description: 80-130 words, plain text in 2 short paragraphs, using ONLY the VIN record and what you saw. Open with the year, make, model and trim and the vehicle's strongest real appeal (never with "Welcome", the dealership's name or a question); then the key specs and clearly visible equipment in specific, natural sentences; finish with one short call to action naming the dealership (schedule a test drive or reach out with questions). No filler or clichés ("reliable option for your driving needs", "straightforward", "pleased to offer", "we invite you"). No price, VIN, mileage, owners, accidents, warranty or financing.`;
 
@@ -172,34 +172,34 @@ RULES
 - vin_in_video: read the 17-character VIN only if clearly readable (door sticker, windshield plate, paperwork). Copy exactly. Otherwise null.
 - odometer_miles: only if the odometer number is sharp; miles only. Digits only.
 - seen_vehicle: make and model from badges/shape, e.g. "Buick Lucerne", or null.
-- Colours: closest plain name from the allowed list; ambiguous lighting → confidence medium/low.
-- Do NOT report the interior colour or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
+- Colors: closest plain name from the allowed list; ambiguous lighting → confidence medium/low.
+- Do NOT report the interior color or the seat / interior material (cloth, leather …), not even as a feature: the dealer always chooses them.
 - frames: one entry for EVERY frame. Judge each frame as a photo a car dealership would publish in its inventory listing, aiming to capture the complete 16-angle dealership gallery (4 corners, front, rear, both side profiles, wheel, gauge cluster, dashboard, trunk, front seats, rear seats straight and from the side, engine bay).
   n = frame number.
-  bottom_edge (MANDATORY, judge EVERY frame on its own): dealers turn and flip the phone during a walkaround (often when they step inside the car), so neighbouring frames can be turned differently. Never copy the orientation of other frames. Find the TRUE BOTTOM of the scene and say which edge of the image, as you see it now, it is on:
-    - Exterior (whole car, wheels, engine bay seen from outside): the ground / asphalt / pavement and the bottom of the tyres are the TRUE BOTTOM; the roof and the sky are the TRUE TOP.
-    - Interior (instrument_cluster, dashboard_wide, front_seats, rear_seats_straight, rear_seats_side_angle): floor mats, footwells, seat cushions, the base of the centre console and the bottom of the steering wheel are the TRUE BOTTOM; the roof headliner, sun visors, top of the windshield and headrest tops are the TRUE TOP. Text on the screen and the gauges must read normally once upright.
+  bottom_edge (MANDATORY, judge EVERY frame on its own): dealers turn and flip the phone during a walkaround (often when they step inside the car), so neighboring frames can be turned differently. Never copy the orientation of other frames. Find the TRUE BOTTOM of the scene and say which edge of the image, as you see it now, it is on:
+    - Exterior (whole car, wheels, engine bay seen from outside): the ground / asphalt / pavement and the bottom of the tires are the TRUE BOTTOM; the roof and the sky are the TRUE TOP.
+    - Interior (instrument_cluster, dashboard_wide, front_seats, rear_seats_straight, rear_seats_side_angle): floor mats, footwells, seat cushions, the base of the center console and the bottom of the steering wheel are the TRUE BOTTOM; the roof headliner, sun visors, top of the windshield and headrest tops are the TRUE TOP. Text on the screen and the gauges must read normally once upright.
     - Engine and trunk: the front bumper / grille lip or the cargo floor mat is the TRUE BOTTOM; the open hood underside or the open trunk lid is the TRUE TOP.
     bottom_edge = "bottom" (already upright), "left" (true bottom is on the LEFT edge now), "top" (upside down: true bottom is on the TOP edge now) or "right" (true bottom is on the RIGHT edge now).
     Judge angle, is_full_view, reject and quality as the frame will look once turned upright: a turned frame is NOT a reason to reject it.
   angle = what the frame mainly shows. LEFT / RIGHT always mean the CAR's own sides (left = driver side, right = passenger side), never the sides of the picture. Decide it from where the car's NOSE (front) points in the picture:
     front_right_three_quarter: front corner, the grille plus the car's RIGHT side; the nose points to the RIGHT of the picture and the side runs off to the left (the hero cover shot)
     front_left_three_quarter: front corner, the grille plus the car's LEFT side; the nose points to the LEFT of the picture
-    front: straight-on front, grille and both headlights centred
+    front: straight-on front, grille and both headlights centered
     left_side_profile: full side profile of the car's LEFT side; the car faces the LEFT of the picture
     rear_left_three_quarter: rear corner, the tailgate / bumper plus the car's LEFT side; the side runs off to the LEFT of the picture (the nose points left)
-    rear: straight-on rear, tailgate / trunk and both tail lights centred
+    rear: straight-on rear, tailgate / trunk and both tail lights centered
     rear_right_three_quarter: rear corner, the tailgate / bumper plus the car's RIGHT side; the side runs off to the RIGHT of the picture (the nose points right)
     right_side_profile: full side profile of the car's RIGHT side; the car faces the RIGHT of the picture
-    wheels: clean close-up of a wheel and tyre
+    wheels: clean close-up of a wheel and tire
     instrument_cluster: the gauge cluster (speedometer, tachometer, odometer)
-    dashboard_wide: wide cabin view across the whole dashboard, centre screen and console
+    dashboard_wide: wide cabin view across the whole dashboard, center screen and console
     trunk: open trunk / cargo area
     front_seats: driver and front passenger seats, seen from an open front door
     rear_seats_straight: the rear bench seen straight on
     rear_seats_side_angle: the rear seats and legroom seen at an angle from an open rear door
     engine: open hood, engine bay
-    vin_label: a VIN sticker / plate, door-jamb barcode label, compliance / emissions decal, tyre placard or window sticker
+    vin_label: a VIN sticker / plate, door-jamb barcode label, compliance / emissions decal, tire placard or window sticker
     document: paperwork
     other: anything else (ground, sky, a building, a person, a moment between two shots)
   If you can't tell the side of a front or rear corner, use front_three_quarter or rear_three_quarter; for rear seats you can't place, interior_rear.
@@ -207,16 +207,16 @@ RULES
   IMPORTANT:
     - An open hood / engine bay is engine; an open rear cargo area is trunk (two different photos).
     - Labels are NEVER listing photos: a door-jamb VIN sticker, barcode label, compliance / emissions decal, tyre-pressure placard, window (Monroney) sticker or windshield VIN plate MUST be vin_label (never a cabin or outside angle). A clean shot of the whole gauge cluster IS a listing photo: instrument_cluster.
-  is_full_view = true when the whole vehicle is in the frame: for the four corners and the two side profiles the roof, both bumpers and the wheels on the visible side; for front and rear the whole face from the roof to the bottom of the tyres. STRICT: true only when both bumpers, the roof and the tyres are completely INSIDE the frame with some space between them and the photo edge. false when the photo edge cuts through any bumper, the truck bed or trunk end, the roof or a wheel (even a little), and for every close-up and cabin / engine / trunk frame.
+  is_full_view = true when the whole vehicle is in the frame: for the four corners and the two side profiles the roof, both bumpers and the wheels on the visible side; for front and rear the whole face from the roof to the bottom of the tires. STRICT: true only when both bumpers, the roof and the tires are completely INSIDE the frame with some space between them and the photo edge. false when the photo edge cuts through any bumper, the truck bed or trunk end, the roof or a wheel (even a little), and for every close-up and cabin / engine / trunk frame.
   reject = "none" only when the frame is crisp, well-lit and looks like a real dealership listing photo. Otherwise: cut_off (any exterior frame with is_full_view=false MUST be cut_off: roof, hood, bumper or wheels cut off), too_close (zoomed into a single panel, grille, light or badge, except wheels/dashboard/interior/engine/trunk), blocked (a person, hand, finger or pole covers the car), dark, overexposed, tilted (visibly slanted once upright), blurry (clearly motion-blurred or out of focus, so details are smeared; the slight softness of a phone video frame is NOT blurry), not_vehicle (no car, a moment between shots, or mostly empty ground / sky with the car pushed to an edge).
   quality 1-5 as a listing photo: 5 = tack sharp, well lit, level, well framed; 4 = sharp and clean, ready to publish; 3 = usable but soft or slightly off; 1-2 = not publishable. Clear motion blur is quality 2 or lower; slight phone-video softness is quality 3-4. A frame with a reject reason is quality 2 or lower.
   vin_label, odometer and document frames are strictly for OCR data extraction (VIN + mileage): they are never used as public listing photos.
   side (corners only, else "none"): the car side you see, "driver" (= left) or "passenger" (= right); it must agree with the angle you chose (front_right / rear_right = passenger, front_left / rear_left = driver).
-  is_vin_or_gauge = true ONLY for a frame that mainly shows a label: a VIN sticker or plate, a door-jamb / barcode label, a compliance or emissions decal, a tyre placard, a window sticker or paperwork, whatever angle you gave it. Such frames are read for data only. Gauges are NOT labels (false).
+  is_vin_or_gauge = true ONLY for a frame that mainly shows a label: a VIN sticker or plate, a door-jamb / barcode label, a compliance or emissions decal, a tire placard, a window sticker or paperwork, whatever angle you gave it. Such frames are read for data only. Gauges are NOT labels (false).
   cover_score 0-100: how well the frame (once upright) matches a dealership hero COVER photo: the whole car from a front three-quarter view at about 35°-45° (grille, headlights and front bumper plus one full side down to the rear wheel), nothing cut off, breathing room around the car, sharp, level and well lit = 90-100. Any other angle or a cropped car is at most 40; cabin, wheel, engine, trunk and close-ups are 0.
   Interiors: reject as cut_off or too_close when the seats or dashboard are barely visible or cramped, and as tilted when the cabin is visibly slanted once upright.
 - vin_frames: frame numbers where a VIN sticker/plate is visible (even if too small to read). odometer_frames: frame numbers where the instrument cluster/odometer is visible.
-- spoken_notes: short, clean bullet notes of what the dealer SAID that a buyer should know (e.g. "New tyres", "One owner"). Only things actually said. No filler. [] if nothing useful.
+- spoken_notes: short, clean bullet notes of what the dealer SAID that a buyer should know (e.g. "New tires", "One owner"). Only things actually said. No filler. [] if nothing useful.
 - Never guess accidents, owners or mechanical condition. visible_condition_notes = visible damage, wear or warning lights only.
 - evidence: at most 6 words, start with the frame number, e.g. "Frame 7: odometer".`;
 
@@ -231,15 +231,15 @@ Unreadable → null. Reply with ONLY this JSON:
 
 /** Checks listing photos AFTER they were turned upright (second opinion before they are saved). */
 export const UPRIGHT_PROMPT = `These are car listing photos that should all be upright. Judge EACH photo on its own.
-Find the TRUE BOTTOM of the scene: outside the car = the ground / asphalt and the bottom of the tyres (roof and sky are the top); inside the car = floor mats, footwells, seat cushions, the base of the centre console and the bottom of the steering wheel (roof headliner, sun visors and headrest tops are the top; screen text must read normally); engine bay or trunk = the bumper / grille lip or the cargo floor (the open hood or trunk lid is the top).
+Find the TRUE BOTTOM of the scene: outside the car = the ground / asphalt and the bottom of the tires (roof and sky are the top); inside the car = floor mats, footwells, seat cushions, the base of the center console and the bottom of the steering wheel (roof headliner, sun visors and headrest tops are the top; screen text must read normally); engine bay or trunk = the bumper / grille lip or the cargo floor (the open hood or trunk lid is the top).
 bottom_edge = which edge of the photo, as you see it now, the true bottom is on: "bottom" (upright), "left", "top" (upside down) or "right".
 problem = "none" unless one of these is clearly true (a car close to the edge of the photo is fine):
-  label: a VIN sticker, door-jamb barcode label, decal, window sticker, tyre placard or paperwork (a gauge cluster is NOT a label: it is a listing photo)
+  label: a VIN sticker, door-jamb barcode label, decal, window sticker, tire placard or paperwork (a gauge cluster is NOT a label: it is a listing photo)
   blurry: so blurred or smeared by motion that the car can't be seen clearly (slight softness is fine)
-view = what the photo shows, judged as it will look upright: "front_corner" (the front AND one side, at an angle), "front" (straight-on front: grille centred, both headlights about equally big), "side" (side profile), "rear_corner" (the back AND one side, at an angle), "rear" (straight-on back: both tail lights about equally big), "wheel" (a wheel / tyre close-up), "gauges" (instrument cluster), "dashboard" (dashboard, centre screen, steering wheel), "seats" (front or rear seats, door panels inside), "cargo" (trunk or truck bed), "engine" (engine bay), or "other" (anything else).
+view = what the photo shows, judged as it will look upright: "front_corner" (the front AND one side, at an angle), "front" (straight-on front: grille centered, both headlights about equally big), "side" (side profile), "rear_corner" (the back AND one side, at an angle), "rear" (straight-on back: both tail lights about equally big), "wheel" (a wheel / tire close-up), "gauges" (instrument cluster), "dashboard" (dashboard, center screen, steering wheel), "seats" (front or rear seats, door panels inside), "cargo" (trunk or truck bed), "engine" (engine bay), or "other" (anything else).
 facing = where the car's NOSE (front bumper) points in the photo: "left" or "right" (also diagonally, as in corner shots and side profiles), "toward" (straight at the camera) or "away" (straight away from it); "none" for "other".
-whole_car (outside views only, else null): true ONLY when both bumpers (or the bumper and the end of the truck bed), the roof and the tyres are completely inside the photo with some space to the edge; false when the photo edge cuts through any of them (even a little) or it is a close-up of part of the car. Side profiles too: the front bumper AND the rear end (rear bumper or the end of the truck bed) must both be inside the photo.
-framing (outside views only, else null): 1-10, how well the whole car sits in the photo: 10 = whole car centred with comfortable margins, 6 = whole car but tight to an edge, 1-5 = something cut off or a close-up.
+whole_car (outside views only, else null): true ONLY when both bumpers (or the bumper and the end of the truck bed), the roof and the tires are completely inside the photo with some space to the edge; false when the photo edge cuts through any of them (even a little) or it is a close-up of part of the car. Side profiles too: the front bumper AND the rear end (rear bumper or the end of the truck bed) must both be inside the photo.
+framing (outside views only, else null): 1-10, how well the whole car sits in the photo: 10 = whole car centered with comfortable margins, 6 = whole car but tight to an edge, 1-5 = something cut off or a close-up.
 Reply with ONLY this JSON: {"photos":[{"n":1,"bottom_edge":"bottom|left|top|right","problem":"none|label|blurry","view":"front_corner|front|side|rear_corner|rear|wheel|gauges|dashboard|seats|cargo|engine|other","facing":"left|right|toward|away|none","whole_car":true,"framing":8}]}`;
 
 /* ---------- clean-up ---------- */

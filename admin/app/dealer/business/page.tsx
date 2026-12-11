@@ -54,7 +54,7 @@ export default function BusinessPage() {
               <div className="sm:col-span-6">{text('street', 'Street address')}</div>
               <div className="sm:col-span-3">{text('city', 'City')}</div>
               <div className="sm:col-span-1">{text('state', 'State', 'e.g. VA')}</div>
-              <div className="sm:col-span-2">{text('zip', 'ZIP / postcode')}</div>
+              <div className="sm:col-span-2">{text('zip', 'ZIP code')}</div>
               <div className="sm:col-span-3">{text('stateName', 'State (full name)')}</div>
               <div className="sm:col-span-3">{text('country', 'Country')}</div>
               <div className="sm:col-span-3">{text('lat', 'Latitude', 'Optional, for maps and CarGurus.')}</div>

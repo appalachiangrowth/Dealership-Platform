@@ -116,7 +116,7 @@ function send(method: string, path: string, headers: Record<string, string | str
         reject(err);
       } else resolve(value!);
     };
-    const onClientAbort = () => finish(new ProxyError('the browser cancelled the request', 'CLIENT_ABORT', 499));
+    const onClientAbort = () => finish(new ProxyError('the browser canceled the request', 'CLIENT_ABORT', 499));
 
     const req = lib.request({
       protocol: BASE.protocol,
@@ -221,7 +221,7 @@ export async function proxy(req: Request, segments: string[] | undefined, prefix
     const err = e instanceof ProxyError ? e : new ProxyError((e as Error).message, 'ERROR', 502);
     const elapsed = Date.now() - started;
     log('error', method, shown, err.status, elapsed, `${err.code} ${err.message}`);
-    if (err.code === 'CLIENT_ABORT') return json(499, 'Request cancelled.');
+    if (err.code === 'CLIENT_ABORT') return json(499, 'Request canceled.');
     if (err.status === 504) return json(504, `The server took too long to answer (${err.message}). Please try again.`, { code: err.code });
     return json(502, `The server could not be reached (${err.code}).`, { code: err.code });
   }

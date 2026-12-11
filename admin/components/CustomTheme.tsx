@@ -78,7 +78,7 @@ export function VisibilityControl({ isPrivate, ids, onChange }: { isPrivate: boo
       <div role="radiogroup" className="grid gap-2.5 sm:grid-cols-2">
         {(
           [
-            [false, 'Public (all dealerships)', 'Every dealership sees it in Design & colours.', Globe],
+            [false, 'Public (all dealerships)', 'Every dealership sees it in Design & colors.', Globe],
             [true, 'Private / specific dealership(s)', 'Only the dealerships you choose see it.', Lock],
           ] as const
         ).map(([v, l, d, Icon]) => {
@@ -190,7 +190,7 @@ export function AddCustomTheme({ open, onClose, onDone }: { open: boolean; onClo
     >
       <div className="space-y-5">
         <p className="text-sm text-slate-500">
-          Upload a theme package made for one dealership (or all). It is installed for both storefronts and shown in Design &amp; colours to the dealerships you choose — nothing is activated until the dealer (or you, under Install &amp; switch) picks it.
+          Upload a theme package made for one dealership (or all). It is installed for both storefronts and shown in Design &amp; colors to the dealerships you choose — nothing is activated until the dealer (or you, under Install &amp; switch) picks it.
         </p>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field

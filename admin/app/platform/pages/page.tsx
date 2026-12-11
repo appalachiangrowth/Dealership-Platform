@@ -85,7 +85,7 @@ export default function PagesHome() {
     <>
       <PageHeader
         title="Pages & Site Content"
-        desc="Choose a dealership to see its theme and its pages. A page takes the header, footer, fonts and colours of the dealership's theme — when the dealer switches theme, every page switches with it, even pages that are already published."
+        desc="Choose a dealership to see its theme and its pages. A page takes the header, footer, fonts and colors of the dealership's theme — when the dealer switches theme, every page switches with it, even pages that are already published."
       />
       <div className="grid gap-6 lg:grid-cols-[360px_minmax(0,1fr)]">
         {/* dealerships + their theme */}

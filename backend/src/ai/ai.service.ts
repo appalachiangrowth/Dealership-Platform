@@ -308,10 +308,10 @@ export class AiService {
 
 STRUCTURE (plain text, 2 or 3 short paragraphs, 90 to 150 words; no headings, bullet symbols, markdown or emojis)
 1. Open with the vehicle itself: Year, Make, Model and Trim, and its strongest real appeal shown by the facts (for example
-   4x4 diesel towing capability, low mileage, a well-equipped trim, a sought-after colour combination).
+   4x4 diesel towing capability, low mileage, a well-equipped trim, a sought-after color combination).
    Never open with "Welcome", the dealership's name, "We are pleased", "Check out", "Look no further" or a question.
 2. Present the key specs and equipment in specific, natural sentences: engine, transmission, drivetrain, mileage,
-   exterior and interior colour / material, the most useful features and safety features, and the dealer's notes or
+   exterior and interior color / material, the most useful features and safety features, and the dealer's notes or
    history exactly as given. Group related items; name concrete features instead of vague praise.
 3. Finish with ONE short, welcoming call to action that names the dealership, e.g. inviting the buyer to schedule a test
    drive or reach out with questions.
@@ -460,7 +460,7 @@ Reply with the description only.`;
 DEALERSHIP
 ${dealerLines}
 
-INVENTORY (${cars.length} cars, one per line: number | vehicle | colour | body | stock | VIN end | price | mileage | status | days listed | photos | featured | Facebook | CarGurus | Facebook allowed):
+INVENTORY (${cars.length} cars, one per line: number | vehicle | color | body | stock | VIN end | price | mileage | status | days listed | photos | featured | Facebook | CarGurus | Facebook allowed):
 ${carLines || '(no cars, or no access)'}
 ${leads.length ? `\nINQUIRIES (latest ${leads.length}, one per line: number | name | topic | vehicle | status | received | contact):\n${leadLines}\n` : ''}
 REQUEST: ${JSON.stringify(text)}
@@ -476,7 +476,7 @@ ${actionCatalog(user.perms)}
 RULES
 - Prefer "action" over "navigate" whenever an action can do it: "turn off CarGurus" = action cargurus_feed {on:false}; "post the Escape to Marketplace" = action post_marketplace on that car; "change our phone to …" = action update_business.
 - Only use car / lead numbers from the lists. Never invent cars or leads. Lead numbers are written L1, L2 … — put just the number in leads.
-- Match cars by year, make, model, trim, colour, body, stock number, VIN or status. "listed over 60 days" means days listed > 60. "under $5,000" means price < 5000.
+- Match cars by year, make, model, trim, color, body, stock number, VIN or status. "listed over 60 days" means days listed > 60. "under $5,000" means price < 5000.
 - An action on "the Corolla" when several cars match and the dealer didn't say "all" → intent unclear.
 - Sold cars are not "for sale". Price changes and unpublishing normally apply to cars for sale only, unless the dealer says otherwise.
 - reply: one short friendly sentence saying what you are doing (e.g. "Turning off your CarGurus feed.", "Lowering the price by $300 on 4 cars listed over 60 days.").

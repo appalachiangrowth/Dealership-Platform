@@ -365,7 +365,7 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
       .toBuffer({ resolveWithObject: true });
     const W = work.info.width;
     const H = work.info.height;
-    if (work.info.channels !== 3) return { ok: false, reason: 'unsupported colour format' };
+    if (work.info.channels !== 3) return { ok: false, reason: 'unsupported color format' };
 
     const raw = await this.predictMask(work.data, W, H);
     if (!raw) return { ok: false, reason: 'no vehicle found in the photo' };

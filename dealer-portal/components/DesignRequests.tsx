@@ -412,7 +412,7 @@ function PageForm({ data, onSent }: { data: Data | null; onSent: () => Promise<v
         }
         hint="Headlines, text, services, prices, opening hours — anything that should be on the page."
       >
-        <Textarea rows={6} value={f.contentNotes} onChange={(e) => setF({ ...f, contentNotes: e.target.value })} maxLength={5000} placeholder="e.g. Headline: Expert service for every make. List: oil change $39, brakes from $149, tyres… Opening hours Mon–Sat 8–6. A 'Book a service' form that sends to our service desk." />
+        <Textarea rows={6} value={f.contentNotes} onChange={(e) => setF({ ...f, contentNotes: e.target.value })} maxLength={5000} placeholder="e.g. Headline: Expert service for every make. List: oil change $39, brakes from $149, tires… Opening hours Mon–Sat 8–6. A 'Book a service' form that sends to our service desk." />
       </Field>
 
       <Field

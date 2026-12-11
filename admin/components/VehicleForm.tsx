@@ -196,8 +196,8 @@ export function VehicleForm({ initial }: { initial: Vehicle }) {
           </Card>
           <Card title="Specifications">
             <div className="grid gap-4 sm:grid-cols-3">
-              {text('exteriorColor', 'Exterior colour')}
-              {text('interiorColor', 'Interior colour')}
+              {text('exteriorColor', 'Exterior color')}
+              {text('interiorColor', 'Interior color')}
               {text('engine', 'Engine', { placeholder: '3.5L V6' })}
               {text('horsepower', 'Horsepower')}
               {pick('drivetrain', 'Drivetrain', DRIVE)}

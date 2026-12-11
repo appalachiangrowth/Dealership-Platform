@@ -1263,7 +1263,7 @@ function render(v){
       </div>
       ${N > 1 ? `<div class="vd-thumbs" id="vdThumbs">${Array.from({length:N}, (_,i) => `<button type="button" class="vd-th" data-i="${i}" aria-label="Show photo ${i+1} of ${N}: ${esc(caps[i])}" aria-current="${i === 0}">${slideHTML(v, i, photos[i], true)}</button>`).join('')}</div>` : ''}
     </div>
-    <aside class="vd-side" aria-label="Price and enquiry">
+    <aside class="vd-side" aria-label="Price and inquiry">
       <div class="vd-card"><span class="vd-label">Our price</span><div class="vd-amt">${fmt(v.price)}</div>
         <p class="vd-est"><b>Est. ${est(fmt(v.price))}/mo</b> · Estimate only: 60 months at 7% APR, no down payment. Taxes and fees extra.</p>
         <div class="vd-btns"><a class="vd-btn vd-btn--dark" href="${TEL}">${I.phone}Call ${PHONE}</a><button type="button" class="vd-btn vd-btn--ghost" id="vdTest">Schedule a test drive</button></div></div>

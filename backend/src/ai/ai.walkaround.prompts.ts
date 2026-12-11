@@ -6,8 +6,8 @@ import { VIDEO_RULES, VIDEO_SHAPE } from './ai.vehicle.js';
  */
 export const ORIENT_PROMPT = `These are frames of ONE car walkaround video, shown exactly as stored. The person filming may have held the phone sideways, so many frames can be turned. Judge EACH frame on its own.
 Find the TRUE BOTTOM of the scene:
-- outside the car: the ground / asphalt and the bottom of the tyres (roof and sky are the top)
-- inside the car: floor mats, footwells, seat cushions, the base of the centre console, the bottom of the steering wheel (headliner, sun visors and headrest tops are the top; text must read normally once upright)
+- outside the car: the ground / asphalt and the bottom of the tires (roof and sky are the top)
+- inside the car: floor mats, footwells, seat cushions, the base of the center console, the bottom of the steering wheel (headliner, sun visors and headrest tops are the top; text must read normally once upright)
 - engine bay / trunk / truck bed: the bumper or grille lip, or the cargo floor (an open hood or lid is the top)
 - a label or sticker: its text must read normally once upright
 bottom_edge = which edge of the frame, as you see it now, the true bottom is on: "bottom" (already upright), "left", "top" (upside down) or "right".
@@ -45,9 +45,9 @@ export const WALK_RULES = `${FINDING_RULES}
   n = frame number.
   kind = what the frame mainly shows:
     exterior: the car from outside, whole or partly (any angle: front, corner, side, rear)
-    wheel: a wheel / tyre close-up
+    wheel: a wheel / tire close-up
     instrument_cluster: the gauges / odometer display
-    dashboard: a wide view of the dashboard, centre screen and console (steering wheel included); the dashboard is the main subject
+    dashboard: a wide view of the dashboard, center screen and console (steering wheel included); the dashboard is the main subject
     front_seats: a clear view of the front seats (seat backs and cushions) through an open front door; the seats are the main subject
     rear_seats: the rear seats seen straight on
     rear_seats_side: the rear seats and legroom at an angle from an open rear door
@@ -55,11 +55,11 @@ export const WALK_RULES = `${FINDING_RULES}
     engine: the open engine bay
     interior_detail: a close-up inside: part of one seat, a door sill or door panel, a floor mat, a switch, or a blurred / tilted glimpse of the cabin
     exterior_detail: a close-up of a small part outside (a badge, mirror, handle, light, emblem) with no shape of the car
-    vin_label: a VIN sticker or plate, door-jamb barcode label, tyre placard, emissions decal, window sticker
+    vin_label: a VIN sticker or plate, door-jamb barcode label, tire placard, emissions decal, window sticker
     document: paperwork
     no_car: no car to speak of (ground, sky, feet, a person, a blur between two shots)
   For kind "exterior" ONLY, draw boxes as [ymin, xmin, ymax, xmax] on a 0-1000 scale of this frame:
-    car_box: the WHOLE visible part of the car being sold, from its outermost left to outermost right point and from the roof to the bottom of the tyres. If the car runs off the frame, the box runs to that edge (0 or 1000).
+    car_box: the WHOLE visible part of the car being sold, from its outermost left to outermost right point and from the roof to the bottom of the tires. If the car runs off the frame, the box runs to that edge (0 or 1000).
     front_box: the car's FRONT END as seen in this frame: grille, headlights and front bumper together. In a side view this is the small headlight / front-bumper end. null if no part of the front end is visible.
     rear_box: the car's REAR END as seen in this frame: tail lights, tailgate / trunk lid and rear bumper together. In a side view this is the small tail-light / rear-bumper end. null if no part of the rear end is visible.
     view = your coarse view, only used when the boxes are missing: "front", "front_corner", "side", "rear_corner", "rear" or "closeup".

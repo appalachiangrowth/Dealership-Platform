@@ -119,13 +119,13 @@ export function outsideGeometry(car: Box | null, front: Box | null, rear: Box | 
   } else if (F) {
     const off = (cx(F) - ccx) / cw;
     const right = off > 0;
-    if (w(F) >= STRAIGHT_W || Math.abs(off) < STRAIGHT_OFF) [angle, why] = ['front', `front box ${pct(w(F))} wide, ${pct(off)} off centre`];
+    if (w(F) >= STRAIGHT_W || Math.abs(off) < STRAIGHT_OFF) [angle, why] = ['front', `front box ${pct(w(F))} wide, ${pct(off)} off center`];
     else if (w(F) < CORNER_W) [angle, why] = [name('side', right), `front end only, narrow ${pct(w(F))}, nose ${right ? 'right' : 'left'}`];
     else [angle, why] = [name('front_corner', right), `front box ${pct(w(F))} on the ${right ? 'right' : 'left'}`];
   } else if (R) {
     const off = (cx(R) - ccx) / cw;
     const right = off < 0; // the nose points away from the rear end
-    if (w(R) >= STRAIGHT_W || Math.abs(off) < STRAIGHT_OFF) [angle, why] = ['rear', `rear box ${pct(w(R))} wide, ${pct(off)} off centre`];
+    if (w(R) >= STRAIGHT_W || Math.abs(off) < STRAIGHT_OFF) [angle, why] = ['rear', `rear box ${pct(w(R))} wide, ${pct(off)} off center`];
     else if (w(R) < CORNER_W) [angle, why] = [name('side', right), `rear end only, narrow ${pct(w(R))}, nose ${right ? 'right' : 'left'}`];
     else [angle, why] = [name('rear_corner', right), `rear box ${pct(w(R))} on the ${off < 0 ? 'left' : 'right'}`];
   } else {

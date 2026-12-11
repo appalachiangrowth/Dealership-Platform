@@ -80,10 +80,10 @@ const TIPS: Record<string, string> = {
   vin: 'The 17-character Vehicle Identification Number. You will find it on the dashboard at the bottom of the windshield, or on the driver’s door frame. It never contains the letters I, O or Q.',
   stockNumber: 'Your own stock number for this vehicle, typed by you (it is never created automatically), so your team can find it quickly. Letters, numbers and - _ . / # only.',
   condition: 'Whether the vehicle is new or used. This controls which search filter it appears under.',
-  certified: 'Choose Yes only if the vehicle has passed a manufacturer’s certified pre-owned inspection programme.',
+  certified: 'Choose Yes only if the vehicle has passed a manufacturer’s certified pre-owned inspection program.',
   dealLabel: 'A short highlight shown on the listing, such as “One owner” or “$1,500 below market”. Keep it under 30 characters.',
   exteriorColor: 'The main paint color, for example Black, White or Silver. Use the everyday name buyers would search for.',
-  interiorColor: 'The main color of the seats and cabin, for example Black, Grey or Beige.',
+  interiorColor: 'The main color of the seats and cabin, for example Black, Gray or Beige.',
   transmission: 'How the vehicle changes gear. Automatic and CVT need no clutch pedal; Manual has a clutch pedal and gear stick.',
   drivetrain: 'Which wheels the engine powers. All-wheel and four-wheel drive give better grip in snow and off-road.',
   fuelType: 'What the vehicle runs on.',
@@ -179,7 +179,7 @@ const VF_CSS = `
 .vf .vf-fld:focus-within{border-color:transparent;background:linear-gradient(#fff,#fff) padding-box,conic-gradient(from var(--aq-ang),#2563EB,#60A5FA 50%,#2563EB) border-box}
 .vf .vf-fld.vf-err,.vf .vf-fld.vf-err:focus-within{border-color:transparent;background:linear-gradient(#FFFBFB,#FFFBFB) padding-box,conic-gradient(from var(--aq-ang),#DC2626,#F87171 30%,#B91C1C 55%,#EF4444 80%,#DC2626) border-box;animation:aq-ring 4s linear infinite,vf-redpulse 1.8s ease-in-out infinite}
 @media (prefers-reduced-motion:reduce){.vf .vf-glow,.vf .vf-fld,.vf .vf-fld.vf-err{animation:none}.vf .vf-fld.vf-err{box-shadow:0 0 0 2px rgba(220,38,38,.2)}}
-/* the photo drop area (ImageUploader): the same travelling dashed border + light sweep as Add Vehicle's photo box */
+/* the photo drop area (ImageUploader): the same traveling dashed border + light sweep as Add Vehicle's photo box */
 .vf .vf-drop{border-color:transparent;background-color:#F8FAFC;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Cstyle%3Erect{animation:m 2.4s linear infinite}@keyframes m{to{stroke-dashoffset:-36}}@media (prefers-reduced-motion:reduce){rect{animation:none}}%3C/style%3E%3Crect width='100%25' height='100%25' fill='none' rx='12' ry='12' stroke='%2393C5FD' stroke-width='3' stroke-dasharray='10 8' stroke-linecap='round'/%3E%3C/svg%3E"),linear-gradient(110deg,rgba(239,246,255,0) 30%,rgba(219,234,254,.55) 50%,rgba(239,246,255,0) 70%);background-size:100% 100%,250% 100%;background-repeat:no-repeat;animation:aq-sheen 5s ease-in-out infinite}
 .vf .vf-drop.vf-over{background-color:#EFF6FF;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Cstyle%3Erect{animation:m 0.9s linear infinite}@keyframes m{to{stroke-dashoffset:-36}}@media (prefers-reduced-motion:reduce){rect{animation:none}}%3C/style%3E%3Crect width='100%25' height='100%25' fill='none' rx='12' ry='12' stroke='%232563EB' stroke-width='3' stroke-dasharray='10 8' stroke-linecap='round'/%3E%3C/svg%3E")}
 @keyframes aq-sheen{0%{background-position:0 0,120% 0}60%,100%{background-position:0 0,-20% 0}}

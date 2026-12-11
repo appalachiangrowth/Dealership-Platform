@@ -104,7 +104,7 @@ export async function proxy(req: Request, segments: string[] | undefined, prefix
     return new Response(data, { status: res.status, statusText: res.statusText, headers: out });
   } catch (e) {
     if (ctrl.signal.aborted) {
-      if (req.signal?.aborted) return json(499, 'Request cancelled.');
+      if (req.signal?.aborted) return json(499, 'Request canceled.');
       return json(504, `The server took too long to answer (more than ${Math.round(ms / 1000)} s). Please try again.`);
     }
     return json(502, `The server could not be reached: ${(e as Error).message}`);

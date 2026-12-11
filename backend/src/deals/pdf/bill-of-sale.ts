@@ -59,7 +59,7 @@ export function drawBillOfSale(sh: Sheet, d: DealDoc) {
   rows.push(
     [`${d.stateCode === 'VA' ? 'Virginia motor vehicle sales & use tax' : 'Sales tax'} (${m.salesTaxRate}%)`, usd(m.salesTaxAmount)],
     ['TOTAL PRICE', usd(m.totalPrice), true],
-    ['Less down payment / deposit', m.downPayment ? `(${usd(m.downPayment)})` : usd(0)],
+    ['Less down payment', m.downPayment ? `(${usd(m.downPayment)})` : usd(0)],
     ['BALANCE DUE', usd(m.balanceDue), true],
   );
   const tx = W / 2 + 10;
