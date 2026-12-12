@@ -178,7 +178,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
           sub: [
             { href: '/dealer/design', label: 'Design & Colors' },
             { href: '/dealer/design/pages', label: 'Add Pages' },
-            { href: '/dealer/design/custom', label: 'Add Custom Design / Theme' },
+            { href: '/dealer/design/custom', label: 'Build Your Own Theme' },
           ],
         },
         {

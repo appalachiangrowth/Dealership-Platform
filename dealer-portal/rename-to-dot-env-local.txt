@@ -14,3 +14,8 @@ NEXT_PUBLIC_SITE_PATTERN=http://{id}.localhost:3002
 # NEXT_PUBLIC_FRONTEND_URL=https://sites.revixasolutions.com
 # Optional: the API's own HTTPS address (calls skip the /api proxy)
 # NEXT_PUBLIC_API_URL=https://api.revixasolutions.com
+
+# Stripe publishable key: pk_test_… (Sandbox) or pk_live_… (Live). Optional — paid designs are bought on the
+# Stripe-hosted Checkout page, so the portal works without it. NEVER put the secret key (sk_… / rk_…) here.
+# The secret key and webhook secret belong in backend/.env only.
+# NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_test_xxxxxxxxxxxxxxxxxxxxxxxx

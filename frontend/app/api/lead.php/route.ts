@@ -4,7 +4,11 @@
  * Trade-in photos: usually uploaded before (api/leads/upload, lib/lead-photos.ts) and sent here as "photos" (their
  * /uploads/… addresses). A design may also send the photos inside the inquiry itself — files in a multipart form, or
  * data:image/… text in "photos" / "images" / "attachments" …: those are stored here first (backend /public/leads/upload).
- * Anything else in those fields (file names, counts) is dropped.
+ * data:image text nested deeper (older theme versions: tradeIn.photos[].data) is found too. Anything else in those
+ * fields (file names, counts) is dropped.
+ * Photos given but NOT all stored (unreadable, too large, backend down): the inquiry is NOT saved - the visitor gets
+ * { ok:false, message } and can try again (never a lead silently without its photos). With photos, the message always
+ * carries "Photos: N uploaded" and Lead.photos all their addresses.
  *
  * Sent to the backend with every inquiry:
  *  · the website host (hostOf: pinned NEXT_PUBLIC_TENANT, ?tenant= / pa_tenant cookie, or the domain)
@@ -13,7 +17,7 @@
  *    visitor's website journey (Dealership Portal › Leads: intent, vehicles viewed, repeat visitor)
  */
 import { backend, hostOf, tenantOf } from '@/lib/backend';
-import { PHOTO_MAX_FILES, dataUrlPhoto, isPhoto, uploadPhotos } from '@/lib/lead-upload';
+import { PHOTO_MAX_FILES, dataUrlPhoto, isDataPhoto, isPhotoFile, uploadPhotos } from '@/lib/lead-upload';
 
 /** single-dealer storefront (Peerless, Happy Motors): the one dealership it is pinned to (same as lib/backend.ts) */
 const FIXED_TENANT_ID = String(process.env.NEXT_PUBLIC_TENANT || process.env.TENANT || '').trim().toLowerCase();
@@ -53,7 +57,7 @@ async function readBody(req: Request): Promise<{ b: Record<string, unknown>; fil
     form?.forEach((v, k0) => {
       const k = k0.replace(/\[\]$/, '');
       if (typeof v !== 'string') {
-        if (isPhoto(v)) files.push(v);
+        if (isPhotoFile(v)) files.push(v); // too large / unreadable ones fail in photosOf (never dropped silently)
         return;
       }
       b[k] = k in b ? ([] as unknown[]).concat(b[k], v) : v;
@@ -71,23 +75,44 @@ async function readBody(req: Request): Promise<{ b: Record<string, unknown>; fil
 
 const strings = (v: unknown): string[] => (typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(strings) : []);
 
-/** the inquiry's photos as /uploads/… addresses: already uploaded ones + files / data:image text stored now */
-async function photosOf(req: Request, b: Record<string, unknown>, files: Blob[], dealer: string): Promise<string[]> {
+/** every data:image/… text anywhere in the inquiry (older themes: tradeIn.photos[].data), at most 6 levels deep */
+function dataPhotos(v: unknown, out: string[] = [], depth = 0): string[] {
+  if (depth > 6 || v == null) return out;
+  if (isDataPhoto(v)) out.push(v.trim());
+  else if (typeof v === 'object') for (const x of Array.isArray(v) ? v : Object.values(v as Record<string, unknown>)) dataPhotos(x, out, depth + 1);
+  return out;
+}
+
+/** the inquiry's photos as /uploads/… addresses: already uploaded ones + files / data:image text stored now.
+ * error: photos were given but not all could be stored (the inquiry is then NOT saved) */
+async function photosOf(req: Request, b: Record<string, unknown>, files: Blob[], dealer: string): Promise<{ photos: string[]; error?: string; status?: number }> {
   const given = PHOTO_KEYS.flatMap((k) => strings(b[k]));
-  const uploaded = given.map((u) => u.trim()).filter((u) => u.includes('/uploads/') && u.length < 300);
-  const fromData = given.filter((s) => /^data:image\//i.test(s.trim())).map((s, i) => dataUrlPhoto(s, i)).filter((f): f is File => !!f);
-  const toStore = [...files, ...fromData].slice(0, Math.max(0, PHOTO_MAX_FILES - uploaded.length));
-  let stored: string[] = [];
-  if (toStore.length) {
-    try {
-      const r = await uploadPhotos(req, dealer, toStore);
-      stored = r.urls;
-      if (!stored.length) console.error(`[lead.php] trade-in photos NOT stored: backend ${r.status} (dealer "${dealer}")`, r.message || '');
-    } catch (e) {
-      console.error('[lead.php] trade-in photos NOT stored:', (e as Error).message);
+  const uploaded = [...new Set(given.map((u) => u.trim()).filter((u) => /^(https?:\/\/[^/\s]+)?\/uploads\/[\w./-]+$/i.test(u) && u.length < 300))];
+  const datas = dataPhotos(b); // one walk over the whole inquiry: each photo once (also those in "photos")
+  const fromData = datas.map((s, i) => dataUrlPhoto(s, i));
+  const toStore = [...files, ...fromData];
+  if (!toStore.length) return { photos: uploaded.slice(0, PHOTO_MAX_FILES) };
+  if (uploaded.length + toStore.length > PHOTO_MAX_FILES) return { photos: [], status: 400, error: `Please attach at most ${PHOTO_MAX_FILES} photos.` };
+  if (fromData.some((f) => !f)) return { photos: [], status: 413, error: 'One of the photos could not be read or is too large (10 MB at most).' };
+  try {
+    const r = await uploadPhotos(req, dealer, toStore as Blob[]);
+    if (r.urls.length !== toStore.length) {
+      console.error(`[lead.php] trade-in photos NOT stored (${r.urls.length}/${toStore.length}): backend ${r.status} (dealer "${dealer}")`, r.message || '');
+      return { photos: [], status: r.status === 413 || r.status === 415 || r.status === 400 ? r.status : 502, error: r.message || 'Your photos could not be uploaded.' };
     }
+    return { photos: [...uploaded, ...r.urls] };
+  } catch (e) {
+    console.error('[lead.php] trade-in photos NOT stored:', (e as Error).message);
+    return { photos: [], status: 502, error: 'Your photos could not be uploaded.' };
   }
-  return [...uploaded, ...stored].slice(0, PHOTO_MAX_FILES);
+}
+
+/** the design's own photo line ("Photos: 5 attached" / "none") -> what really arrived; added when the design had none */
+function photoLine(message: unknown, n: number): string {
+  const msg = String(message ?? '');
+  if (!n) return msg;
+  const re = /^[ \t]*(photos?|pictures?|images?)[ \t]*:[^\n]*$/im;
+  return re.test(msg) ? msg.replace(re, `Photos: ${n} uploaded`) : `${msg}${msg ? '\n' : ''}Photos: ${n} uploaded`;
 }
 
 export async function POST(req: Request) {
@@ -96,7 +121,9 @@ export async function POST(req: Request) {
   const fwd = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim();
   const dealer = dealerOf(req, b);
   const host = hostOf(req);
-  const photos = await photosOf(req, b, files, dealer);
+  const got = await photosOf(req, b, files, dealer);
+  if (got.error) return Response.json({ ok: false, error: 'photos', message: `${got.error} Your request was not sent - please try again.` }, { status: got.status || 502 });
+  const photos = got.photos;
   let res: Response;
   try {
     res = await backend('/public/leads', host, {
@@ -113,7 +140,7 @@ export async function POST(req: Request) {
         phone: b.phone ?? '',
         topic: b.topic ?? 'Website inquiry',
         // the design's own photo line ("Photos: 5 attached") → what really arrived
-        message: photos.length ? String(b.message ?? '').replace(/^[ \t]*(photos?|pictures?|images?)[ \t]*:[^\n]*$/im, `Photos: ${photos.length} uploaded`) : b.message ?? '',
+        message: photoLine(b.message, photos.length),
         // the page the form was sent from (the backend builds the e-mail's "View listing" link on that website);
         // designs that leave it out: the browser's Referer
         page: String(b.page ?? '').trim() || req.headers.get('referer') || '',

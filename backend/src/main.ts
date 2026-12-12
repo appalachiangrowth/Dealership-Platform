@@ -6,6 +6,7 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { join } from 'path';
 import { mkdirSync } from 'fs';
 import compression from 'compression';
+import express from 'express';
 import { AppModule } from './app.module.js';
 import { assertJwtSecret } from './common/jwt.js';
 import { AuthGuard } from './common/auth.guard.js';
@@ -13,6 +14,7 @@ import { PrismaService } from './prisma/prisma.service.js';
 import { FacebookService } from './facebook/facebook.service.js';
 import { attachFbViewSocket } from './facebook/fb-view-socket.js';
 import { thumbnailMiddleware } from './media/thumbs.js';
+import { STRIPE_WEBHOOK_PATH } from './payments/stripe-webhook.controller.js';
 
 // one failing Facebook step or e-mail must never take the whole API (and every dealer's Chrome) down
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
@@ -21,6 +23,9 @@ process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
 async function bootstrap() {
   assertJwtSecret();
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: true });
+  // Stripe webhook (paid themes): the body stays the exact raw bytes Stripe signed — registered BEFORE the JSON
+  // parser, which then skips this request — so stripe.webhooks.constructEvent() can verify the signature
+  app.use(STRIPE_WEBHOOK_PATH, express.raw({ type: '*/*', limit: '1mb' }));
   app.useBodyParser('json', { limit: '20mb' });
   // the visitor's real address comes from Nginx on the same server (X-Forwarded-For) — never from anyone else
   app.set('trust proxy', process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal');

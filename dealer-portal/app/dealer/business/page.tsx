@@ -509,7 +509,7 @@ export default function BusinessPage() {
             </span>
             <h1 className="m-0 text-[26px] font-bold tracking-[-0.02em] text-[#0F172A]">Business details</h1>
             <p className="m-0 text-sm text-[#526077]">
-              Your dealership’s name, contact details, address and hours. They appear on every page of your website and in your feeds.
+              Your dealership’s name, contact information, address, and hours appear on every page of your website and in your feeds.
             </p>
           </div>
           {missing.length ? (

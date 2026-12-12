@@ -2,8 +2,8 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { ExternalLink, FilePlus2, Globe, Mail, MessageCircle, Phone, Search, Sparkles } from 'lucide-react';
-import { api } from '@/lib/api';
+import { Download, ExternalLink, FilePlus2, Globe, ImageIcon, Mail, MessageCircle, Mic, Phone, Search, Sparkles } from 'lucide-react';
+import { api, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
 import { Badge, Button, Card, Drawer, Empty, Field, Input, Loading, PageHeader, Pagination, Select, Table, Td, Textarea, cx } from '@/components/ui';
@@ -29,6 +29,10 @@ type Req = {
   targetPage: string;
   description: string;
   referenceUrl: string;
+  /** simple form ("Add Pages" / "Build Your Own Theme"): colors in the dealer's words, images, voice note */
+  colorText?: string;
+  images?: string[];
+  voiceNoteUrl?: string;
   contactPreference: 'PORTAL' | 'EMAIL' | 'PHONE';
   contactEmail: string;
   contactPhone: string;
@@ -49,10 +53,10 @@ const STATUSES: { id: Status; label: string; color: string }[] = [
   { id: 'COMPLETED', label: 'Completed', color: 'green' },
   { id: 'DECLINED', label: 'Declined', color: 'red' },
 ];
-/** Add Page = blue, Custom Theme = green — everywhere on this page */
+/** Add Pages = blue, Build Your Own Theme = green — everywhere on this page */
 const TRACK: Record<Category, { label: string; badge: string; row: string; border: string; Icon: React.ElementType }> = {
-  ADD_PAGE: { label: 'Add Page', badge: 'bg-blue-100 text-blue-700 ring-blue-200', row: 'bg-blue-50/40 hover:bg-blue-50', border: 'border-l-blue-500', Icon: FilePlus2 },
-  CUSTOM_THEME: { label: 'Custom Theme', badge: 'bg-emerald-100 text-emerald-700 ring-emerald-200', row: 'bg-emerald-50/40 hover:bg-emerald-50', border: 'border-l-emerald-500', Icon: Sparkles },
+  ADD_PAGE: { label: 'Add Pages', badge: 'bg-blue-100 text-blue-700 ring-blue-200', row: 'bg-blue-50/40 hover:bg-blue-50', border: 'border-l-blue-500', Icon: FilePlus2 },
+  CUSTOM_THEME: { label: 'Build Your Own Theme', badge: 'bg-emerald-100 text-emerald-700 ring-emerald-200', row: 'bg-emerald-50/40 hover:bg-emerald-50', border: 'border-l-emerald-500', Icon: Sparkles },
 };
 const LAYOUTS: Record<string, string> = { CLEAN_INFO: 'Clean informational', LEAD_FOCUSED: 'Conversion / lead-focused', MEDIA_GALLERY: 'Media & gallery heavy', MATCH_SITE: 'Match existing site style' };
 const AREAS: Record<string, string> = {
@@ -127,15 +131,15 @@ export default function DesignRequestsPage() {
 
   return (
     <>
-      <PageHeader title="Design requests" desc="New pages (blue) and custom themes / design changes (green) requested by dealerships from Design & colors." />
+      <PageHeader title="Design requests" desc="Add Pages (blue) and Build Your Own Theme (green) requests from dealerships — with their colors, description, voice note and images." />
 
       {/* track: All / Add Page (blue) / Custom Theme (green) */}
       <div className="mb-3 flex flex-wrap items-center gap-2">
         {(
           [
             ['', 'All requests', data ? data.categories.ADD_PAGE + data.categories.CUSTOM_THEME : 0, 'border-slate-900 bg-slate-900 text-white', 'bg-white/20'],
-            ['ADD_PAGE', 'Add Page', data?.categories.ADD_PAGE ?? 0, 'border-blue-600 bg-blue-600 text-white', 'bg-white/25'],
-            ['CUSTOM_THEME', 'Custom Theme', data?.categories.CUSTOM_THEME ?? 0, 'border-emerald-600 bg-emerald-600 text-white', 'bg-white/25'],
+            ['ADD_PAGE', 'Add Pages', data?.categories.ADD_PAGE ?? 0, 'border-blue-600 bg-blue-600 text-white', 'bg-white/25'],
+            ['CUSTOM_THEME', 'Build Your Own Theme', data?.categories.CUSTOM_THEME ?? 0, 'border-emerald-600 bg-emerald-600 text-white', 'bg-white/25'],
           ] as const
         ).map(([id, label, n, onCls, pillOn]) => {
           const on = category === id;
@@ -212,6 +216,12 @@ export default function DesignRequestsPage() {
                       <span className="flex items-center gap-1.5 font-medium text-slate-900">
                         {r.status === 'NEW' && <span className="h-2 w-2 shrink-0 rounded-full bg-blue-600" title="New" />}
                         {r.title}
+                        {r.voiceNoteUrl && <Mic className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-label="Voice note" />}
+                        {!!r.images?.length && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5 text-xs text-slate-500" title={`${r.images.length} image(s)`}>
+                            <ImageIcon className="h-3.5 w-3.5" /> {r.images.length}
+                          </span>
+                        )}
                       </span>
                       <div className="max-w-sm truncate text-xs text-slate-500">
                         {r.requestCategory === 'ADD_PAGE'
@@ -306,7 +316,7 @@ export default function DesignRequestsPage() {
                 </div>
               </div>
 
-              {open.requestCategory === 'ADD_PAGE' ? (
+              {open.subType === 'simple' ? null : open.requestCategory === 'ADD_PAGE' ? (
                 <div className="grid gap-5 sm:grid-cols-2">
                   <Section title="Page title">
                     <span className="font-semibold text-slate-900">{open.title}</span>
@@ -375,9 +385,46 @@ export default function DesignRequestsPage() {
                 </div>
               )}
 
-              <Section title={open.requestCategory === 'ADD_PAGE' ? 'Page content & copy notes' : 'Design brief'}>
+              {open.colorText && (
+                <Section title="Color combination">
+                  <span className="font-medium text-slate-900">{open.colorText}</span>
+                </Section>
+              )}
+
+              <Section title={open.subType === 'simple' ? 'Description' : open.requestCategory === 'ADD_PAGE' ? 'Page content & copy notes' : 'Design brief'}>
                 <p className="whitespace-pre-line rounded-xl bg-slate-50 p-3 text-slate-800">{open.contentNotes || open.description}</p>
               </Section>
+
+              {open.voiceNoteUrl && (
+                <Section title="Voice note">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <audio controls preload="metadata" src={mediaUrl(open.voiceNoteUrl)} className="h-10 max-w-full flex-1">
+                      Your browser cannot play this voice note.
+                    </audio>
+                    <a href={mediaUrl(open.voiceNoteUrl)} target="_blank" rel="noopener noreferrer" download className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline">
+                      <Download className="h-3.5 w-3.5" /> Download
+                    </a>
+                  </div>
+                </Section>
+              )}
+
+              {!!open.images?.length && (
+                <Section title={`Custom images (${open.images.length})`}>
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                    {open.images.map((u, i) => (
+                      <div key={u} className="group relative overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
+                        <a href={mediaUrl(u)} target="_blank" rel="noopener noreferrer" title="Open full size">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img src={mediaUrl(u)} alt={`Image ${i + 1}`} className="aspect-square w-full object-cover" loading="lazy" />
+                        </a>
+                        <a href={mediaUrl(u)} download target="_blank" rel="noopener noreferrer" className="absolute bottom-1 right-1 inline-flex items-center gap-1 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white hover:bg-black/80">
+                          <Download className="h-3 w-3" /> Download
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </Section>
+              )}
 
               {refs.length > 0 && (
                 <Section title={refs.length > 1 ? 'References' : 'Reference'}>

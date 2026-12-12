@@ -1,8 +1,13 @@
-import { BadRequestException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, NotFoundException, PayloadTooLargeException, UnsupportedMediaTypeException } from '@nestjs/common';
+import { existsSync } from 'fs';
+import { mkdir, writeFile } from 'fs/promises';
+import { join } from 'path';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service.js';
-import { clean, cleanMl } from '../common/util.js';
+import { clean, cleanMl, randomHex, rateLimit } from '../common/util.js';
+import { UPLOAD_ROOT, sniffImage } from '../media/media.service.js';
+import { toJpeg } from '../media/jpeg.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
@@ -10,7 +15,7 @@ import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 export const REQUEST_TYPES = ['EXTRA_PAGE', 'EXTRA_SECTION', 'DESIGN_CHANGE'] as const;
 export const REQUEST_STATUSES = ['NEW', 'IN_REVIEW', 'IN_PROGRESS', 'COMPLETED', 'DECLINED'] as const;
 export const CONTACT_PREFERENCES = ['PORTAL', 'EMAIL', 'PHONE'] as const;
-/** the two tracks of Design & colours: "Add Pages" (blue) and "Add Custom Design / Theme" (green) */
+/** the two tracks of Design & colours: "Add Pages" (blue) and "Build Your Own Theme" (green) */
 export const REQUEST_CATEGORIES = ['ADD_PAGE', 'CUSTOM_THEME'] as const;
 /** Add Pages › Page style / layout */
 export const LAYOUT_STYLES = ['CLEAN_INFO', 'LEAD_FOCUSED', 'MEDIA_GALLERY', 'MATCH_SITE'] as const;
@@ -29,6 +34,47 @@ const DAILY_LIMIT = 15;
 const pick = <T extends string>(v: unknown, list: readonly T[]): T | null => (typeof v === 'string' && (list as readonly string[]).includes(v) ? (v as T) : null);
 
 const HEX = /^#[0-9a-f]{6}$/i;
+
+/* ───────── attachments of the simple form: images + one voice note ───────── */
+/** one upload (a phone photo or a few minutes of voice) */
+export const DESIGN_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
+const IMAGE_MAX_BYTES = 15 * 1024 * 1024;
+export const DESIGN_MAX_IMAGES = 10;
+const IMAGE_KEEP = ['jpg', 'png', 'webp', 'gif'];
+const IMAGE_CONVERT = ['heic', 'avif', 'bmp', 'tiff'];
+
+/** a recorded voice note by its bytes: WebM (Chrome / Android / Edge), Ogg (Firefox), MP4 / M4A (Safari / iPhone), MP3, WAV */
+function sniffAudio(buf: Buffer): string {
+  if (buf.length < 12) return '';
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'webm';
+  if (buf.subarray(0, 4).toString('ascii') === 'OggS') return 'ogg';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WAVE') return 'wav';
+  if (buf.subarray(0, 3).toString('ascii') === 'ID3' || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) return 'mp3';
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (/^(M4A |M4B |mp41|mp42|isom|iso2|iso4|iso5|iso6|dash|3gp4|3gp5|3g2a)$/.test(brand)) return 'm4a';
+  }
+  return '';
+}
+
+/** only this dealership's own uploads that exist on disk */
+function ownUploads(tenantId: string, v: unknown, exts: string, max: number): string[] {
+  const re = new RegExp(`^/uploads/${tenantId.replace(/[^a-z0-9-]/g, '')}/design-requests/\\d{4}/\\d{2}/[a-f0-9]{16}\\.(${exts})$`);
+  const out: string[] = [];
+  for (const x of Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []) {
+    const u = String(x ?? '').trim().split(/[?#]/)[0];
+    if (re.test(u) && !out.includes(u) && existsSync(join(UPLOAD_ROOT, u.slice('/uploads/'.length)))) out.push(u);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** a short title from the dealer's own words (the simple form has no title field) */
+function titleFrom(text: string, fallback: string): string {
+  const first = text.replace(/\s+/g, ' ').trim();
+  if (first.length < 3) return fallback;
+  return first.length > 70 ? first.slice(0, 67).replace(/\s+\S*$/, '') + '…' : first;
+}
 
 /** the track of a request; requests sent before the two tracks: an extra page → ADD_PAGE, anything else → CUSTOM_THEME */
 const categoryOf = (r: { requestCategory?: RequestCategory | null; requestType: RequestType }): RequestCategory =>
@@ -75,6 +121,9 @@ function dealerView(r: Prisma.DesignRequestGetPayload<object>) {
     targetPage: r.targetPage,
     description: r.description,
     referenceUrl: r.referenceUrl,
+    colorText: r.colorText,
+    images: r.images,
+    voiceNoteUrl: r.voiceNoteUrl,
     contactPreference: r.contactPreference,
     contactEmail: r.contactEmail,
     contactPhone: r.contactPhone,
@@ -92,6 +141,8 @@ function dealerView(r: Prisma.DesignRequestGetPayload<object>) {
  */
 @Injectable()
 export class DesignRequestsService {
+  private readonly log = new Logger('DesignRequests');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
@@ -132,7 +183,21 @@ export class DesignRequestsService {
     let targetPage = clean(b.targetPage, 120);
     let referenceUrl: string;
 
-    if (requestCategory === 'ADD_PAGE') {
+    if (requestCategory && b.form === 'simple') {
+      // "Add Pages" / "Build Your Own Theme" (simple form): colors, a description and / or a voice note, images
+      const colorText = clean(b.colorText, 200);
+      const images = ownUploads(tenantId, b.images, 'jpeg|jpg|png|webp|gif', DESIGN_MAX_IMAGES);
+      const voiceNoteUrl = ownUploads(tenantId, b.voiceNoteUrl, 'webm|ogg|m4a|mp3|wav', 1)[0] || '';
+      const text = cleanMl(b.description, 5000);
+      if (text.length < 3 && !voiceNoteUrl) throw new BadRequestException('Tell us what you need in a few words, or record a voice note.');
+      const page = requestCategory === 'ADD_PAGE';
+      requestType = page ? 'EXTRA_PAGE' : 'DESIGN_CHANGE';
+      title = titleFrom(text, page ? 'New page request' : 'Build Your Own Theme request');
+      description = text || '(Voice note — please listen.)';
+      targetPage = page ? 'New page' : '';
+      referenceUrl = '';
+      Object.assign(extra, { requestCategory, subType: 'simple', colorText, images, voiceNoteUrl, ...(page ? { contentNotes: text } : {}) });
+    } else if (requestCategory === 'ADD_PAGE') {
       title = clean(b.title, 120);
       if (title.length < 3) throw new BadRequestException('Enter the page title, e.g. "Service Department".');
       const pageSlug = clean(b.pageSlug, 80)
@@ -209,6 +274,46 @@ export class DesignRequestsService {
     });
     await this.audit.record('design-request.create', { tenantId, actor: u.login, detail: { id: row.id, category: categoryOf(row), requestType, title } });
     return dealerView(row);
+  }
+
+  /**
+   * POST dealer/design-requests/upload — one image or the voice note, checked by its bytes (not its name):
+   *  - images: JPG / PNG / WebP / GIF kept as they are, iPhone HEIC / AVIF / BMP / TIFF converted to JPEG (≤ 15 MB)
+   *  - voice note: WebM / Ogg / MP4 (M4A) / MP3 / WAV (≤ 25 MB)
+   * stored as uploads/<dealer>/design-requests/<YYYY>/<MM>/<random>.<ext> → { url, kind }
+   */
+  async uploadFile(tenantId: string, f: { buffer: Buffer; originalname?: string; size: number } | undefined, u: AuthUser) {
+    if (!f?.buffer?.length) throw new BadRequestException('No file received.');
+    if (f.buffer.length > DESIGN_UPLOAD_MAX_BYTES) throw new PayloadTooLargeException('That file is too large (25 MB at most).');
+    if (!rateLimit(`designupload|${tenantId}`, 80, 3600)) throw new HttpException('Too many uploads — please try again later.', HttpStatus.TOO_MANY_REQUESTS);
+    let buffer = f.buffer;
+    let ext = sniffAudio(f.buffer);
+    let kind: 'image' | 'audio' = 'audio';
+    if (!ext) {
+      const img = sniffImage(f.buffer);
+      if (!img || ![...IMAGE_KEEP, ...IMAGE_CONVERT].includes(img.ext)) throw new UnsupportedMediaTypeException('Please attach a photo (JPG, PNG, WebP, HEIC) or a voice note.');
+      if (f.buffer.length > IMAGE_MAX_BYTES) throw new PayloadTooLargeException('That image is too large (15 MB at most).');
+      kind = 'image';
+      ext = img.ext === 'jpg' ? 'jpeg' : img.ext;
+      if (IMAGE_CONVERT.includes(img.ext)) {
+        let jpg: { buffer: Buffer } | null = null;
+        try {
+          jpg = await toJpeg(f.buffer);
+        } catch (e) {
+          this.log.warn(`design request image (${img.ext}) could not be converted: ${(e as Error).message}`);
+        }
+        if (!jpg) throw new UnsupportedMediaTypeException('This photo format could not be read. Please send it as JPG or PNG.');
+        buffer = jpg.buffer;
+        ext = 'jpeg';
+      }
+    }
+    const d = new Date();
+    const sub = [tenantId, 'design-requests', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0')].join('/');
+    await mkdir(join(UPLOAD_ROOT, sub), { recursive: true });
+    const name = `${randomHex(8)}.${ext}`;
+    await writeFile(join(UPLOAD_ROOT, sub, name), buffer);
+    await this.audit.record('design-request.upload', { tenantId, actor: u.login, detail: { kind, file: name, bytes: buffer.length } });
+    return { url: `/uploads/${sub}/${name}`, kind };
   }
 
   /* ───────────────── Platform Admin ───────────────── */

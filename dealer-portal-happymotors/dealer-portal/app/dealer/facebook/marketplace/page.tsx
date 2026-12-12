@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Info } from 'lucide-react';
+import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Info, ChevronDown } from 'lucide-react';
 import { mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { fb, fbLeft, useFb, type FbSafety } from '@/lib/facebook';
@@ -375,12 +375,24 @@ export default function MarketplacePage() {
             )}
           </div>
         )}
-        <div className="border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
-          How it works: the poster opens Facebook&apos;s “Create vehicle listing” form in your Facebook browser, fills every field at a person&apos;s typing speed and uploads the
-          photos (Facebook uses the first 20), then {data?.autoPublish === 'off' ? 'waits for you to press Next and Publish' : 'presses Next and Publish'}. It then finds the new listing
-          in “Your listings” and saves its real link. For safety it lists at most 5 vehicles a day, about 5 minutes apart, skips a car Facebook flags as similar to another listing
-          (48 hours), and takes a 24-hour cooldown if Facebook asks it to slow down — then the waiting cars are posted by themselves.
-        </div>
+        {/* collapsed by default: the explanation shows only when the heading is clicked */}
+        <details className="group border-t border-slate-100">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
+            How It Works
+            <ChevronDown className="h-4 w-4 text-slate-500 transition-transform group-open:rotate-180" aria-hidden />
+          </summary>
+          <div className="space-y-2 px-5 pb-4 text-xs leading-relaxed text-slate-500">
+            <p>
+              The poster opens Facebook&apos;s “Create Vehicle Listing” form in your Facebook browser, fills in all fields at human typing speed, and uploads the photos (up to the
+              first 20). {data?.autoPublish === 'off' ? 'It then waits for you to click Next and Publish.' : 'It then clicks Next and Publish.'}
+            </p>
+            <p>After publishing, it finds the vehicle under “Your Listings” and saves its actual Facebook link.</p>
+            <p>
+              For safety, posting is limited to 5 vehicles per day, about 5 minutes apart. Similar listings are skipped for 48 hours, and if Facebook requests a slower pace, posting
+              pauses for 24 hours before automatically resuming the remaining vehicles.
+            </p>
+          </div>
+        </details>
       </Card>
 
       <FbActivity />

@@ -47,3 +47,18 @@ LEGACY_PATH="C:/Users/DELL/Documents/ags-dealer-platform-3.0.0 1"
 
 # Visitor Intelligence: website activity older than this many days is deleted every night (default 180)
 VISITOR_ACTIVITY_DAYS=180
+
+# ---------- Stripe: online payment for PAID THEMES only (Dealer portal › Design & colors) ----------
+# Backend only: never copy these into a portal's NEXT_PUBLIC_ variables (those are visible to every visitor).
+# Sandbox: sk_test_… (Stripe Dashboard › Developers › API keys, test mode) and the whsec_… printed by `stripe listen`.
+# Live:    sk_live_… and the whsec_… of the webhook endpoint added in the Dashboard (live mode).
+# Online payment stays off until all three of STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET and FRONTEND_URL are set.
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+# Dealer portal address(es) Stripe sends the dealer back to (…/dealer/design?payment=success|canceled), with any base
+# path, comma-separated when there are several portals. The portal the dealer paid from is matched by its origin.
+# FRONTEND_URL=https://portal.yourcompany.com,https://happymotors1.com/admin
+FRONTEND_URL=http://localhost:3000
+# Webhook endpoint to add in Stripe (live): https://<your API address>/payments/stripe/webhook
+# Events: checkout.session.completed, checkout.session.async_payment_succeeded,
+#         checkout.session.async_payment_failed, checkout.session.expired

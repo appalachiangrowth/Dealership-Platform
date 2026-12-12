@@ -218,7 +218,7 @@ function LeadsPage() {
     <>
       <PageHeader
         title="Leads & inquiries"
-        desc="Every message from your website’s contact and vehicle forms."
+        desc="View all customer messages and vehicle inquiries submitted through your website."
         actions={
           <Button variant="secondary" onClick={() => download('/dealer/leads/export.csv', 'inquiries.csv')}>
             <Download className="h-4 w-4" /> Export CSV

@@ -1,4 +1,4 @@
-import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, NotFoundException, PayloadTooLargeException, UnsupportedMediaTypeException } from '@nestjs/common';
 import { existsSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
@@ -38,10 +38,23 @@ const STATUSES: LeadStatus[] = ['UNREAD', 'READ', 'REPLIED', 'CLOSED'];
 /** display name of lead e-mails (the sender address stays the configured SMTP sender) */
 const LEAD_SENDER_NAME = (process.env.LEAD_EMAIL_FROM_NAME || '').trim() || LEAD_FROM_NAME;
 
-/** trade-in photos: at most 10 per inquiry, 8 MB each, JPG / PNG / WebP (stored as JPEG, without the camera's location data) */
-export const LEAD_PHOTO_MAX_FILES = 10;
-export const LEAD_PHOTO_MAX_BYTES = 8 * 1024 * 1024;
-const LEAD_PHOTO_TYPES = ['jpg', 'png', 'webp'];
+/**
+ * trade-in photos: at most 20 per inquiry, 10 MB each, 25 MB together (the websites send optimized JPEGs, the whole batch
+ * under 10 MB). Stored as JPEG, without the camera's location data. JPG / PNG / WebP are kept as they are if the
+ * converter is missing; iPhone HEIC / HEIF, AVIF, GIF, BMP, TIFF MUST be converted (refused with a clear message if not).
+ */
+export const LEAD_PHOTO_MAX_FILES = 20;
+export const LEAD_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+export const LEAD_PHOTO_MAX_TOTAL = 25 * 1024 * 1024;
+const LEAD_PHOTO_KEEP = ['jpg', 'png', 'webp'];
+const LEAD_PHOTO_CONVERT = ['heic', 'avif', 'gif', 'bmp', 'tiff'];
+
+/** the photo line of an inquiry ("Photos: 5 attached" / "none" written by the design) -> "Photos: N uploaded" (added when missing) */
+export function leadPhotoLine(message: string, n: number): string {
+  if (!n) return message;
+  const re = /^[ \t]*(photos?|pictures?|images?)[ \t]*:[^\n]*$/im;
+  return re.test(message) ? message.replace(re, `Photos: ${n} uploaded`) : `${message}${message ? '\n' : ''}Photos: ${n} uploaded`;
+}
 
 /** full address of an uploaded photo for the e-mail: the dealer's website serves /uploads/… (frontend next.config.ts) */
 function absoluteUrl(page: string, path: string): string {
@@ -97,7 +110,7 @@ export class LeadsService {
     const name = clean(b.name, 120);
     const email = clean(b.email, 160).toLowerCase();
     const phone = clean(b.phone, 40);
-    const message = cleanMl(b.message, 4000);
+    let message = cleanMl(b.message, 4000);
     const topic = clean(b.topic, 160) || 'Website inquiry';
     if (!name || (!email && !phone) || !message) throw new BadRequestException('Please fill in your name, a phone number or email, and a message.');
     if (email && !isEmail(email)) throw new BadRequestException('Please check your email address.');
@@ -125,6 +138,8 @@ export class LeadsService {
     }
     const visitorId = cleanVisitorId(b.visitorId) || null;
     const photos = this.ownPhotos(tenantId, b.photos);
+    // every inquiry with photos says how many really arrived (whatever the design wrote)
+    message = leadPhotoLine(message, photos.length);
     const lead = await this.prisma.lead.create({
       data: { tenantId, name, email, phone, topic, message, page: clean(b.page, 300), vehicleId, visitorId, photos, source: vehicleId || topic.startsWith('Vehicle') ? 'VEHICLE' : 'CONTACT' },
     });
@@ -154,44 +169,55 @@ export class LeadsService {
 
   /**
    * POST /public/leads/upload — trade-in photos from the website, BEFORE the inquiry is sent (the form then sends their
-   * addresses in "photos"). Up to 10 JPG / PNG / WebP files of at most 8 MB. Each is checked by its bytes (not its name),
-   * converted to JPEG when the converter is installed (drops the camera's GPS data, phone photos stand upright) and
-   * stored as uploads/<dealer>/trade-in/<YYYY>/<MM>/<random>.jpeg. Rate-limited per visitor IP and per dealership.
+   * addresses in "photos"). Up to 20 photos, 10 MB each, 25 MB together. Each is checked by its bytes (not its name),
+   * converted to JPEG (drops the camera's GPS data, phone photos stand upright; iPhone HEIC / HEIF via heic-convert) and
+   * stored as uploads/<dealer>/trade-in/<YYYY>/<MM>/<random>.jpeg. All or nothing: every photo is checked and converted
+   * before any is stored, so "Photos: N uploaded" is always true. Rate-limited per visitor IP and per dealership.
    */
   async uploadPhotos(tenantId: string, files: { buffer: Buffer; originalname?: string; size: number }[], ip: string): Promise<{ urls: string[] }> {
     const list = (files || []).filter((f) => f?.buffer?.length);
     if (!list.length) throw new BadRequestException('No photo received');
-    if (list.length > LEAD_PHOTO_MAX_FILES) throw new BadRequestException(`Please attach at most ${LEAD_PHOTO_MAX_FILES} photos`);
+    if (list.length > LEAD_PHOTO_MAX_FILES) throw new BadRequestException(`Please attach at most ${LEAD_PHOTO_MAX_FILES} photos.`);
+    if (list.reduce((n, f) => n + f.buffer.length, 0) > LEAD_PHOTO_MAX_TOTAL) throw new PayloadTooLargeException('The photos are too large together (25 MB at most).');
     if (!rateLimit(`leadphotos|${ip}`, 8, 600) || !rateLimit(`leadphotos|t|${tenantId}`, 120, 3600)) {
       throw new HttpException('Too many uploads, please try again later.', HttpStatus.TOO_MANY_REQUESTS);
     }
+    // 1. check every photo by its bytes
+    const kinds = list.map((f, i) => {
+      if (f.size > LEAD_PHOTO_MAX_BYTES || f.buffer.length > LEAD_PHOTO_MAX_BYTES) throw new PayloadTooLargeException(`Photo ${i + 1} is too large (10 MB at most).`);
+      const kind = sniffImage(f.buffer);
+      if (!kind || ![...LEAD_PHOTO_KEEP, ...LEAD_PHOTO_CONVERT].includes(kind.ext)) throw new UnsupportedMediaTypeException(`Photo ${i + 1} is not a supported image. Please use JPG, PNG, WebP or iPhone HEIC photos.`);
+      return kind.ext;
+    });
+    // 2. convert all to JPEG (before storing anything)
+    const ready: { buffer: Buffer; ext: string }[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      const ext = kinds[i];
+      let jpg: { buffer: Buffer } | null = null;
+      try {
+        jpg = await toJpeg(f.buffer);
+      } catch (e) {
+        this.log.warn(`Trade-in photo ${i + 1} (${ext}) could not be converted: ${(e as Error).message}`);
+      }
+      if (jpg) ready.push({ buffer: jpg.buffer, ext: 'jpeg' });
+      else if (LEAD_PHOTO_KEEP.includes(ext)) ready.push({ buffer: f.buffer, ext: ext === 'jpg' ? 'jpeg' : ext });
+      else throw new UnsupportedMediaTypeException(`Photo ${i + 1} (${ext.toUpperCase()}) could not be converted. Please send it as JPG, or take a screenshot of it.`);
+    }
+    // 3. store
     const d = new Date();
     const sub = [tenantId, 'trade-in', String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0')].join('/');
     await mkdir(join(UPLOAD_ROOT, sub), { recursive: true });
     const urls: string[] = [];
-    for (const f of list) {
-      if (f.size > LEAD_PHOTO_MAX_BYTES || f.buffer.length > LEAD_PHOTO_MAX_BYTES) throw new BadRequestException('Each photo must be 8 MB or smaller');
-      const kind = sniffImage(f.buffer);
-      if (!kind || !LEAD_PHOTO_TYPES.includes(kind.ext)) throw new BadRequestException('Only JPG, PNG or WebP photos can be attached');
-      let buffer = f.buffer;
-      let ext = kind.ext === 'jpg' ? 'jpeg' : kind.ext;
-      try {
-        const jpg = await toJpeg(f.buffer);
-        if (jpg) {
-          buffer = jpg.buffer;
-          ext = 'jpeg';
-        }
-      } catch (e) {
-        this.log.warn(`Trade-in photo kept as uploaded (could not convert): ${(e as Error).message}`);
-      }
-      const name = `${randomHex(8)}.${ext}`;
-      await writeFile(join(UPLOAD_ROOT, sub, name), buffer);
+    for (const r of ready) {
+      const name = `${randomHex(8)}.${r.ext}`;
+      await writeFile(join(UPLOAD_ROOT, sub, name), r.buffer);
       urls.push(`/uploads/${sub}/${name}`);
     }
     return { urls };
   }
 
-  /** the photo addresses sent with an inquiry: only this dealership's own trade-in uploads that exist (max 10) */
+  /** the photo addresses sent with an inquiry: only this dealership's own trade-in uploads that exist (max 20) */
   private ownPhotos(tenantId: string, raw: unknown): string[] {
     if (!Array.isArray(raw)) return [];
     const re = new RegExp(`^/uploads/${tenantId.replace(/[^a-z0-9-]/g, '')}/trade-in/\\d{4}/\\d{2}/[a-f0-9]{16}\\.(jpeg|jpg|png|webp)$`);

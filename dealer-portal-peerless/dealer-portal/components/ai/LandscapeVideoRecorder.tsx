@@ -20,10 +20,10 @@ export type RecordingMeta = { sidewaysLocked: boolean };
 
 /** what the pre-recording guide explains, in order */
 const GUIDE_STEPS: { icon: string; title: string; text: string }[] = [
-  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the whole car in the frame, from the roof to the tires. Don’t stand too close.' },
-  { icon: '🚶', title: 'Walk slowly around the whole car', text: 'Front Right 3/4 → Front Left 3/4 → Front → Left Side → Rear Left 3/4 → Rear → Rear Right 3/4 → Right Side → Wheel.' },
-  { icon: '🚪', title: 'Then the inside, trunk and engine', text: 'Cluster & Dashboard → Trunk (open) → Front & Rear Seats (straight and from the rear door) → Engine Bay (hood open): 1–2 seconds on each, moving smoothly.' },
-  { icon: '📸', title: 'Tap “Capture Photo” any time', text: 'While recording, snap sharp photos of corners, the interior, wheels, the odometer or the VIN. They are added to the photos from your video automatically.' },
+  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the entire vehicle in view throughout the recording, ensuring it stays within the camera frame.' },
+  { icon: '🚶', title: 'Walk slowly around the entire vehicle.', text: 'Front → Front Right → Right Side → Rear Right → Rear → Rear Left → Left Side → Front Left → Wheel.' },
+  { icon: '🚪', title: 'Film the Interior, Trunk, and Engine Bay', text: 'Dashboard & Cluster → Front Seats → Rear Seats (from the rear door) → Trunk → Engine Bay.\nFilm each area for 1–2 seconds and move the camera smoothly.' },
+  { icon: '📸', title: 'Tap “Capture Photo” Anytime', text: 'While recording, capture clear photos of the vehicle’s corners, interior, wheels, odometer, and VIN. These photos are automatically added to the photos captured from your video.' },
 ];
 
 type Stage = 'guide' | 'camera' | 'fallback';
@@ -139,9 +139,9 @@ function RotationLockCard({ dark, onCheck, onForce }: { dark?: boolean; onCheck:
       <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
         <span aria-hidden style={{ fontSize: 22, lineHeight: 1 }}>🔒</span>
         <div>
-          <div style={{ fontWeight: 800, fontSize: 15 }}>Screen Rotation is Locked on Your Phone</div>
+          <div style={{ fontWeight: 800, fontSize: 15 }}>Screen Rotation Is Locked on Your Phone</div>
           <div style={{ fontSize: 13.5, lineHeight: 1.45, marginTop: 3 }}>
-            Swipe down Control Center / Quick Settings and turn OFF Portrait Orientation Lock, then hold your phone sideways.
+            Open Control Center (iPhone) or Quick Settings (Android) and turn off Portrait Orientation Lock. Then hold your phone sideways.
           </div>
         </div>
       </div>
@@ -158,7 +158,7 @@ function RotationLockCard({ dark, onCheck, onForce }: { dark?: boolean; onCheck:
           onClick={onForce}
           style={{ flex: '1 1 200px', minHeight: 42, borderRadius: 10, border: '1.5px solid #B45309', background: 'transparent', color: '#78350F', fontWeight: 700, fontSize: 13.5, cursor: 'pointer' }}
         >
-          Can&apos;t unlock? Record Anyway (Auto-Rotate 90°)
+          Can&apos;t unlock rotation? Record anyway (the video will automatically rotate 90°).
         </button>
       </div>
     </div>
@@ -660,7 +660,14 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               >
                 Before You Record
               </span>
-              <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>How to Film the Walkaround</h2>
+              <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>Info</h2>
+              <p style={{ margin: '6px 0 0', fontSize: 13.5, lineHeight: 1.5, color: '#334155' }}>
+                When standing in front of the vehicle and facing it:
+                <br />
+                Your left = Vehicle&apos;s right.
+                <br />
+                Your right = Vehicle&apos;s left.
+              </p>
             </div>
             <button
               type="button"
@@ -716,7 +723,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                   <div style={{ fontSize: 14.5, fontWeight: 700, color: '#0F172A' }}>
                     {i + 1}. {g.title}
                   </div>
-                  <div style={{ fontSize: 13.5, lineHeight: 1.45, color: '#334155', marginTop: 2 }}>{g.text}</div>
+                  <div style={{ fontSize: 13.5, lineHeight: 1.45, color: '#334155', marginTop: 2, whiteSpace: 'pre-line' }}>{g.text}</div>
                 </div>
               </li>
             ))}

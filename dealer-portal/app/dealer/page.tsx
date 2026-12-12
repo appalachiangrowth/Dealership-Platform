@@ -134,7 +134,12 @@ export default function DealerOverview() {
         </div>
         <div className="flex flex-wrap gap-2.5">
           {tenant && (
-            <a href={siteUrl(tenant)} target="_blank" rel="noreferrer" className={btnS}>
+            <a
+              href={siteUrl(tenant)}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-gray-300 bg-gray-100 px-3.5 text-sm font-semibold text-gray-800 transition hover:bg-gray-200"
+            >
               <ExternalLink className="h-4 w-4" /> View website
             </a>
           )}

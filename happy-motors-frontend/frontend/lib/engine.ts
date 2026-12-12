@@ -16,6 +16,29 @@ import { h, hDecode, isLocalAsset, jsonHex, nl2br, safeUrl } from './php';
 import { sanitizeInlineHtml } from './rich-html';
 
 const THEMES_DIR = join(process.cwd(), 'themes');
+const PUBLIC_DIR = join(process.cwd(), 'public');
+
+/**
+ * Cache-busting for design files: {%asset js/app.js%} -> themes/<id>/<ver>/assets/js/app.js?v=<stamp>. The stamp changes
+ * whenever the file on disk changes (its time + size), so a re-uploaded design version is fetched fresh at once while
+ * unchanged files stay cached for a year (app/[[...path]]/route.ts > themeAsset, next.config.ts). Checked again at most
+ * once a minute per file.
+ */
+const stamps = new Map<string, { at: number; v: string }>();
+export function assetStamp(rel: string, fallback: string): string {
+  const now = Date.now();
+  const hit = stamps.get(rel);
+  if (hit && now - hit.at < 60_000) return hit.v;
+  let v = fallback.replace(/[^0-9a-z.]/gi, '');
+  try {
+    const st = statSync(join(PUBLIC_DIR, rel));
+    if (st.isFile()) v = Math.floor(st.mtimeMs).toString(36) + st.size.toString(36);
+  } catch {
+    /* not on disk (yet): the design version */
+  }
+  stamps.set(rel, { at: now, v });
+  return v;
+}
 const MARKER_RE = /\{%(text|para|head|link|img|js|site|siteurl|sitejs|asset|raw)\s+([A-Za-z0-9_.\/\-]+)((?:\s+[a-z]+="[^"]*")*)\s*(?:\|(.*?))?%\}/gs;
 
 export interface ThemeManifest {
@@ -294,8 +317,10 @@ export function renderSource(theme: Theme, source: string, ctx: RenderCtx): stri
         return h(safeUrl(tokens[key] ?? '') || '#');
       case 'sitejs':
         return jsonHex(String(tokens[key] ?? ''));
-      case 'asset':
-        return h(theme.url + '/assets/' + key.replace(/\.\./g, '').replace(/^\/+/, ''));
+      case 'asset': {
+        const rel = theme.url + '/assets/' + key.replace(/\.\./g, '').replace(/^\/+/, '');
+        return h(rel + '?v=' + assetStamp(rel, theme.version));
+      }
       case 'raw':
         return raw[key] ?? '';
     }

@@ -4,6 +4,8 @@ dist
 out
 .env
 .env*
+# templates with variable names only (no real keys) are kept in git
+!.env.example
 *.local
 *.tsbuildinfo
 build-log.txt

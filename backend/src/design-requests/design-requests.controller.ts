@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
-import { DesignRequestsService } from './design-requests.service.js';
+import { Body, Controller, Get, Param, Patch, Post, Query, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
+import { DESIGN_UPLOAD_MAX_BYTES, DesignRequestsService } from './design-requests.service.js';
 import { CurrentUser, Perms, PlatformOnly, TenantId, RequirePlatformPermission, DealerScope } from '../common/decorators.js';
 import { scopeOf } from '../common/dealer-scope.js';
 import type { AuthUser } from '../common/auth.types.js';
@@ -16,7 +18,17 @@ export class DealerDesignRequestsController {
     return this.requests.listForDealer(t, u);
   }
 
-  /** { requestType, title, targetPage?, description, referenceUrl?, contactPreference, contactEmail?, contactPhone? } */
+  /**
+   * one image (logo, banner, reference screenshot …) or the recorded voice note, multipart field "file", sent while the
+   * dealer fills in "Add Pages" / "Build Your Own Theme" → { url, kind: 'image' | 'audio' }; the request then carries the url
+   */
+  @Post('upload')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: DESIGN_UPLOAD_MAX_BYTES, files: 1, fields: 5 } }))
+  upload(@TenantId() t: string, @UploadedFile() file: { buffer: Buffer; originalname?: string; mimetype?: string; size: number } | undefined, @CurrentUser() u: AuthUser) {
+    return this.requests.uploadFile(t, file, u);
+  }
+
+  /** simple form: { requestCategory, form: 'simple', colorText, description, images[], voiceNoteUrl } (older shapes still work) */
   @Post()
   create(@TenantId() t: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.requests.create(t, b, u);

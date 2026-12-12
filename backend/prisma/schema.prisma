@@ -662,6 +662,51 @@ model ThemeLicense {
   @@unique([tenantId, themeId])
 }
 
+/// Paid themes bought online with Stripe Checkout (one-time payments). One row per Checkout Session; the theme is
+/// unlocked (ThemeLicense) only by the verified webhook. Kept when a dealership or theme is deleted (payment history).
+model ThemePurchase {
+  id                    String              @id // our id: Stripe client_reference_id + metadata.purchaseId
+  tenantId              String
+  themeId               String
+  stripeSessionId       String              @unique
+  stripePaymentIntentId String?             @unique
+  /// the server-side price at checkout, in the smallest unit (cents)
+  amountCents           Int
+  /// lower case ISO code, as Stripe uses it (usd)
+  currency              String
+  status                ThemePurchaseStatus @default(PENDING)
+  livemode              Boolean             @default(false)
+  expiresAt             DateTime?
+  paidAt                DateTime?
+  /// the dealer login that started the payment
+  initiatedById         String              @default("")
+  initiatedBy           String              @default("")
+  note                  String              @default("")
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  @@index([tenantId, themeId, status])
+}
+
+enum ThemePurchaseStatus {
+  PENDING
+  PAID
+  EXPIRED
+  FAILED
+}
+
+/// Every Stripe webhook event handled once: the event id is the primary key, so a repeated delivery is skipped.
+model StripeWebhookEvent {
+  id          String   @id // evt_…
+  type        String
+  livemode    Boolean  @default(false)
+  /// the Checkout Session / PaymentIntent id the event is about
+  objectId    String   @default("")
+  processedAt DateTime @default(now())
+
+  @@index([objectId])
+}
+
 model ThemeLicenseRequest {
   id              String               @id @default(uuid())
   tenantId        String
@@ -1131,7 +1176,7 @@ enum DesignRequestType {
   DESIGN_CHANGE
 }
 
-/// the two tracks of Design & colours: "Add Pages" and "Add Custom Design / Theme"
+/// the two tracks of Design & colours: "Add Pages" and "Build Your Own Theme"
 enum DesignRequestCategory {
   ADD_PAGE
   CUSTOM_THEME
@@ -1179,6 +1224,12 @@ model DesignRequest {
   targetPage        String                  @default("")
   description       String
   referenceUrl      String                  @default("")
+  /// simple form ("Add Pages" / "Build Your Own Theme"): the colors in the dealer's own words, e.g. "Black & Gold"
+  colorText         String                  @default("")
+  /// images the dealer attached (logos, banners, reference screenshots …): /uploads/<dealer>/design-requests/…
+  images            String[]                @default([])
+  /// voice note the dealer recorded in the browser: /uploads/<dealer>/design-requests/….webm | .ogg | .m4a
+  voiceNoteUrl      String                  @default("")
   contactPreference DesignContactPreference @default(PORTAL)
   contactEmail      String                  @default("")
   contactPhone      String                  @default("")

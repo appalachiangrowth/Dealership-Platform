@@ -34,19 +34,58 @@ const MIME: Record<string, string> = {
   glb: 'model/gltf-binary', gltf: 'model/gltf+json', bin: 'application/octet-stream',
 };
 
-async function themeAsset(r: string) {
+/**
+ * Cache rules for design files and libraries:
+ *  - with ?v=<stamp> (every {%asset%} link, lib/engine.ts): the address changes when the file does -> cached for a year
+ *  - without (url(...) inside CSS, older links): cached an hour, then checked again (ETag / Last-Modified -> 304), so a
+ *    re-uploaded design is never stuck in visitors' browsers for weeks
+ */
+function fileHeaders(req: Request, st: { mtimeMs: number; size: number }, type: string): { headers: Record<string, string>; fresh: boolean } {
+  const tag = `W/"${Math.floor(st.mtimeMs).toString(36)}-${st.size.toString(36)}"`;
+  const modified = new Date(Math.floor(st.mtimeMs / 1000) * 1000).toUTCString();
+  const versioned = new URL(req.url).searchParams.has('v');
+  const headers = {
+    'Content-Type': type,
+    'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'public, max-age=3600, must-revalidate',
+    ETag: tag,
+    'Last-Modified': modified,
+    'X-Content-Type-Options': 'nosniff',
+  };
+  const inm = req.headers.get('if-none-match');
+  const ims = req.headers.get('if-modified-since');
+  const fresh = inm ? inm.split(',').some((t) => t.trim() === tag) : !!ims && Date.parse(ims) >= Date.parse(modified);
+  return { headers, fresh };
+}
+
+async function themeAsset(r: string, req: Request) {
   const root = join(process.cwd(), 'public');
   const file = normalize(join(root, r));
   const ext = (r.split('.').pop() || '').toLowerCase();
   if (!file.startsWith(join(root, 'themes')) || !/^themes\/[a-z0-9][a-z0-9-]*\/\d+\.\d+\.\d+\/assets\//.test(r) || !MIME[ext] || !existsSync(file) || !statSync(file).isFile()) {
     return new Response('Not found', { status: 404 });
   }
-  return new Response(new Uint8Array(await readFile(file)), { headers: { 'Content-Type': MIME[ext], 'Cache-Control': 'public, max-age=2592000', 'X-Content-Type-Options': 'nosniff' } });
+  const { headers, fresh } = fileHeaders(req, statSync(file), MIME[ext]);
+  if (fresh) return new Response(null, { status: 304, headers });
+  return new Response(new Uint8Array(await readFile(file)), { headers });
+}
+
+/**
+ * /pa-lib/heic2any.js - the iPhone photo (HEIC / HEIF) converter the trade-in photo pipeline loads on demand
+ * (lib/lead-photos.ts), from this site's own node_modules (npm package "heic2any"). Missing -> 404 and the pipeline
+ * uses the jsDelivr copy, then the browser's own decoder.
+ */
+const LIBS: Record<string, string[]> = { 'heic2any.js': ['node_modules/heic2any/dist/heic2any.min.js', 'node_modules/heic2any/dist/heic2any.js'] };
+async function libAsset(name: string, req: Request) {
+  const file = (LIBS[name] || []).map((p) => join(process.cwd(), p)).find((p) => existsSync(p));
+  if (!file) return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  const { headers, fresh } = fileHeaders(req, statSync(file), MIME.js);
+  if (fresh) return new Response(null, { status: 304, headers });
+  return new Response(new Uint8Array(await readFile(file)), { headers });
 }
 
 /** a design script with location.hash → virtual hash (single-page designs, lib/spa.ts); kept in memory per file version */
 const spaJs = new Map<string, { at: number; body: string }>();
-async function spaAsset(r: string) {
+async function spaAsset(r: string, req: Request) {
   const root = join(process.cwd(), 'public');
   const file = normalize(join(root, r));
   if (!file.startsWith(join(root, 'themes')) || !/^themes\/[a-z0-9][a-z0-9-]*\/\d+\.\d+\.\d+\/assets\/[a-z0-9_\-\/.]+\.js$/i.test(r) || r.includes('..') || !existsSync(file)) {
@@ -59,7 +98,9 @@ async function spaAsset(r: string) {
     hit = { at: st.mtimeMs, body: virtualizeJs(await readFile(file, 'utf8')) };
     spaJs.set(file, hit);
   }
-  return new Response(hit.body, { headers: { 'Content-Type': MIME.js, 'Cache-Control': 'public, max-age=3600', 'X-Content-Type-Options': 'nosniff' } });
+  const { headers, fresh } = fileHeaders(req, st, MIME.js);
+  if (fresh) return new Response(null, { status: 304, headers });
+  return new Response(hit.body, { headers });
 }
 
 export const dynamic = 'force-dynamic';
@@ -517,7 +558,8 @@ async function page(req: Request, { params }: Ctx) {
 
   /* design files installed from Platform Admin after the website was built (next start only serves public/ files that
      existed at build time): public/themes/<id>/<version>/assets/… */
-  if (r.startsWith('themes/')) return themeAsset(r);
+  if (r.startsWith('themes/')) return themeAsset(r, req);
+  if (r.startsWith('pa-lib/')) return libAsset(r.slice('pa-lib/'.length), req);
 
   /* ---------------- per-dealership files ---------------- */
   if (r === 'inventory.json') {
@@ -542,7 +584,7 @@ async function page(req: Request, { params }: Ctx) {
   }
 
   /* the design's scripts for single-page designs, reading the virtual hash (lib/spa.ts) */
-  if (r.startsWith('pa-spa/themes/')) return spaAsset(r.slice('pa-spa/'.length));
+  if (r.startsWith('pa-spa/themes/')) return spaAsset(r.slice('pa-spa/'.length), req);
 
   /* title / description of one address, for single-page designs switching views: /pa-seo.json?path=/about-us */
   if (r === 'pa-seo.json' && url.searchParams.has('path')) {

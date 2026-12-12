@@ -18,7 +18,7 @@ export default function DealsPage() {
     <>
       <PageHeader
         title="Deals / Bill of Sale"
-        desc="Sell a vehicle, scan the buyer’s license and print the bill of sale, odometer statement, Buyers Guide and VA VSA 17A."
+        desc="Sell a vehicle, scan the driver’s license, and print the buyer’s order, Buyers Guide, and other required sales documents."
         actions={
           <LinkButton href="/dealer/deals/new">
             <Plus className="h-4 w-4" /> Sell car

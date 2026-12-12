@@ -110,8 +110,8 @@ export class PublicController {
   }
 
   /**
-   * Trade-in photos (storefront /api/leads/upload → here), sent BEFORE the inquiry: multipart field "photos", up to 10
-   * JPG / PNG / WebP files of at most 8 MB each → { urls: ["/uploads/<dealer>/trade-in/<YYYY>/<MM>/<file>.jpeg", …] }.
+   * Trade-in photos (storefront /api/leads/upload → here), sent BEFORE the inquiry: multipart field "photos", up to 20
+   * photos (JPG / PNG / WebP / HEIC / HEIF / AVIF ...), 10 MB each, 25 MB together, all stored as JPEG → { urls: ["/uploads/<dealer>/trade-in/<YYYY>/<MM>/<file>.jpeg", …] }.
    * The inquiry (POST /public/leads) then carries those addresses in "photos". Same dealership rules as /public/leads:
    * the website host (?host= / X-Site-Host) first, else the dealer id (X-Dealer-Slug, ?tenant= / ?dealerSlug=, or the
    * form fields tenant / dealerSlug — the shared address https://sites.…/?tenant=<dealer>).

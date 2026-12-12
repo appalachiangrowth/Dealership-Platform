@@ -7,6 +7,7 @@ import { clean, cleanMl, isColor, num, rateLimit } from '../common/util.js';
 import type { BillingCycle, Theme } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { installedVersions } from './theme-files.js';
+import { stripeMode, stripeReady } from '../payments/stripe.config.js';
 
 export const CURRENCIES = ['USD', 'PKR', 'CAD', 'GBP', 'EUR', 'AED'];
 const BILLING: BillingCycle[] = ['ONE_TIME', 'MONTHLY', 'YEARLY'];
@@ -41,6 +42,8 @@ export class ThemesService {
       this.prisma.themeLicenseRequest.findFirst({ where: { tenantId, themeId: theme.id, status: 'PENDING' } }),
     ]);
     const unlocked = !!license;
+    // bought online with Stripe Checkout: one-time price, at least 0.50, and Stripe set up on this server
+    const online = theme.paid && !unlocked && theme.billing === 'ONE_TIME' && Math.round(Number(theme.price) * 100) >= 50 && stripeReady();
     return {
       paid: theme.paid,
       price: Number(theme.price),
@@ -49,6 +52,7 @@ export class ThemesService {
       label: priceLabel(theme),
       unlocked,
       requested: pending?.id ?? '',
+      online,
       allowed: !theme.paid || unlocked || theme.id === activeThemeId,
     };
   }
@@ -82,6 +86,8 @@ export class ThemesService {
       colors: { slots: current.colorSlots, values: await this.tenants.colorsFor(tenantId, current.id) },
       catalog,
       paymentInstructions: String(await this.platform.get('payment', 'instructions', '')),
+      /** online payment for paid designs (Stripe): on / off and Sandbox ('test') or Live — never a key */
+      payments: { online: stripeReady(), mode: stripeReady() ? stripeMode() : null },
     };
   }
 

@@ -26,12 +26,12 @@ function Thumb({ u }: { u: string }) {
   );
 }
 
-function Tile({ k, n, sub, tone, small }: { k: string; n: React.ReactNode; sub: string; tone?: 'ok' | 'bad'; small?: boolean }) {
+function Tile({ k, n, sub, tone, small }: { k: string; n: React.ReactNode; sub?: string; tone?: 'ok' | 'bad'; small?: boolean }) {
   return (
     <div className={cx('rounded-2xl border bg-white p-4 shadow-sm', tone === 'ok' ? 'border-emerald-200' : tone === 'bad' ? 'border-red-200' : 'border-slate-200')}>
       <span className="text-xs font-bold uppercase tracking-wide text-slate-500">{k}</span>
       <b className={cx('mt-1 block font-heading font-extrabold', small ? 'text-base' : 'text-3xl', tone === 'ok' ? 'text-emerald-700' : tone === 'bad' ? 'text-red-700' : 'text-slate-900')}>{n}</b>
-      <small className="mt-1 block text-xs text-slate-500">{sub}</small>
+      {sub && <small className="mt-1 block text-xs text-slate-500">{sub}</small>}
     </div>
   );
 }
@@ -57,7 +57,7 @@ export default function CarGurusFeedPage() {
     <>
       <PageHeader
         title="CarGurus feed"
-        desc="A read-only view of what goes to CarGurus. It is built from your Inventory automatically: add or fix vehicles there."
+        desc="Your CarGurus feed is automatically generated from your dealership inventory. This page provides a read-only view. To add or update vehicles, go to the Inventory section."
         actions={
           <LinkButton href="/dealer/inventory" variant="secondary">
             <Car className="h-4 w-4" /> Open Inventory
@@ -65,10 +65,11 @@ export default function CarGurusFeedPage() {
         }
       />
 
+      <h2 className="mb-3 font-heading text-lg font-bold text-slate-900">CarGurus Inventory Feed</h2>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Tile tone="ok" k="Active on CarGurus feed" n={M.liveCount} sub="vehicles in the feed CarGurus receives" />
-        <Tile k="Ready" n={ready.length} sub={M.pending ? `queued for verification since ${dateTime(M.pending.at)}` : 'meet every CarGurus requirement'} />
-        <Tile tone={attention.length ? 'bad' : undefined} k="Sent · details missing" n={attention.length} sub={attention.length ? 'in your CarGurus feed with empty columns — complete them for better listings' : 'nothing to complete'} />
+        <Tile tone="ok" k="Active" n={M.liveCount} />
+        <Tile k="Ready" n={ready.length} sub={M.pending ? `queued for verification since ${dateTime(M.pending.at)}` : undefined} />
+        <Tile tone={attention.length ? 'bad' : undefined} k="Missing Details" n={attention.length} sub={attention.length ? 'in your CarGurus feed with empty columns — complete them for better listings' : undefined} />
         <Tile small k="Last feed sent" n={syncTxt} sub={ap ? `${ap.vehicles} vehicle${ap.vehicles === 1 ? '' : 's'} approved` : 'the first feed goes out after verification'} />
       </div>
 
@@ -211,7 +212,7 @@ export default function CarGurusFeedPage() {
       )}
 
       <div className="mt-5 rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm text-slate-600">
-        <b className="text-slate-800">Added to every CarGurus row automatically:</b> Dealer ID <span className="font-mono">{dl.id || '—'}</span> · {dl.name || '—'} ·{' '}
+        <b className="text-slate-800">Automatically added to every CarGurus listing:</b> Dealer ID <span className="font-mono">{dl.id || '—'}</span> · {dl.name || '—'} ·{' '}
         {[dl.street, dl.city, dl.state, dl.zip].filter(Boolean).join(', ') || 'address missing'} · {dl.crmEmail || 'no CRM email'}
       </div>
 
