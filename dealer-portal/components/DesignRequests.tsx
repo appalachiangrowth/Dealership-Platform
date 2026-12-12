@@ -380,7 +380,7 @@ function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: Da
         <label htmlFor="dr-colors" className="flex items-center gap-2 text-sm font-semibold text-slate-900">
           <Palette className="h-4 w-4 text-slate-500" /> Color preference
         </label>
-        <Input id="dr-colors" className="mt-2" value={colors} onChange={(e) => setColors(e.target.value)} maxLength={200} placeholder="e.g. Black & Gold, Navy & White, or pick your colors" disabled={busy} />
+        <Input id="dr-colors" className="mt-2" value={colors} onChange={(e) => setColors(e.target.value)} maxLength={200} placeholder="" disabled={busy} />
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {COLOR_PRESETS.map((p) => (
             <button key={p} type="button" onClick={() => addPreset(p)} disabled={busy} className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50">
@@ -407,7 +407,7 @@ function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: Da
           onChange={(e) => setText(e.target.value)}
           maxLength={5000}
           disabled={busy}
-          placeholder={page ? 'e.g. A Service page with our hours, a photo of the shop and a button to book an appointment.' : 'e.g. A bold, modern look like a luxury dealer, with big photos of our cars on the home page.'}
+          placeholder=""
         />
         <div className="mt-2">
           <VoiceNote value={voice} onChange={setVoice} disabled={busy} />
@@ -459,7 +459,7 @@ function SupportCard({ data, loading }: { data: Data | null; loading: boolean })
       <div className="flex items-center gap-2 text-sm font-semibold">
         <Sparkles className="h-4 w-4 text-amber-300" /> Need to discuss directly?
       </div>
-      <p className="mt-1 text-sm text-slate-300">{support?.note || 'Talk to the platform team about your idea — we are happy to help you plan it.'}</p>
+      <p className="mt-1 text-sm text-slate-300">{support?.note || 'Talk to the platform team about your idea.'}</p>
       <div className="mt-4 space-y-2">
         {support?.email && (
           <a href={`mailto:${support.email}?subject=${encodeURIComponent('Website request')}`} className="flex items-center gap-3 rounded-xl bg-white/10 px-3 py-2.5 text-sm font-medium hover:bg-white/15">
