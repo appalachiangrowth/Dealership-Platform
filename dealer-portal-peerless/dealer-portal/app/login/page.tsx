@@ -1,19 +1,15 @@
 'use client';
 
-import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, ApiError, auth, PLATFORM_ADMIN_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
-import { AuthCard } from '@/components/AuthCard';
-import { Button, Field, Input } from '@/components/ui';
+import { LoginScreen } from '@/components/LoginScreen';
 
 export default function LoginPage() {
   const router = useRouter();
   const { reload } = useSession();
   const portal = 'dealer';
-  const [login, setLogin] = useState('');
-  const [password, setPassword] = useState('');
   const [choices, setChoices] = useState<{ id: string; name: string }[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -29,8 +25,7 @@ export default function LoginPage() {
       .catch(() => {});
   }, [router]);
 
-  async function submit(e: React.FormEvent, tenantId?: string) {
-    e.preventDefault();
+  async function submit(login: string, password: string, tenantId?: string) {
     setBusy(true);
     setError('');
     try {
@@ -49,43 +44,14 @@ export default function LoginPage() {
   }
 
   return (
-    <AuthCard
-      title="Dealership Portal"
-      desc="Log in to manage your website, vehicles and inquiries."
-      footer={
-        signupOpen ? (
-          <>
-            New dealer?{' '}
-            <Link href="/signup" className="font-semibold text-white underline">
-              Create your dealership account
-            </Link>
-          </>
-        ) : null
-      }
-    >
-      {choices.length > 0 ? (
-        <div className="space-y-2">
-          <p className="text-sm text-slate-600">This login belongs to several dealerships. Which one?</p>
-          {choices.map((c) => (
-            <Button key={c.id} variant="secondary" className="w-full" onClick={(e) => submit(e as unknown as React.FormEvent, c.id)}>
-              {c.name}
-            </Button>
-          ))}
-        </div>
-      ) : (
-        <form onSubmit={submit} className="space-y-4">
-          <Field label="Email or login">
-            <Input value={login} onChange={(e) => setLogin(e.target.value)} autoComplete="username" required autoFocus />
-          </Field>
-          <Field label="Password">
-            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
-          </Field>
-          {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-          <Button type="submit" loading={busy} className="w-full py-2.5">
-            Log in
-          </Button>
-        </form>
-      )}
-    </AuthCard>
+    <LoginScreen
+      variant="dealer"
+      onSubmit={submit}
+      busy={busy}
+      error={error}
+      choices={choices}
+      signupHref={signupOpen ? '/signup' : null}
+      forgotNote="Ask your dealership's account owner to reset it in Team & permissions, or contact Appalachian Growth Solutions support."
+    />
   );
 }

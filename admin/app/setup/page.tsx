@@ -58,7 +58,7 @@ export default function SetupPage() {
           </Field>
         )}
         {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-        <Button type="submit" loading={busy} className="w-full py-2.5">
+        <Button type="submit" loading={busy} className="h-11 w-full bg-[#18181B]! text-[15px]! font-medium! hover:bg-[#27272A]!">
           Create owner account
         </Button>
       </form>

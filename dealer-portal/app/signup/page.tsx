@@ -42,7 +42,7 @@ export default function SignupPage() {
       footer={
         <>
           Already have an account?{' '}
-          <Link href="/login" className="font-semibold text-white underline">
+          <Link href="/login" className="font-medium text-zinc-900 underline underline-offset-4 hover:text-zinc-700">
             Log in
           </Link>
         </>
@@ -68,7 +68,7 @@ export default function SignupPage() {
         </Field>
         <input type="text" name="website" value={f.website} onChange={set('website')} className="hidden" tabIndex={-1} autoComplete="off" />
         {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
-        <Button type="submit" loading={busy} variant="success" className="w-full py-2.5">
+        <Button type="submit" loading={busy} className="h-11 w-full bg-[#18181B]! text-[15px]! font-medium! hover:bg-[#27272A]!">
           Create my dealership
         </Button>
       </form>
