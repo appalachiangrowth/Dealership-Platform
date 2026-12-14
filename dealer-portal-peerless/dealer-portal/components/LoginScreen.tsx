@@ -133,9 +133,9 @@ export function LoginScreen({ variant, title, desc, onSubmit, busy, error, choic
 /** the two panels: brand on the left, a centered column (max 420 px) on the right — sign-in, sign-up and setup */
 export function AuthLayout({ children }: { children: React.ReactNode }) {
   return (
-    <main className="grid min-h-screen w-full grid-cols-1 grid-rows-[auto_1fr] overflow-hidden lg:grid-cols-2 lg:grid-rows-1">
+    <main className="grid min-h-screen w-full grid-cols-1 grid-rows-[auto_1fr] overflow-hidden lg:h-dvh lg:min-h-0 lg:grid-cols-2 lg:grid-rows-1">
       <BrandPanel />
-      <section className="flex justify-center bg-[#F4F5F7] px-6 py-10 sm:px-12 sm:py-12 lg:min-h-screen lg:items-start lg:px-16 lg:pb-12 lg:pt-[clamp(3.5rem,12vh,8rem)]">
+      <section className="flex justify-center bg-[#F4F5F7] px-6 py-10 sm:px-12 sm:py-12 lg:h-full lg:items-start lg:overflow-y-auto lg:px-16 lg:pb-10 lg:pt-[clamp(2rem,9vh,7rem)]">
         <div className="w-full max-w-[420px]">{children}</div>
       </section>
     </main>
@@ -147,7 +147,7 @@ export function AuthLayout({ children }: { children: React.ReactNode }) {
 function BrandPanel() {
   const [car, setCar] = useState(true);
   return (
-    <aside className="relative isolate flex flex-col justify-between overflow-hidden bg-gradient-to-b from-[#232A34] via-[#38414A] to-[#252A30] px-6 py-8 text-white sm:px-10 lg:min-h-screen lg:px-12 lg:pb-6 lg:pt-14 xl:px-16">
+    <aside className="relative isolate flex flex-col justify-between overflow-hidden bg-gradient-to-b from-[#232A34] via-[#38414A] to-[#252A30] px-6 py-8 text-white sm:px-10 lg:h-full lg:px-12 lg:pb-0 lg:pt-[clamp(1.5rem,6vh,3.5rem)] xl:px-16">
       {/* brushed-steel light (the AGS reference): a bright silver sheen at the top right, a soft one behind the car,
           and a faint diagonal band */}
       <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 bg-[radial-gradient(55%_45%_at_100%_0%,rgba(141,150,159,0.95),rgba(111,120,129,0.45)_40%,rgba(56,65,74,0)_75%)]" />
@@ -160,40 +160,40 @@ function BrandPanel() {
         style={{ backgroundImage: 'repeating-linear-gradient(0deg, rgba(255,255,255,0.5) 0px, rgba(255,255,255,0) 1px, rgba(255,255,255,0) 3px)' }}
       />
 
-      <div className="flex items-center gap-4 lg:gap-6">
+      <div className="flex shrink-0 items-center gap-4 lg:gap-[clamp(1rem,2.2vh,1.5rem)]">
         <MetalBadge />
         <div className="min-w-0">
-          <div className="font-heading text-xl font-bold leading-tight text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)] sm:text-2xl lg:text-[2.25rem] xl:text-[2.6rem]">Automotive Dealer Platform</div>
-          <div className="mt-1.5 text-sm text-zinc-300 lg:text-base">Powered by Appalachian Growth Solutions</div>
+          <div className="font-heading text-xl font-bold leading-tight text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)] sm:text-2xl lg:text-[clamp(1.6rem,4.4vh,2.6rem)]">Automotive Dealer Platform</div>
+          <div className="mt-1.5 text-sm text-zinc-300 lg:text-[clamp(0.85rem,1.9vh,1rem)]">Powered by Appalachian Growth Solutions</div>
         </div>
       </div>
 
-      <ul className="hidden space-y-7 py-10 lg:block">
+      <ul className="hidden shrink-0 space-y-[clamp(0.75rem,2.6vh,1.75rem)] py-[clamp(1.25rem,4.5vh,2.5rem)] lg:block">
         {FEATURES.map(({ Icon, title, desc }) => (
           <li key={title} className="flex items-center gap-5">
             <span
-              className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-white/20 text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_6px_14px_rgba(0,0,0,0.3)]"
+              className="flex h-[clamp(2.75rem,6.5vh,3.5rem)] w-[clamp(2.75rem,6.5vh,3.5rem)] shrink-0 items-center justify-center rounded-xl border border-white/20 text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_6px_14px_rgba(0,0,0,0.3)]"
               style={{ background: `linear-gradient(180deg, #5A626C 0%, ${ICON_BG} 55%, #3F464F 100%)` }}
             >
-              <Icon className="h-8 w-8" />
+              <Icon className="h-[58%] w-[58%]" />
             </span>
             <span>
-              <span className="block text-lg font-semibold leading-snug text-white">{title}</span>
-              <span className="mt-1 block text-[15px] text-zinc-300">{desc}</span>
+              <span className="block text-[clamp(0.95rem,2.2vh,1.125rem)] font-semibold leading-snug text-white">{title}</span>
+              <span className="mt-0.5 block text-[clamp(0.8rem,1.85vh,0.94rem)] text-zinc-300">{desc}</span>
             </span>
           </li>
         ))}
       </ul>
 
       {/* the studio car photo (public/images/hero-car.png), the whole car, sitting at the bottom */}
-      <div aria-hidden className="pointer-events-none hidden lg:block">
+      <div aria-hidden className="pointer-events-none hidden min-h-0 flex-1 items-end justify-center pb-[clamp(0.5rem,2vh,1.5rem)] lg:flex">
         {car ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
             src="/images/hero-car.png"
             alt=""
             onError={() => setCar(false)}
-            className="mx-auto w-full max-w-[560px] object-contain drop-shadow-[0_22px_22px_rgba(0,0,0,0.5)]"
+            className="h-auto max-h-full w-full max-w-[560px] object-contain object-bottom drop-shadow-[0_22px_22px_rgba(0,0,0,0.5)]"
           />
         ) : (
           <div className="h-6" />
@@ -212,7 +212,7 @@ function MetalBadge() {
       alt="AGS"
       width={512}
       height={511}
-      className="h-16 w-16 shrink-0 object-contain drop-shadow-[0_10px_18px_rgba(0,0,0,0.45)] sm:h-20 sm:w-20 lg:h-32 lg:w-32 xl:h-36 xl:w-36"
+      className="h-16 w-16 shrink-0 object-contain drop-shadow-[0_10px_18px_rgba(0,0,0,0.45)] sm:h-20 sm:w-20 lg:h-[clamp(4.5rem,15vh,9rem)] lg:w-[clamp(4.5rem,15vh,9rem)]"
     />
   );
 }
