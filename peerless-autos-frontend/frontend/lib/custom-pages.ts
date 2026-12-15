@@ -1051,7 +1051,11 @@ var HINT=/(^|[\\s_-])(nav|navbar|navigation|menu|menus|drawer|offcanvas|off-canv
 var BAD=/breadcrumb|pagination|pager|social|footer|tabs?\\b|filter|sort|share|lang|crumbs/i;
 var BTN=/(^|[\\s_-])(btn|button|cta|logo|brand)([\\s_-]|$)/i;
 function cls(e){var c=e.className;if(c&&typeof c==="object")c=c.baseVal||"";return String(c||"")+" "+(e.id||"")}
-function key(h){try{var u=new URL(h,location.href);if(u.origin!==location.origin)return u.href.replace(/\\/$/,"");var p=u.pathname.replace(/\\/index\\.html$/,"/").replace(/\\.html$/,"").replace(/\\/+$/,"")||"/";return p+(u.hash&&u.hash.length>2?u.hash:"")}catch(e){return String(h)}}
+/* one page = one key, whatever address a link uses: the design's address (wagons.html), the page's slug, or the
+   clean address set in SEO & URLs (/used-wagons) all give the same key (window.__PA_PAGES: lib/spa.ts) */
+function key(h){try{var u=new URL(h,location.href);if(u.origin!==location.origin)return u.href.replace(/\\/$/,"");var PG=window.__PA_PAGES||{},raw=u.pathname.replace(/^\\/+/,"").toLowerCase(),to=PG[raw]||(raw&&!/\\.html?$/.test(raw)?PG[raw+".html"]:"")||"";
+var p=(to?String(to).split(/[?#]/)[0]:u.pathname).toLowerCase().replace(/\\/index\\.html$/,"/").replace(/\\.html$/,"").replace(/\\/+$/,"")||"/";if(p.charAt(0)!=="/")p="/"+p;return p+(u.hash&&u.hash.length>2?u.hash:"")}catch(e){return String(h)}}
+function lab(t){return String(t||"").toLowerCase().replace(/[\\u25be\\u25bc\\u203a\\u00bb\\u2192]/g," ").replace(/\\s+/g," ").trim()}
 function site(a){var h=a.getAttribute("href")||"";if(!h||h==="#"||/^(tel:|mailto:|sms:|javascript:)/i.test(h))return false;try{return new URL(h,location.href).origin===location.origin}catch(e){return false}}
 function skip(e){return !!(e.closest&&e.closest("footer,.pa-page,[data-pa-skip-nav]"))}
 function hinted(e){for(var x=e,i=0;x&&x!==document.body&&i<6;x=x.parentElement,i++){var t=x.tagName;if(t==="NAV"||t==="HEADER")return true;var c=cls(x);if(BAD.test(c)||/breadcrumb|pagination/i.test(x.getAttribute("aria-label")||""))return false;if(HINT.test(c))return true}return false}
@@ -1064,7 +1068,9 @@ var top=out.filter(function(m){return vis(m.el)&&m.el.getBoundingClientRect().to
 top.forEach(function(m){m.units.forEach(function(u){var a=u.tagName==="A"?u:u.querySelector("a");if(a)ref[key(a.getAttribute("href"))]=1})});
 return out.filter(function(m){if(top.indexOf(m)>=0)return true;var o=0;m.units.forEach(function(u){var a=u.tagName==="A"?u:u.querySelector("a");if(a&&ref[key(a.getAttribute("href"))])o++});return top.length?o>=2:m.units.length>=3})}
 function scope(el){var sc=el;for(var x=el.parentElement,i=0;x&&i<6&&x.tagName!=="HEADER"&&x!==document.body;x=x.parentElement,i++){if(x.tagName==="NAV"||x.tagName==="ASIDE"||HINT.test(cls(x)))sc=x}return sc}
-function has(m,h){var as=scope(m.el).querySelectorAll("a[href]"),k=key(h);for(var i=0;i<as.length;i++)if(key(as[i].getAttribute("href"))===k)return true;return false}
+/* the entry is in this menu already: a link to the same page (also by the address it had before the clean-address
+   rewrite, data-pa-href) or, for a plain link, one with the same text */
+function has(m,h,l){var as=scope(m.el).querySelectorAll("a[href]"),k=key(h),L=l?lab(l):"";for(var i=0;i<as.length;i++){var a=as[i],o=a.getAttribute("data-pa-href");if(key(a.getAttribute("href"))===k||(o&&key(o)===k))return true;if(L&&site(a)&&!a.classList.contains("pa-dd-trigger")&&lab(a.textContent)===L)return true}return false}
 function setText(a,t){var w=document.createTreeWalker(a,4),best=null,n;while((n=w.nextNode()))if(n.nodeValue.trim()&&(!best||n.nodeValue.trim().length>best.nodeValue.trim().length))best=n;if(best){var s=document.createTreeWalker(a,4);while((n=s.nextNode()))if(n!==best&&n.nodeValue.trim()&&!(n.parentElement&&n.parentElement.closest("svg")))n.nodeValue="";best.nodeValue=t}else a.appendChild(document.createTextNode(t))}
 function clean(a,h,t,cur){cur=cur&&h&&h!=="#";a.setAttribute("href",h);a.removeAttribute("aria-current");a.removeAttribute("onclick");a.removeAttribute("target");a.removeAttribute("aria-haspopup");a.removeAttribute("aria-expanded");
 [].slice.call(a.attributes).forEach(function(x){if(/^data-/.test(x.name))a.removeAttribute(x.name)});
@@ -1075,8 +1081,8 @@ function make(m,h,t){var u=pick(m).cloneNode(true),a=u.tagName==="A"?u:u.querySe
 clean(a,h,t,key(h)===key(location.href));return u}
 function where(m){if(m.mark&&m.mark.parentNode===m.el)return m.mark;var last=m.units[m.units.length-1],a=last.tagName==="A"?last:last.querySelector("a");if(a&&(BTN.test(cls(a))||BTN.test(cls(last))))return last;var nx=last.nextSibling;return nx}
 function add(m){var horiz=vis(m.el)&&m.el.getBoundingClientRect().height<120,before=where(m);
-D.items.forEach(function(i){var all=i.c||[],miss=all.filter(function(k){return !has(m,k.h)});
-var needTop=i.h?!has(m,i.h):(all.length>0&&miss.length===all.length);if(!needTop&&!miss.length)return;var nodes=[];
+D.items.forEach(function(i){var all=i.c||[],miss=all.filter(function(k){return !has(m,k.h,k.l)});
+var needTop=i.h?!has(m,i.h,all.length?"":i.l):(all.length>0&&miss.length===all.length);if(!needTop&&!miss.length)return;var nodes=[];
 if(horiz&&all.length){if(!needTop)return;var w=document.createElement((m.units[0]||m.tpl).tagName==="LI"?"li":"span");w.className="pa-dd";
 var tr=make(m,i.h||"#",i.l),ta=tr.tagName==="A"?tr:tr.querySelector("a");ta.classList.add("pa-dd-trigger");ta.setAttribute("aria-haspopup","true");ta.setAttribute("aria-expanded","false");if(!i.h)ta.setAttribute("data-pa-dd-toggle","");
 var car=document.createElement("span");car.className="pa-dd-caret";car.setAttribute("aria-hidden","true");ta.appendChild(car);
@@ -1087,7 +1093,15 @@ miss.forEach(function(k){var x=make(m,k.h,k.l),xa=x.tagName==="A"?x:x.querySelec
 nodes.forEach(function(nd){m.el.insertBefore(nd,before&&before.parentNode===m.el?before:null)})})}
 function prune(m){if(!D.full)return;m.units=m.units.filter(function(u){var a=u.tagName==="A"?u:u.querySelector("a");if(!a||a.hasAttribute("data-pa-nav")||a.closest("[data-pa-nav]")||BTN.test(cls(a))||BTN.test(cls(u))||u.querySelectorAll("a").length>1)return true;
 if(!m.tpl){m.tpl=u.cloneNode(true);m.mark=document.createComment("pa-nav");u.parentNode.insertBefore(m.mark,u)}u.parentNode&&u.parentNode.removeChild(u);return false})}
-function fill2(m){prune(m);if(!m.units.length&&!m.tpl)return;add(m)}
+/* never the same page twice in a menu or in one dropdown: a repeat we added goes (and a design link repeated with the
+   same address and text); the first one stays */
+function dedupe(m){var sc=scope(m.el),boxes=[m.el].concat([].slice.call(sc.querySelectorAll(".pa-dd-menu")));
+boxes.forEach(function(b){var K={},T={};[].slice.call(b.children).forEach(function(u){var a=u.tagName==="A"?u:(u.querySelector?u.querySelector("a[href]"):null);if(!a)return;var hr=a.getAttribute("href")||"";if(!hr||hr==="#")return;
+if(u!==a&&u.querySelectorAll("a").length>1&&!(u.classList&&u.classList.contains("pa-dd")))return;
+var k=key(hr),o=a.getAttribute("data-pa-href"),ko=o?key(o):"",L=lab(a.textContent),mine=a.hasAttribute("data-pa-nav")||(u.hasAttribute&&u.hasAttribute("data-pa-nav"));
+var sameK=K[k]||(ko&&K[ko]),sameL=L&&T[L];if((mine&&(sameK||sameL))||(sameK&&sameL)){u.parentNode&&u.parentNode.removeChild(u);return}
+K[k]=1;if(ko)K[ko]=1;if(L)T[L]=1})})}
+function fill2(m){prune(m);if(!m.units.length&&!m.tpl)return;add(m);dedupe(m)}
 function stripSelf(){var ss=document.querySelectorAll(".ags-dd-menu .ags-dd-self");for(var si=0;si<ss.length;si++)ss[si].parentNode&&ss[si].parentNode.removeChild(ss[si])}
 var runs=0,T=0;function ensure(){T=0;stripSelf();if(runs>60)return;runs++;try{menus().forEach(fill2)}catch(e){}}
 function soon(){if(!T)T=setTimeout(ensure,120)}

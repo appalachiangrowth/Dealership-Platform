@@ -290,7 +290,7 @@ export function runtimeScript(o: {
 
 /* The runtime (ES5, no dependencies). Kept readable: it is small and every design runs it. */
 const RUNTIME = `
-var W=window,D=document,L=location,H=history,C=X.C,P=X.P,B=X.B,V=X.V,SHELL=X.S,RV=null,seq=0,busy=0;
+var W=window,D=document,L=location,H=history,C=X.C,P=X.P,B=X.B,V=X.V,SHELL=X.S,RV=null,seq=0,busy=0;W.__PA_PAGES=P;
 function low(s){return String(s==null?"":s).toLowerCase()}
 function slug(t){return low(t).replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"")}
 function rv(){if(!RV&&V){RV={};for(var k in V)RV[V[k]]=k}return RV||{}}

@@ -126,14 +126,55 @@ function cleanMenuItem(v: unknown, top: boolean): MenuItem | null {
   return item;
 }
 
-/** the stored menu: two levels (top level + dropdown entries), known types, safe links, each standard page once */
+/** what a menu entry opens: a Pages & SEO page, a standard page or an address ("" = a dropdown title) */
+function menuTarget(it: { type?: string; slug?: string; key?: string; url?: string }): string {
+  if (it.slug) return 'page:' + it.slug;
+  if (it.key) return 'default:' + it.key;
+  const u = String(it.url || '').trim().toLowerCase().replace(/^https?:\/\/[^/]+/, '').replace(/^(\.?\/)+/, '').replace(/\.html?$/, '').replace(/\/+$/, '');
+  return u && u !== '#' ? 'url:' + u : '';
+}
+/** menu texts compared without case, spacing or a trailing arrow ("Cars ▾" = "cars") */
+const menuLabel = (l: unknown) => String(l || '').toLowerCase().replace(/[▾▼›»→]/g, ' ').replace(/\s+/g, ' ').trim();
+
+/**
+ * Removes repeated entries from one level of a menu (the top level, or one dropdown): an entry that opens the same
+ * page / address as one before it, or that has the same visible text, is dropped (the first one stays). Dropdown
+ * titles without a page are compared by their text only.
+ */
+export function dedupeMenuLevel<T extends { type?: string; slug?: string; key?: string; url?: string; label?: string; hidden?: boolean }>(
+  list: T[],
+  labelOf: (it: T) => string = (it) => String(it.label || ''),
+): T[] {
+  const targets = new Set<string>();
+  const labels = new Set<string>();
+  const out: T[] = [];
+  for (const it of list) {
+    const t = menuTarget(it);
+    const l = menuLabel(labelOf(it));
+    if ((t && targets.has(t)) || (l && labels.has(l))) continue;
+    if (t) targets.add(t);
+    // hidden entries keep their place but their text does not hide a visible twin
+    if (l && !it.hidden) labels.add(l);
+    out.push(it);
+  }
+  return out;
+}
+
+/**
+ * the stored menu: two levels (top level + dropdown entries), known types, safe links, each standard page once,
+ * and no entry twice in the same level (also cleans up menus saved with repeated entries)
+ */
 export function cleanMenu(v: unknown): MenuItem[] {
   if (!Array.isArray(v)) throw new BadRequestException('The menu must be a list');
   if (v.length > MAX_MENU_TOP) throw new BadRequestException(`The menu can have at most ${MAX_MENU_TOP} top-level entries.`);
   const items = v.map((x) => cleanMenuItem(x, true)).filter((x): x is MenuItem => !!x);
   const seen = new Set<string>();
   const once = (it: MenuItem) => (it.type !== 'default' ? true : seen.has(it.key!) ? false : (seen.add(it.key!), true));
-  return items.filter(once).map((it) => (it.children ? { ...it, children: it.children.filter(once) } : it));
+  // an empty menu text (= the page's own name) is compared by the page it opens only
+  const labelOf = (it: MenuItem) => it.label;
+  return dedupeMenuLevel(items.filter(once), labelOf).map((it) =>
+    it.children ? { ...it, children: dedupeMenuLevel(it.children.filter(once), labelOf).filter((c) => menuTarget(c) !== menuTarget(it) || !menuTarget(it)) } : it,
+  );
 }
 
 /** the standard pages, in the order most designs show them (the ones designs do not show in the header are hidden) */
@@ -183,7 +224,8 @@ export function resolveMenu(items: MenuItem[] | null, pages: PublishedPage[]): N
     out.push(e);
   }
   for (const p of pages) if (p.showInNav && !mentioned.has(p.slug)) out.push({ label: p.navLabel || p.title, slug: p.slug });
-  return out;
+  // never the same page / text twice in the header or in one dropdown (menus saved with repeated entries included)
+  return dedupeMenuLevel(out).map((e) => (e.children ? { ...e, children: dedupeMenuLevel(e.children).filter((c) => !menuTarget(e) || menuTarget(c) !== menuTarget(e)) } : e));
 }
 
 async function storedMenu(prisma: PrismaService, tenantId: string | null) {
@@ -374,8 +416,9 @@ export class SitePagesService {
     await this.checkSlug(slug, tenantId);
     const sections = b.sections !== undefined ? cleanSections(b.sections) : [];
     const p = await this.prisma.sitePage.create({
-      // new pages go into the website's header menu when they are published (can be switched off in Page & menu)
-      data: { title, slug, tenantId, sections, seo: cleanSeo(b.seo), showInNav: b.showInNav === undefined ? true : !!b.showInNav, navLabel: clean(b.navLabel, 40), createdBy: u.login, updatedBy: u.login },
+      // new pages (e.g. vehicle SEO landing pages) stay out of the header menu until the dealer adds them
+      // (Pages & SEO › Header menu, or "Show in the menu" on the page)
+      data: { title, slug, tenantId, sections, seo: cleanSeo(b.seo), showInNav: b.showInNav === true, navLabel: clean(b.navLabel, 40), createdBy: u.login, updatedBy: u.login },
       include: { tenant: { select: { name: true } } },
     });
     await this.audit.record('page.create', { tenantId, actor: u.login, detail: { id: p.id, slug } });

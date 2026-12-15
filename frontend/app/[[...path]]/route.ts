@@ -218,9 +218,19 @@ function navItemsAll(ctx: ThemeContext): NavItem[] {
       }
       return item.slug || item.url || item.children ? item : null;
     };
-    return ctx.menu.map((e) => entry(e, true)).filter((e): e is NavItem => !!e);
+    return dedupeNav(ctx.menu.map((e) => entry(e, true)).filter((e): e is NavItem => !!e)).map((e) => (e.children ? { ...e, children: dedupeNav(e.children) } : e));
   }
-  return (ctx.pages || []).filter((p) => p.showInNav).map((p) => ({ slug: p.slug, label: p.navLabel || p.title }));
+  return dedupeNav((ctx.pages || []).filter((p) => p.showInNav).map((p) => ({ slug: p.slug, label: p.navLabel || p.title })));
+}
+
+/** one level of the menu (top level or one dropdown) without repeats: same page / address or same text → the first stays */
+function dedupeNav(list: NavItem[]): NavItem[] {
+  const out: NavItem[] = [];
+  for (const n of list) {
+    if (out.some((o) => sameNavTarget(o, n) || (!!navLabelKey(n.label) && navLabelKey(o.label) === navLabelKey(n.label)))) continue;
+    out.push(n);
+  }
+  return out;
 }
 
 /* ---------------- SEO & URLs ---------------- */

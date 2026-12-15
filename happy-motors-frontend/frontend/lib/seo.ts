@@ -194,7 +194,8 @@ export function rewriteStaticLinks(html: string, links: SeoLinks): string {
   const alt = entries.map(([from]) => escRe(from)).sort((a, b) => b.length - a.length).join('|');
   const re = new RegExp(`(<a\\s[^>]*?href=)(["'])(?:\\.\\/|\\/)?(${alt})((?:[?#][^"']*)?)\\2`, 'gi');
   return outsideScripts(html, (part) =>
-    part.replace(re, (_m, pre: string, q: string, from: string, tail: string) => `${pre}${q}${h(map.get(from.toLowerCase()) || '/' + from)}${tail}${q}`),
+    // data-pa-href = the address before the rewrite, so the menu script (lib/custom-pages.ts) knows it is the same page
+    part.replace(re, (_m, pre: string, q: string, from: string, tail: string) => `${pre}${q}${h(map.get(from.toLowerCase()) || '/' + from)}${tail}${q} data-pa-href=${q}${h(from)}${tail}${q}`),
   );
 }
 
