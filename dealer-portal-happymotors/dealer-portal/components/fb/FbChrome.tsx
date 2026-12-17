@@ -3,9 +3,9 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { Store, Monitor, Power, LogOut, Shield, Trash2, ImageIcon, Loader2, RefreshCw, ExternalLink } from 'lucide-react';
+import { Store, Monitor, Power, LogOut, Trash2, ImageIcon, Loader2, RefreshCw, ExternalLink } from 'lucide-react';
 import { FacebookIcon, fb, fbFetch, screenshotIn, useFb } from '@/lib/facebook';
-import { Button, Card, Field, Input, Modal, cx } from '../ui';
+import { Button, Card, Modal, cx } from '../ui';
 import { useToast } from '../toast';
 import { LiveBrowser } from './LiveBrowser';
 import { FbSafetyPanel } from './FbSafety';
@@ -17,8 +17,6 @@ export function FbHeader() {
   const path = usePathname();
   const [busy, setBusy] = useState('');
   const [confirmForget, setConfirmForget] = useState(false);
-  const [proxyOpen, setProxyOpen] = useState(false);
-  const [proxy, setProxy] = useState('');
 
   const act = async (what: string, fn: () => Promise<unknown>, okText?: string) => {
     setBusy(what);
@@ -121,7 +119,6 @@ export function FbHeader() {
                 {status.text}
               </span>
               )}
-              {a?.proxy && <span className="rounded-full bg-[#F1F5F9] px-2.5 py-[3px] text-xs font-semibold text-[#475569]">Proxy {a.proxy}</span>}
             </div>
             <span className="text-[13px] text-[#526077]">
               {status.line}
@@ -178,9 +175,6 @@ export function FbHeader() {
                 {busy === 'close' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />}
               </button>
             )}
-            <button type="button" className={ICON_B} onClick={() => setProxyOpen(true)} title="Proxy" aria-label="Proxy settings">
-              <Shield className="h-4 w-4" />
-            </button>
             {(loggedIn || known) && (
               <button type="button" className={ICON_B} onClick={() => setConfirmForget(true)} title="Remove this Facebook login from the server" aria-label="Remove this Facebook login">
                 <Trash2 className="h-4 w-4" />
@@ -204,10 +198,6 @@ export function FbHeader() {
       {viewOpen && (
         <div id="fb-live-browser" className="scroll-mt-4 space-y-2">
           <LiveBrowser />
-          <p className="text-xs text-slate-500">
-            This is your Facebook, running on our server. Log in, answer Facebook&apos;s security checks (codes, &quot;Was this you?&quot;) and watch the posting here. Click on the
-            picture to use it; your keyboard types into it while it has the green border.
-          </p>
         </div>
       )}
 
@@ -240,37 +230,6 @@ export function FbHeader() {
         </p>
       </Modal>
 
-      <Modal
-        open={proxyOpen}
-        onClose={() => setProxyOpen(false)}
-        title="Proxy for this Facebook login (optional)"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setProxyOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              loading={busy === 'proxy'}
-              onClick={() => act('proxy', async () => {
-                await fb.put('proxy', { proxy });
-                setProxyOpen(false);
-              }, proxy ? 'Proxy saved. The browser starts with it next time.' : 'Proxy removed.')}
-            >
-              Save
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-3 text-sm text-slate-600">
-          <p>
-            Facebook sees the server&apos;s internet address. If Facebook keeps asking this login for security checks, use a proxy from the dealership&apos;s own area (a
-            &quot;residential&quot; proxy). Leave empty for none.
-          </p>
-          <Field label="Proxy" hint={a?.proxy ? `Now: ${a.proxy}` : 'host:port or http://user:password@host:port'}>
-            <Input value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="http://user:password@proxy.example.com:8000" />
-          </Field>
-        </div>
-      </Modal>
     </div>
   );
 }

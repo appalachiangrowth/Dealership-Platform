@@ -187,7 +187,7 @@ export default function DesignPage() {
         <div className="border-b border-slate-100 px-5 pb-4 pt-5">
           <div className="text-xs font-bold uppercase tracking-wider text-blue-700">Set up your website · Step 2 of 3</div>
           <h1 className="mt-1 font-heading text-xl font-extrabold text-slate-900">Design & colors</h1>
-          <p className="mt-1 text-sm text-slate-500">Choose how your website looks. Your text, vehicles, and business details carry over to any design.</p>
+          <p className="mt-1 text-sm text-slate-500">Customize your website&apos;s design and colors.</p>
           {/* Theme & colors | Add Pages | Build Your Own Theme */}
           <DesignSubNav className="mt-3" />
         </div>

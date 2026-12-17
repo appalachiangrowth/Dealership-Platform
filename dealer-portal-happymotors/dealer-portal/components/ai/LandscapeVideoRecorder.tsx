@@ -20,9 +20,9 @@ export type RecordingMeta = { sidewaysLocked: boolean };
 
 /** what the pre-recording guide explains, in order */
 const GUIDE_STEPS: { icon: string; title: string; text: string }[] = [
-  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the entire vehicle in view throughout the recording, ensuring it stays within the camera frame.' },
+  { icon: '📱', title: 'Hold your phone sideways (landscape)', text: 'Keep the entire vehicle in view throughout the recording, ensuring it stays within the camera frame. Film each area for 1–2 seconds and move the camera smoothly.' },
   { icon: '🚶', title: 'Walk slowly around the entire vehicle.', text: 'Front → Front Right → Right Side → Rear Right → Rear → Rear Left → Left Side → Front Left → Wheel.' },
-  { icon: '🚪', title: 'Film the Interior, Trunk, and Engine Bay', text: 'Dashboard & Cluster → Front Seats → Rear Seats (from the rear door) → Trunk → Engine Bay.\nFilm each area for 1–2 seconds and move the camera smoothly.' },
+  { icon: '🚪', title: 'Film the Interior, Trunk, and Engine Bay', text: 'Dashboard & Cluster → Front Seats → Rear Seats (from the rear door) → Trunk → Engine Bay.' },
   { icon: '📸', title: 'Tap “Capture Photo” Anytime', text: 'While recording, capture clear photos of the vehicle’s corners, interior, wheels, odometer, and VIN. These photos are automatically added to the photos captured from your video.' },
 ];
 
@@ -662,7 +662,9 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
               </span>
               <h2 style={{ margin: 0, fontSize: 20, color: '#0F172A' }}>Info</h2>
               <p style={{ margin: '6px 0 0', fontSize: 13.5, lineHeight: 1.5, color: '#334155' }}>
-                When standing in front of the vehicle and facing it:
+                <strong style={{ color: '#0F172A' }}>Note</strong>
+                <br />
+                When facing the front of the vehicle:
                 <br />
                 Your left = Vehicle&apos;s right.
                 <br />

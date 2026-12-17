@@ -476,7 +476,7 @@ function SupportCard({ data, loading }: { data: Data | null; loading: boolean })
             </a>
           </>
         )}
-        {data && !support?.email && !support?.phone && <p className="rounded-xl bg-white/10 px-3 py-2.5 text-xs text-slate-300">Send a request with the form — the team replies here.</p>}
+        {data && !support?.email && !support?.phone && <p className="rounded-xl bg-white/10 px-3 py-2.5 text-xs text-slate-300">Share your vision above, and let&apos;s bring it to life with our creativity!</p>}
         {!data && loading && <Spinner className="h-4 w-4" />}
       </div>
     </div>
