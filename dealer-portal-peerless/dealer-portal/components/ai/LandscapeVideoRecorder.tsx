@@ -120,28 +120,39 @@ function RotationLockCard({ dark, onCheck, onForce }: { dark?: boolean; onCheck:
   return (
     <div
       ref={ref}
-      role="alert"
+      role="status"
       style={{
-        background: dark ? 'rgba(254, 243, 199, 0.97)' : '#FEF3C7',
-        border: '1.5px solid #F59E0B',
-        color: '#78350F',
+        background: dark ? 'rgba(239, 246, 255, 0.97)' : '#EFF6FF',
+        border: '1px solid #BFDBFE',
+        color: '#1E3A5F',
         borderRadius: 14,
         padding: '14px 16px',
         display: 'flex',
         flexDirection: 'column',
-        gap: 10,
+        gap: 12,
         maxWidth: 520,
         width: '100%',
-        boxShadow: dark ? '0 12px 30px rgba(0,0,0,0.45)' : undefined,
+        boxShadow: dark ? '0 12px 30px rgba(0,0,0,0.35)' : '0 1px 2px rgba(15,23,42,0.05)',
         pointerEvents: 'auto',
       }}
     >
-      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-        <span aria-hidden style={{ fontSize: 22, lineHeight: 1 }}>🔒</span>
+      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+        {/* a phone turning sideways */}
+        <span
+          aria-hidden
+          style={{ flex: 'none', width: 38, height: 38, borderRadius: 10, background: '#DBEAFE', color: '#2563EB', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="10" width="14" height="10" rx="2" />
+            <path d="M14.5 15h.01" />
+            <path d="M9 3h2a6 6 0 0 1 6 6v1" />
+            <path d="m19 7-2 3-2-3" />
+          </svg>
+        </span>
         <div>
-          <div style={{ fontWeight: 800, fontSize: 15 }}>Screen Rotation Is Locked on Your Phone</div>
-          <div style={{ fontSize: 13.5, lineHeight: 1.45, marginTop: 3 }}>
-            Open Control Center (iPhone) or Quick Settings (Android) and turn off Portrait Orientation Lock. Then hold your phone sideways.
+          <div style={{ fontWeight: 700, fontSize: 15, color: '#0F172A' }}>Rotate your phone sideways</div>
+          <div style={{ fontSize: 13.5, lineHeight: 1.45, marginTop: 3, color: '#334155' }}>
+            Turn your phone to landscape mode to start recording. If it stays upright, turn off Portrait Lock in your quick settings.
           </div>
         </div>
       </div>
@@ -149,14 +160,14 @@ function RotationLockCard({ dark, onCheck, onForce }: { dark?: boolean; onCheck:
         <button
           type="button"
           onClick={onCheck}
-          style={{ flex: '1 1 160px', minHeight: 42, border: 0, borderRadius: 10, background: '#92400E', color: '#fff', fontWeight: 700, fontSize: 14, cursor: 'pointer' }}
+          style={{ flex: '1 1 160px', minHeight: 42, border: 0, borderRadius: 10, background: '#2563EB', color: '#fff', fontWeight: 600, fontSize: 14, cursor: 'pointer' }}
         >
           ↻ Check Again / Refresh View
         </button>
         <button
           type="button"
           onClick={onForce}
-          style={{ flex: '1 1 200px', minHeight: 42, borderRadius: 10, border: '1.5px solid #B45309', background: 'transparent', color: '#78350F', fontWeight: 700, fontSize: 13.5, cursor: 'pointer' }}
+          style={{ flex: '1 1 200px', minHeight: 42, padding: '8px 12px', borderRadius: 10, border: '1px solid #BFDBFE', background: '#FFFFFF', color: '#1E40AF', fontWeight: 600, fontSize: 13.5, lineHeight: 1.35, cursor: 'pointer' }}
         >
           Can&apos;t unlock rotation? Record anyway (the video will automatically rotate 90°).
         </button>
@@ -814,7 +825,7 @@ export function LandscapeVideoRecorder({ open, onClose, onVideoReady }: Props) {
                   handleNativeFile(f);
                 }}
               />
-              {stage === 'fallback' ? '📱 Open Phone Camera App (Landscape)' : 'Use Phone Camera App instead'}
+              {stage === 'fallback' ? '📱 Open Phone Camera App (Landscape)' : 'Use Phone Camera Instead'}
             </label>
           </div>
         </div>
