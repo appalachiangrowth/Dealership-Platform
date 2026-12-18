@@ -269,7 +269,29 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts);
   // the dealership is the one this site is pinned to (NEXT_PUBLIC_TENANT, lib/backend.ts) / resolved from the host
   const out = await finishPage(html, ctx, theme, host, origin, o);
-  return injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
+  // the Google tag goes on last, so it sits immediately after <head> (before every other script)
+  return injectGoogleTag(injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle })))));
+}
+
+/**
+ * Google tag (Google Tag Manager container GTM-W63TMMSC) for peerlessautosales1.com — this storefront only, not the
+ * other dealer storefronts. Placed immediately after the opening <head> of every public page, as Google asks; the
+ * portal previews skip finishHtml, so they are not counted. A page that has the tag already is left as it is.
+ */
+const GOOGLE_TAG_ID = 'GTM-W63TMMSC';
+const GOOGLE_TAG = `<script async src="https://www.googletagmanager.com/gtm.js?id=${GOOGLE_TAG_ID}"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+</script>`;
+function injectGoogleTag(html: string): string {
+  if (html.includes(GOOGLE_TAG_ID)) return html;
+  const head = /<head(?:\s[^>]*)?>/i;
+  if (head.test(html)) return html.replace(head, (m) => `${m}\n${GOOGLE_TAG}`);
+  const root = /<html(?:\s[^>]*)?>/i;
+  if (root.test(html)) return html.replace(root, (m) => `${m}\n<head>${GOOGLE_TAG}</head>`);
+  return GOOGLE_TAG + html;
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
