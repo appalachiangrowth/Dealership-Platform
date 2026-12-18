@@ -2,6 +2,7 @@ import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@n
 import { ActivityService, type PeopleQuery, type RangeQuery, type TrackInput } from './activity.service.js';
 import { ClientIp, CurrentUser, DealerScope, Perms, PlatformOnly, Public, TenantId, RequirePlatformPermission } from '../common/decorators.js';
 import { scopeOf } from '../common/dealer-scope.js';
+import { cleanIp } from './activity.geo.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /** first value of a header that may be URL-encoded (Vercel) */
@@ -17,7 +18,11 @@ const hv = (v?: string) => {
 /**
  * Storefront tracker (frontend app/api/track → here). The dealership comes from the website host (?host= /
  * X-Site-Host, like every /public endpoint) or the dealer slug in the body; unknown sites are ignored.
- * City / region / country only come from headers a proxy already added (Cloudflare, Vercel, Nginx GeoIP2) — nothing is looked up.
+ * Visitor IP: X-Visitor-IP from the storefront (its own pick: CF-Connecting-IP → first public X-Forwarded-For →
+ * X-Real-IP; "none" = no usable address, so this request's own address — the storefront server — is never used);
+ * older storefronts without it: the first public X-Forwarded-For address.
+ * Area: the edge proxy's headers first (Cloudflare / Vercel / Nginx GeoIP2, X-Visitor-Geo-Source says which), else
+ * the offline database (activity.geo.ts). Nothing is sent to another service.
  */
 @Controller('public')
 @Public()
@@ -34,7 +39,8 @@ export class ActivityPublicController {
   ) {
     return this.activity.track(b || {}, {
       host: host || h['x-site-host'] || '',
-      ip,
+      ip: h['x-visitor-ip'] !== undefined ? (h['x-visitor-ip'] === 'none' ? '' : cleanIp(h['x-visitor-ip'])) : ip,
+      geoSource: h['x-visitor-geo-source'] || (h['cf-ipcountry'] || h['cf-ipcity'] ? 'cf-header' : h['x-vercel-ip-country'] ? 'vercel-header' : h['x-geoip-country'] ? 'nginx-geoip' : ''),
       userAgent: h['x-visitor-user-agent'] || h['user-agent'] || '',
       city: hv(h['x-visitor-city'] || h['cf-ipcity'] || h['x-vercel-ip-city'] || h['x-geoip-city']),
       region: hv(h['x-visitor-region'] || h['cf-region'] || h['x-vercel-ip-country-region'] || h['x-geoip-region']),

@@ -8,7 +8,7 @@ import {
   type ActivityRow, type ActivitySummary, type DayRange,
 } from './activity.util.js';
 import { scopeSql, scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
-import { lookupArea } from './activity.geo.js';
+import { countGeoSource, lookupArea, type GeoSource } from './activity.geo.js';
 
 /** one event as the storefront tracker sends it */
 export interface TrackEventInput {
@@ -41,7 +41,11 @@ export interface TrackMeta {
   region: string;
   /** ISO 3166 alpha-2 from CF-IPCountry / X-Vercel-IP-Country / GeoIP2 (empty = unknown) */
   country?: string;
+  /** which edge proxy sent city / region / country: cf-header | vercel-header | nginx-geoip ('' = none) */
+  geoSource?: string;
 }
+
+const EDGE_SOURCES = new Set<GeoSource>(['cf-header', 'vercel-header', 'nginx-geoip']);
 
 const MAX_EVENTS = 50;
 const HOST_TTL = 60_000;
@@ -168,7 +172,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     if (!visitorId) return { ok: true, stored: 0 };
     const ua = clean(m.userAgent, 400);
     if (isBot(ua)) return { ok: true, stored: 0 };
-    if (!rateLimit(`track|ip|${m.ip}`, 300, 60) || !rateLimit(`track|v|${visitorId}`, 120, 60)) {
+    // no usable visitor IP: limited per visitor only (one shared "no IP" bucket would block real visitors together)
+    if ((m.ip && !rateLimit(`track|ip|${m.ip}`, 300, 60)) || !rateLimit(`track|v|${visitorId}`, 120, 60)) {
       throw new HttpException('Too many events', HttpStatus.TOO_MANY_REQUESTS);
     }
     const tenantId = await this.tenantFor(clean(m.host, 253), clean(b.dealerSlug, 40).toLowerCase());
@@ -208,20 +213,27 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     // a visitor who already sent an inquiry: new activity belongs to that lead straight away
     const lead = await this.prisma.lead.findFirst({ where: { tenantId, visitorId }, orderBy: { createdAt: 'desc' }, select: { id: true } });
     const device = deviceOf(ua);
-    // area: the proxy's headers first (Cloudflare / Vercel / GeoIP2), else the offline IP lookup (the IP is not stored)
+    // area: the edge proxy's headers first (Cloudflare / Vercel / GeoIP2), else the offline IP lookup (the IP is not
+    // stored). Nothing found = unknown (null), never a default country or city.
     let city = clean(m.city, 80) || null;
     let region = clean(m.region, 80) || null;
     let headerCountry = cleanCountry(m.country);
+    let source: GeoSource = headerCountry || city ? (EDGE_SOURCES.has(m.geoSource as GeoSource) ? (m.geoSource as GeoSource) : 'cf-header') : 'none';
+    let cityUncertain = false;
     if (!city || !headerCountry) {
       const g = lookupArea(m.ip);
+      // the database only fills in what the proxy left empty, and only when both agree on the country
       if (g && (!headerCountry || headerCountry === g.country)) {
+        if (!headerCountry) source = 'local-db';
         headerCountry ||= g.country;
         if (!city) {
           city = clean(g.city, 80) || null;
           region = region || clean(g.region, 80) || null;
+          cityUncertain = !!g.cityUncertain;
         }
       }
     }
+    countGeoSource(source, cityUncertain);
     const country = headerCountry;
     const [withDetail, withCountry] = await Promise.all([events.some((e) => e.detail) ? this.hasDetail() : false, country ? this.hasColumn('country') : false]);
     // the moment of each event: the browser's time (batches arrive every ~9 s), never in the future or over 2 hours

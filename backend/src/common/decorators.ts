@@ -2,6 +2,7 @@ import { createParamDecorator, ExecutionContext, SetMetadata } from '@nestjs/com
 import type { Permission } from './permissions.js';
 import type { PlatformPermission } from './platform-permissions.js';
 import type { AuthUser, AuthedRequest } from './auth.types.js';
+import { cleanIp, isVisitorIp } from '../activity/activity.geo.js';
 
 export const IS_PUBLIC = 'isPublic';
 export const PERMS = 'perms';
@@ -67,9 +68,15 @@ export const TenantId = createParamDecorator((_d: unknown, ctx: ExecutionContext
   return req.tenantId!;
 });
 
+/**
+ * The caller's real IP behind Cloudflare / Nginx: CF-Connecting-IP → the first public address in X-Forwarded-For →
+ * X-Real-IP → the connection's own address (private / loopback addresses and this server's own are skipped while a
+ * public one is available).
+ */
 export const ClientIp = createParamDecorator((_d: unknown, ctx: ExecutionContext): string => {
   const req = ctx.switchToHttp().getRequest<AuthedRequest & { socket?: { remoteAddress?: string } }>();
-  const fwd = req.headers['x-forwarded-for'];
-  const first = Array.isArray(fwd) ? fwd[0] : fwd;
-  return (first?.split(',')[0].trim() || req.ip || req.socket?.remoteAddress || '').slice(0, 64);
+  const one = (v: string | string[] | undefined) => (Array.isArray(v) ? v.join(',') : v || '');
+  const candidates = [one(req.headers['cf-connecting-ip']), ...one(req.headers['x-forwarded-for']).split(','), one(req.headers['x-real-ip'])].map(cleanIp).filter(Boolean);
+  const pick = candidates.find(isVisitorIp) || cleanIp(req.ip) || cleanIp(req.socket?.remoteAddress) || candidates[0] || '';
+  return pick.slice(0, 64);
 });
