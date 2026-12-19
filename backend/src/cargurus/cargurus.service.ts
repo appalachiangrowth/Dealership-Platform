@@ -28,7 +28,8 @@ export function issuesOf(r: cg.CgRecord): CgIssue[] {
   return out;
 }
 
-const csvCell = (v: string) => (/[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+/** every cell of a CarGurus CSV on one line, quoted when needed (cg.csvCell — the shared CarGurus rule) */
+const csvCell = cg.csvCell;
 const keyOf = (vin: string, stock: string) => {
   const v = String(vin || '').toUpperCase().replace(/[\s-]+/g, '');
   if (v) return 'vin:' + v;
@@ -697,7 +698,9 @@ export class CargurusService implements OnModuleInit, OnModuleDestroy {
     if (!sub?.feedCsv) return null;
     // feeds approved before these changes: original prices + clean descriptions on the way out (fixLiveCsv)
     const csv = await this.upgradeFeed(tenantId, sub.feedCsv);
-    return csv ? this.fixLiveCsv(csv, (sub.records || []) as unknown as cg.CgRecord[], await this.meta(tenantId)) : csv;
+    // every vehicle on ONE line (no line breaks inside descriptions — CarGurus' parser rejects them); this is the
+    // file of every upload (manual, Re-send, daily job, inventory change), the private CSV link and the dry run
+    return csv ? cg.oneLineCsv(this.fixLiveCsv(csv, (sub.records || []) as unknown as cg.CgRecord[], await this.meta(tenantId))) : csv;
   }
 
   /**
@@ -797,7 +800,7 @@ export class CargurusService implements OnModuleInit, OnModuleDestroy {
       if (ks && !current.has(ks)) current.set(ks, p);
     }
     const upgraded = (await this.upgradeFeed(tenantId, sub.feedCsv)) || sub.feedCsv;
-    const csv = this.fixLiveCsv(upgraded, (sub.records || []) as unknown as cg.CgRecord[], await this.meta(tenantId), current);
+    const csv = cg.oneLineCsv(this.fixLiveCsv(upgraded, (sub.records || []) as unknown as cg.CgRecord[], await this.meta(tenantId), current));
     const changed = csv !== sub.feedCsv;
     if (changed) {
       await this.prisma.cargurusSubmission.update({ where: { id: sub.id }, data: { feedCsv: csv } });
@@ -858,6 +861,13 @@ export class CargurusService implements OnModuleInit, OnModuleDestroy {
     const live = await this.liveSub(tenantId);
     const csv = await this.liveFeed(tenantId);
     if (!live || !csv) return { sent: false, status: 'no_feed', reason: 'No approved feed yet', at: new Date().toISOString(), trigger };
+    // last line of defence before the file leaves: refuse to send a file with a vehicle spanning several lines
+    const lines = cg.lineCheck(csv);
+    if (!lines.ok) {
+      const r = { sent: false, status: 'failed', stage: 'validate', reason: `Feed not sent: ${lines.multiLine.length} vehicle(s) span several lines (${lines.lines} lines for ${lines.vehicles} vehicles + header)`, rows: lines.vehicles, at: new Date().toISOString(), trigger };
+      await this.log2(tenantId, 'dispatch.failed', r);
+      return r;
+    }
     const { s, target, configured, missing } = await this.transport(tenantId);
     const rows = Math.max(0, cg.parse(csv)[1].length);
     const bytes = Buffer.byteLength(csv, 'utf8');

@@ -257,6 +257,12 @@ export function validateFeedPayload(text: string) {
   const col = (name: string) => header.indexOf(name);
   const width = header.length;
   add('width', `Every row has ${width} columns (nothing shifted by commas, quotes or line breaks)`, data.map((r, i) => (r.length !== width ? `row ${i + 2}: ${r.length} columns` : '')).filter(Boolean));
+  // CarGurus needs every vehicle on one physical line — no line breaks even inside quoted descriptions
+  const lc = lineCheck(raw);
+  add('oneLine', 'Every vehicle is on one line (no line breaks inside any value)', [
+    ...lc.multiLine.map((x) => `${x} has a line break`),
+    ...(lc.lines !== lc.expectedLines ? [`${lc.lines} lines for ${lc.vehicles} vehicles + header (expected ${lc.expectedLines})`] : []),
+  ]);
   const at = (r: string[], name: string) => (col(name) > -1 ? String(r[col(name)] ?? '') : '');
   const vins = new Map<string, number>();
   const dupVin: string[] = [];
@@ -627,8 +633,54 @@ export function exportValues(r: CgRecord, m: DealerMeta): string[] {
   return COLUMNS.map((_, i) => out[i] ?? '');
 }
 
-function csvCell(v: string) {
-  return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+/**
+ * One CarGurus CSV value on ONE physical line: every line break (\r\n, \r, \n, and the Unicode line / paragraph
+ * separators) becomes a single space, runs of spaces / tabs collapse to one space, and the ends are trimmed.
+ * CarGurus' parser needs each vehicle on a single continuous line, even inside quotes (their report, Dec 2026).
+ * Only the CarGurus files use this — the descriptions in the database and on the website keep their line breaks.
+ */
+export function oneLineText(v: unknown): string {
+  return String(v ?? '')
+    .replace(/\r\n|\r|\n|\u2028|\u2029|\u0085/g, ' ')
+    .replace(/[ \t\f\v\u00a0]+/g, ' ')
+    .trim();
+}
+
+/** one CarGurus CSV cell: one line (oneLineText), quoted when it has a comma or a quote (quotes doubled, RFC 4180) */
+export function csvCell(v: unknown): string {
+  const t = oneLineText(v);
+  return /[",]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+}
+
+/**
+ * Any CarGurus CSV text rewritten so every record is on ONE physical line: read (quotes and line breaks inside
+ * quotes understood), every cell made one line, written back with "\n" between records and a final "\n".
+ * Used on every file that leaves the platform for CarGurus (SFTP / FTP upload, private CSV link, dry run), so feeds
+ * approved before this rule are cleaned on the way out too. Idempotent; the header and column order are untouched.
+ */
+export function oneLineCsv(text: string | null | undefined): string {
+  const t = String(text ?? '');
+  if (!t.trim()) return t;
+  const rows = parseDelimited(t.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'), ',').filter((r) => r.some((c) => c !== ''));
+  return rows.map((r) => r.map(csvCell).join(',')).join('\n') + '\n';
+}
+
+/**
+ * The single-line check of a CarGurus file: physical lines vs records (header + one line per vehicle) and the
+ * records that still span several lines. ok = every vehicle on exactly one line.
+ */
+export function lineCheck(text: string | null | undefined) {
+  const raw = String(text ?? '');
+  const lines = raw.split('\n').filter((x, i, a) => !(i === a.length - 1 && x === '')).length;
+  const rows = parseDelimited(raw.replace(/\r\n?/g, '\n'), ',').filter((r) => r.some((c) => c !== ''));
+  const vehicles = Math.max(0, rows.length - 1);
+  const multi: string[] = [];
+  const iv = (rows[0] || []).indexOf('VIN');
+  rows.slice(1).forEach((r, i) => {
+    if (r.some((c) => /[\r\n\u2028\u2029\u0085]/.test(c))) multi.push(`row ${i + 2}${iv > -1 && r[iv] ? ` (VIN ${r[iv]})` : ''}`);
+  });
+  const carriageReturns = (raw.match(/\r/g) || []).length;
+  return { lines, vehicles, expectedLines: vehicles + 1, multiLine: multi, carriageReturns, ok: lines === vehicles + 1 && !multi.length && !carriageReturns };
 }
 
 /**
