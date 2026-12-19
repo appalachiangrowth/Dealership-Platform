@@ -39,14 +39,8 @@ export const cleanVisitorId = (v: unknown): string => {
   return VISITOR_ID.test(s) ? s : '';
 };
 
-/**
- * crawlers, uptime checkers, link previews, scripts and automated browsers. Bots almost always say so ("…bot/2.1",
- * "+https://…" info link); real browsers always start with "Mozilla/". Kept narrow enough not to catch in-app browsers
- * (Facebook, LinkedIn, Pinterest …) or phones named like a bot (Cubot).
- */
-const BOT =
-  /bot\/|bot;|\bbot\b|\+https?:|crawl|spider|slurp|scrap|facebookexternalhit|meta-externalagent|headless|phantom|selenium|webdriver|puppeteer|playwright|lighthouse|pagespeed|gtmetrix|pingdom|uptime|statuscake|site24x7|datadog|newrelic|validator|scanner|curl\/|wget|python|httpx|aiohttp|axios|node-fetch|undici|okhttp|go-http|java\/|libwww|httpclient|postman|insomnia|semrush|ahrefs|mj12|petalbot|bytespider|bingpreview|google-inspectiontool|googleother|google-read-aloud|gptbot|chatgpt-user|claudebot|ccbot|perplexity|amazonbot|applebot|duckduckbot|skypeuripreview|embedly|zgrab|masscan|nmap|nuclei|censys|shodan|expanse/i;
-export const isBot = (ua: string) => !ua || ua.length < 20 || !/^Mozilla\//.test(ua) || BOT.test(ua);
+const BOT = /bot|crawl|spider|slurp|facebookexternalhit|preview|headless|lighthouse|pingdom|uptime|monitor|curl|wget|python-requests|axios|go-http/i;
+export const isBot = (ua: string) => !ua || BOT.test(ua);
 
 /** mobile | desktop (tablets count as mobile) */
 export const deviceOf = (ua: string): 'mobile' | 'desktop' => (/Mobi|Android|iPhone|iPad|iPod|Tablet|Silk|Kindle|Opera Mini/i.test(ua) ? 'mobile' : 'desktop');

@@ -38,8 +38,6 @@ const js = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/>
 
 const RUNTIME = `(function(C){
 try{if(window.top!==window.self)return}catch(e){return}
-/* automated browsers (WebDriver: Selenium / Puppeteer / Playwright, headless Chrome, PhantomJS) are not visitors */
-try{if(navigator.webdriver||/HeadlessChrome|PhantomJS|Electron\\/|Lighthouse/i.test(navigator.userAgent||""))return}catch(e){}
 if(window.__paTrk)return;window.__paTrk=1;
 var K="pa_vid",RX=/^[A-Za-z0-9_-]{8,80}$/,vid="";
 function rc(n){var m=document.cookie.match(new RegExp("(?:^|; )"+n+"=([^;]*)"));return m?decodeURIComponent(m[1]):""}

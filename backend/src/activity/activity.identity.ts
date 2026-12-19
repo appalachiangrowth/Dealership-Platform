@@ -16,7 +16,7 @@
  * A dealership-limited Platform Admin login only ever sees leads of its own dealerships.
  */
 import { createHmac } from 'node:crypto';
-import { cleanIp, isVisitorIp } from './activity.geo.js';
+import { cleanIp, isPrivateIp } from './activity.geo.js';
 
 const DEVICE_MAX_VISITORS = Math.max(2, Number(process.env.VISITOR_DEVICE_MAX_VISITORS) || 4);
 export const DEVICE_WINDOW_DAYS = Math.max(7, Number(process.env.VISITOR_DEVICE_WINDOW_DAYS) || 90);
@@ -32,7 +32,7 @@ export function deviceKeyOf(ipRaw: string, userAgent: string): string | null {
   const ip = cleanIp(ipRaw);
   const s = secret();
   const ua = String(userAgent || '').trim();
-  if (!s || !ua || !ip || !isVisitorIp(ip)) return null;
+  if (!s || !ua || !ip || isPrivateIp(ip)) return null;
   const net = ip.includes(':') ? ip.split(':').slice(0, 4).join(':') : ip;
   return createHmac('sha256', s).update(`${net}|${ua}`).digest('hex').slice(0, 40);
 }
