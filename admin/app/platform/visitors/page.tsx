@@ -26,7 +26,7 @@ import {
 import { useApi } from '@/lib/useApi';
 import { api } from '@/lib/api';
 import { Card, Empty, ErrorBox, Loading, PageHeader, Select, Spinner, cx } from '@/components/ui';
-import { AreaTag, CountryTag, Kpi, PeriodPicker, VehicleThumb } from '@/components/VisitorBits';
+import { AreaTag, CountryTag, Kpi, PeriodPicker, VehicleThumb, LeadByTags, identityName } from '@/components/VisitorBits';
 import { ago, dateTime, money, num } from '@/lib/format';
 import {
   DEFAULT_PERIOD, EVENT_FILTERS, LEAD_FILTERS, areaLabel, areaValue, areaValueLabel, countryName, duration, filtersHref, periodDates, periodLabel,
@@ -491,7 +491,9 @@ function VisitorModal({ v, live, onClose, showDealer }: { v: any; live: boolean;
     return newestFirst ? out.reverse() : out;
   }, [events, tab, find, newestFirst]);
 
-  const name = data?.lead ? data.lead.name || data.lead.phone || data.lead.email || 'Lead' : v.lead ? v.lead.name || v.lead.phone || v.lead.email || 'Lead' : `Visitor #${shortVisitor(v.visitorId)}`;
+  const ident = data?.identity || v.identity || null;
+  const known = !!(data?.lead || v.lead || ident);
+  const name = identityName(data?.lead, null) || identityName(v.lead, ident) || `Visitor #${shortVisitor(v.visitorId)}`;
   const s = data?.summary;
   const p = data?.profile || {};
   const shownCount = visits.reduce((a, x) => a + x.list.length, 0);
@@ -504,13 +506,14 @@ function VisitorModal({ v, live, onClose, showDealer }: { v: any; live: boolean;
       <div className="relative flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-slate-900/10">
         {/* header */}
         <div className="flex items-start gap-3 border-b border-slate-200 bg-gradient-to-r from-blue-50 via-white to-indigo-50 px-5 py-4">
-          <span className={cx('flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-base font-bold', v.linked || data?.lead ? 'bg-gradient-to-br from-violet-500 to-indigo-500 text-white' : 'bg-blue-100 text-blue-600')}>
-            {data?.lead || v.lead ? (String(name)[0] || '?').toUpperCase() : <Users className="h-5 w-5" />}
+          <span className={cx('flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-base font-bold', v.linked || known ? 'bg-gradient-to-br from-violet-500 to-indigo-500 text-white' : 'bg-blue-100 text-blue-600')}>
+            {known ? (String(name)[0] || '?').toUpperCase() : <Users className="h-5 w-5" />}
           </span>
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="truncate text-lg font-bold text-slate-900">{name}</h2>
               {(v.linked || data?.lead) && <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700 ring-1 ring-inset ring-violet-600/20">Lead</span>}
+              <LeadByTags identity={ident} size="md" />
               {v.highIntent && (
                 <span className="inline-flex items-center gap-0.5 rounded-full bg-gradient-to-r from-amber-400 to-orange-500 px-2 py-0.5 text-[10px] font-bold uppercase text-white">
                   <Flame className="h-3 w-3" /> High intent
@@ -546,14 +549,23 @@ function VisitorModal({ v, live, onClose, showDealer }: { v: any; live: boolean;
             <div className="grid gap-6 p-5 lg:grid-cols-[300px_minmax(0,1fr)]">
               {/* summary */}
               <aside className="space-y-4 lg:sticky lg:top-0 lg:self-start">
-                {data.lead && (
-                  <div className="rounded-xl bg-violet-50/60 p-3 ring-1 ring-violet-200">
-                    <div className="text-[11px] font-bold uppercase tracking-wide text-violet-700">Lead</div>
-                    <div className="font-semibold text-slate-900">{data.lead.name || 'No name'}</div>
-                    {data.lead.phone && <a href={`tel:${data.lead.phone}`} className="block text-sm text-blue-700 hover:underline">{data.lead.phone}</a>}
-                    {data.lead.email && <a href={`mailto:${data.lead.email}`} className="block truncate text-sm text-blue-700 hover:underline">{data.lead.email}</a>}
-                  </div>
-                )}
+                {(data.lead || ident) && (() => {
+                  const who = data.lead || ident!;
+                  return (
+                    <div className="rounded-xl bg-violet-50/60 p-3 ring-1 ring-violet-200">
+                      <div className="text-[11px] font-bold uppercase tracking-wide text-violet-700">{data.lead ? 'Lead' : 'Recognized visitor'}</div>
+                      <div className="font-semibold text-slate-900">{who.name || 'No name'}</div>
+                      {who.phone && <a href={`tel:${who.phone}`} className="block text-sm text-blue-700 hover:underline">{who.phone}</a>}
+                      {who.email && <a href={`mailto:${who.email}`} className="block truncate text-sm text-blue-700 hover:underline">{who.email}</a>}
+                      <LeadByTags identity={ident} className="mt-2" />
+                      {!data.lead && ident && (
+                        <div className="mt-1.5 text-[11px] leading-snug text-slate-500">
+                          {ident.via === 'device' ? 'Same device and network as an inquiry on another dealer\'s site.' : 'Same contact details as an inquiry at another dealership.'} No inquiry on this site yet.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div className="grid grid-cols-2 gap-2">
                   {([
                     ['Visits', num(s.sessions), 'text-indigo-700'],
@@ -697,7 +709,8 @@ function ActionChip({ icon: Icon, n, label, tone }: { icon: React.ElementType; n
 }
 
 function VisitorRow({ v, open, onOpen, showDealer, fresh }: { v: any; open: boolean; onOpen: () => void; showDealer: boolean; fresh: boolean }) {
-  const name = v.lead ? v.lead.name || v.lead.phone || v.lead.email || 'Lead' : `Visitor #${shortVisitor(v.visitorId)}`;
+  const name = identityName(v.lead, v.identity) || `Visitor #${shortVisitor(v.visitorId)}`;
+  const known = !!(v.lead || v.identity);
   const Device = v.device === 'desktop' ? Monitor : Smartphone;
   const more = Math.max(0, v.vehiclesViewed - v.vehicles.slice(0, 2).length);
   return (
@@ -705,13 +718,14 @@ function VisitorRow({ v, open, onOpen, showDealer, fresh }: { v: any; open: bool
       <button type="button" onClick={onOpen} aria-haspopup="dialog" title="Open this visitor's full activity" className="grid w-full grid-cols-1 items-center gap-3 px-5 py-3.5 text-left md:grid-cols-[minmax(0,1.25fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_110px]">
         {/* who + where */}
         <div className="flex min-w-0 items-center gap-3">
-          <span className={cx('flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-bold', v.linked ? 'bg-gradient-to-br from-violet-500 to-indigo-500 text-white' : v.repeat ? 'bg-indigo-100 text-indigo-600' : 'bg-blue-50 text-blue-500')}>
-            {v.lead ? (name[0] || '?').toUpperCase() : <Users className="h-4 w-4" />}
+          <span className={cx('flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-bold', v.linked || known ? 'bg-gradient-to-br from-violet-500 to-indigo-500 text-white' : v.repeat ? 'bg-indigo-100 text-indigo-600' : 'bg-blue-50 text-blue-500')}>
+            {known ? (name[0] || '?').toUpperCase() : <Users className="h-4 w-4" />}
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className={cx('truncate text-sm font-semibold', v.linked ? 'text-violet-900' : 'text-slate-900')}>{name}</span>
+              <span className={cx('truncate text-sm font-semibold', v.linked || known ? 'text-violet-900' : 'text-slate-900')}>{name}</span>
               {v.linked && <span className="rounded-full bg-violet-100 px-1.5 py-px text-[10px] font-bold uppercase text-violet-700 ring-1 ring-inset ring-violet-600/20">Lead</span>}
+              <LeadByTags identity={v.identity} />
               {v.repeat ? (
                 <span className="inline-flex items-center gap-0.5 rounded-full bg-indigo-50 px-1.5 py-px text-[10px] font-bold uppercase text-indigo-700 ring-1 ring-inset ring-indigo-600/20" title={`${v.sessions} visits in total`}>
                   <Repeat className="h-2.5 w-2.5" /> {v.sessions} visits

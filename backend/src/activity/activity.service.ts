@@ -9,6 +9,7 @@ import {
 } from './activity.util.js';
 import { scopeSql, scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 import { countGeoSource, lookupArea, type GeoSource } from './activity.geo.js';
+import { DEVICE_WINDOW_DAYS, deviceKeyOf, deviceMaxVisitors, emailKey, phoneKey, type PlatformIdentity } from './activity.identity.js';
 
 /** one event as the storefront tracker sends it */
 export interface TrackEventInput {
@@ -130,7 +131,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private hasColumn(name: 'detail' | 'country'): Promise<boolean> {
+  private hasColumn(name: 'detail' | 'country' | 'deviceKey'): Promise<boolean> {
     const c = this.cols.get(name);
     if (c && Date.now() - c.at < 5 * 60_000) return c.ok;
     const ok = this.prisma
@@ -235,7 +236,13 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     }
     countGeoSource(source, cityUncertain);
     const country = headerCountry;
-    const [withDetail, withCountry] = await Promise.all([events.some((e) => e.detail) ? this.hasDetail() : false, country ? this.hasColumn('country') : false]);
+    // platform-wide recognition (Platform Admin only): a keyed hash of address + browser, never the address itself
+    const deviceKey = deviceKeyOf(m.ip, ua);
+    const [withDetail, withCountry, withDevice] = await Promise.all([
+      events.some((e) => e.detail) ? this.hasDetail() : false,
+      country ? this.hasColumn('country') : false,
+      deviceKey ? this.hasColumn('deviceKey') : false,
+    ]);
     // the moment of each event: the browser's time (batches arrive every ~9 s), never in the future or over 2 hours
     // back (a wrong phone clock); without it the arrival time + 1 ms per event, so the order is always kept
     const now = Date.now();
@@ -250,6 +257,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
         city, region, userAgent: ua || null, deviceType: device,
         ...(withDetail && e.detail ? { detail: e.detail } : {}),
         ...(withCountry ? { country } : {}),
+        ...(withDevice ? { deviceKey } : {}),
       };
     });
     await this.prisma.visitorActivity.createMany({ data });
@@ -321,6 +329,122 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
    * Stream filters. eventType: one type, a comma list ("WHATSAPP_CLICK,CALL_CLICK") or a group (CONTACT_CLICKS,
    * LEAD_FORMS); days: 1 | 7 | 30 | 90 = only the last N days (anything else = any time).
    */
+  /**
+   * Platform Admin: who each visitor is across ALL dealerships (activity.identity.ts). For every (dealership, visitor)
+   * pair: the name / phone / e-mail and every dealership the person sent an inquiry to — from the visitor's own inquiry
+   * on that site, the same device key on another dealer's site, or the same e-mail / phone on another inquiry.
+   * scope: a dealership-limited login only sees leads of its own dealerships. Never used by the Dealership Portal.
+   */
+  private async platformIdentities(pairs: { tenantId: string; visitorId: string; leadId?: string | null }[], scope: DealerScopeList = null): Promise<Map<string, PlatformIdentity>> {
+    const out = new Map<string, PlatformIdentity>();
+    const uniq = [...new Map(pairs.map((p) => [`${p.tenantId}|${p.visitorId}`, p])).values()];
+    if (!uniq.length || (scope !== null && !scope.length)) return out;
+    const inScope = (t: string) => scope === null || scope.includes(t);
+    type L = { id: string; name: string | null; phone: string | null; email: string | null; tenantId: string; createdAt: Date };
+    const leads = new Map<string, L>();
+    const keep = (l: L) => (inScope(l.tenantId) ? (leads.set(l.id, l), true) : false);
+    const sel = { id: true, name: true, phone: true, email: true, tenantId: true, createdAt: true } as const;
+    const pairSql = Prisma.join(uniq.map((p) => Prisma.sql`(${p.tenantId}, ${p.visitorId})`));
+
+    // 1. the visitor's own inquiries on this site (the events point to them, or they carry this visitor id)
+    const leadIds = [...new Set(uniq.map((p) => p.leadId).filter((x): x is string => !!x))];
+    const own = await this.prisma.lead.findMany({
+      where: { OR: [...(leadIds.length ? [{ id: { in: leadIds } }] : []), ...uniq.map((p) => ({ tenantId: p.tenantId, visitorId: p.visitorId }))] },
+      orderBy: { createdAt: 'desc' },
+      select: { ...sel, visitorId: true },
+    });
+    const ownOf = new Map<string, string[]>();
+    for (const l of own) {
+      if (!keep(l)) continue;
+      for (const p of uniq) {
+        if (p.tenantId === l.tenantId && (p.leadId === l.id || p.visitorId === l.visitorId)) {
+          const k = `${p.tenantId}|${p.visitorId}`;
+          (ownOf.get(k) || ownOf.set(k, []).get(k)!).push(l.id);
+        }
+      }
+    }
+
+    // 2. the same device on other dealer sites (shared networks — many visitor ids on one key — are ignored)
+    const deviceOf = new Map<string, string[]>();
+    if (await this.hasColumn('deviceKey')) {
+      const since = new Date(Date.now() - DEVICE_WINDOW_DAYS * 86400_000);
+      const keys = await this.prisma.$queryRaw<{ tenantId: string; visitorId: string; deviceKey: string }[]>`
+        SELECT DISTINCT a."tenantId", a."visitorId", a."deviceKey" FROM "VisitorActivity" a
+        WHERE (a."tenantId", a."visitorId") IN (${pairSql}) AND a."deviceKey" IS NOT NULL AND a."createdAt" >= ${since}`;
+      const all = [...new Set(keys.map((k) => k.deviceKey))];
+      if (all.length) {
+        const matches = await this.prisma.$queryRaw<(L & { deviceKey: string })[]>`
+          WITH good AS (
+            SELECT a."deviceKey" FROM "VisitorActivity" a
+            WHERE a."deviceKey" IN (${Prisma.join(all)}) AND a."createdAt" >= ${since}
+            GROUP BY a."deviceKey"
+            HAVING COUNT(DISTINCT (a."tenantId", a."visitorId")) <= ${deviceMaxVisitors()}
+          )
+          SELECT DISTINCT a."deviceKey", l."id", l."name", l."phone", l."email", l."tenantId", l."createdAt"
+          FROM "VisitorActivity" a
+          JOIN good g ON g."deviceKey" = a."deviceKey"
+          JOIN "Lead" l ON l."tenantId" = a."tenantId" AND (l."id" = a."leadId" OR l."visitorId" = a."visitorId")
+          WHERE a."createdAt" >= ${since}`;
+        const leadsOfKey = new Map<string, string[]>();
+        for (const m of matches) if (keep(m)) (leadsOfKey.get(m.deviceKey) || leadsOfKey.set(m.deviceKey, []).get(m.deviceKey)!).push(m.id);
+        for (const k of keys) {
+          const ids = leadsOfKey.get(k.deviceKey);
+          if (!ids?.length) continue;
+          const key = `${k.tenantId}|${k.visitorId}`;
+          (deviceOf.get(key) || deviceOf.set(key, []).get(key)!).push(...ids);
+        }
+      }
+    }
+
+    // 3. inquiries at other dealerships with the same e-mail or phone as the ones found
+    const found = [...leads.values()];
+    const emails = [...new Set(found.map((l) => emailKey(l.email)).filter((e) => e.includes('@')))];
+    const phones = [...new Set(found.map((l) => phoneKey(l.phone)).filter((p) => p.length >= 7))];
+    const contactOf = new Map<string, string[]>(); // lead id → leads with the same contact details
+    if (emails.length || phones.length) {
+      const conds: Prisma.Sql[] = [];
+      if (emails.length) conds.push(Prisma.sql`LOWER(TRIM(l."email")) IN (${Prisma.join(emails)})`);
+      if (phones.length) conds.push(Prisma.sql`RIGHT(REGEXP_REPLACE(l."phone", '[^0-9]', '', 'g'), 10) IN (${Prisma.join(phones)})`);
+      const same = await this.prisma.$queryRaw<L[]>`
+        SELECT l."id", l."name", l."phone", l."email", l."tenantId", l."createdAt" FROM "Lead" l
+        WHERE ${Prisma.join(conds, ' OR ')} ORDER BY l."createdAt" DESC LIMIT 2000`;
+      for (const x of same) {
+        if (!keep(x)) continue;
+        for (const l of found) {
+          if (l.id !== x.id && ((emailKey(l.email).includes('@') && emailKey(l.email) === emailKey(x.email)) || (phoneKey(l.phone).length >= 7 && phoneKey(l.phone) === phoneKey(x.phone)))) {
+            (contactOf.get(l.id) || contactOf.set(l.id, []).get(l.id)!).push(x.id);
+          }
+        }
+      }
+    }
+
+    const tenantIds = [...new Set([...leads.values()].map((l) => l.tenantId))];
+    const tenants = tenantIds.length ? await this.prisma.tenant.findMany({ where: { id: { in: tenantIds } }, select: { id: true, name: true } }) : [];
+    const tName = new Map(tenants.map((t) => [t.id, t.name]));
+    for (const p of uniq) {
+      const k = `${p.tenantId}|${p.visitorId}`;
+      const mine = ownOf.get(k) || [];
+      const device = deviceOf.get(k) || [];
+      const base = [...mine, ...device];
+      if (!base.length) continue;
+      const ids = new Set(base);
+      for (const id of base) for (const c of contactOf.get(id) || []) ids.add(c);
+      const list = [...ids].map((id) => leads.get(id)!).filter(Boolean).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      // the name: the visitor's own inquiry on this site first, else the newest inquiry anywhere
+      const main = (mine.length ? list.find((l) => mine.includes(l.id)) : null) || list.find((l) => l.name) || list[0];
+      const dealers: { tenantId: string; name: string }[] = [];
+      for (const l of list) if (!dealers.some((d) => d.tenantId === l.tenantId)) dealers.push({ tenantId: l.tenantId, name: tName.get(l.tenantId) || l.tenantId });
+      out.set(k, {
+        name: main?.name || main?.phone || main?.email || null,
+        phone: main?.phone || null,
+        email: main?.email || null,
+        via: mine.length ? 'lead' : device.length ? 'device' : 'contact',
+        dealers,
+      });
+    }
+    return out;
+  }
+
   private feedWhere(q: { tenantId?: string; eventType?: string; linked?: string; visitorId?: string; days?: string }, scope: DealerScopeList = null) {
     const where: Prisma.VisitorActivityWhereInput = { ...scopeWhere(scope) };
     if (q.tenantId) where.tenantId = clean(q.tenantId, 40);
@@ -358,7 +482,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
       }),
       this.prisma.visitorActivity.count({ where }),
     ]);
-    return { items, total, page, pageSize };
+    const ids = await this.platformIdentities(items.map((i) => ({ tenantId: i.tenantId, visitorId: i.visitorId, leadId: i.leadId })), scope);
+    return { items: items.map((i) => ({ ...i, identity: ids.get(`${i.tenantId}|${i.visitorId}`) || null })), total, page, pageSize };
   }
 
   /**
@@ -422,6 +547,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const leadByVisitor = new Map<string, (typeof byVisitor)[number]>();
     for (const l of byVisitor) if (!leadByVisitor.has(`${l.tenantId}|${l.visitorId}`)) leadByVisitor.set(`${l.tenantId}|${l.visitorId}`, l);
     const names = new Map(tenants.map((x) => [x.id, x.name]));
+    const ids = await this.platformIdentities(rows, scope);
 
     return {
       total: totals[0]?.total ?? rows.length,
@@ -436,6 +562,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
           lastSeen: r.lastSeen,
           deviceType: r.deviceType,
           lead: l ? { id: l.id, name: l.name, phone: l.phone, email: l.email } : null,
+          identity: ids.get(`${r.tenantId}|${r.visitorId}`) || null,
         };
       }),
     };
@@ -800,6 +927,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     const leadByVisitor = new Map<string, (typeof byVisitor)[number]>();
     for (const l of byVisitor) if (!leadByVisitor.has(`${l.tenantId}|${l.visitorId}`)) leadByVisitor.set(`${l.tenantId}|${l.visitorId}`, l);
     const names = new Map(tenants.map((x) => [x.id, x.name]));
+    const ids = await this.platformIdentities(rows, scope);
 
     return {
       ...base,
@@ -830,6 +958,8 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
           forms: x.forms,
           inquiries: x.inquiries,
           lead: l ? { id: l.id, name: l.name, phone: l.phone, email: l.email } : null,
+          /** who this is across all dealerships (Platform Admin): name + "Lead by …" dealerships */
+          identity: ids.get(k) || null,
           vehicles: (viewedBy.get(k) || []).slice(0, 6).map((v) => {
             const d = vById.get(v.vehicleId);
             return { id: v.vehicleId, title: v.title, views: v.views, image: d?.images?.[0] || null, price: d?.price != null ? Number(d.price) : null, status: d?.status || null };
@@ -867,11 +997,12 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
     })) as Row[]).reverse();
     if (!rows.length) throw new NotFoundException('Visitor not found');
     const leadId = [...rows].reverse().find((x) => x.leadId)?.leadId || null;
-    const [lead, tenant] = await Promise.all([
+    const [lead, tenant, ids] = await Promise.all([
       leadId
         ? this.prisma.lead.findUnique({ where: { id: leadId }, select: { id: true, name: true, phone: true, email: true } })
         : this.prisma.lead.findFirst({ where: { tenantId, visitorId }, orderBy: { createdAt: 'desc' }, select: { id: true, name: true, phone: true, email: true } }),
       this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } }),
+      this.platformIdentities([{ tenantId, visitorId, leadId }], scope),
     ]);
     const latest = <K extends keyof Row>(k: K) => [...rows].reverse().map((x) => x[k]).find((x) => x !== null && x !== undefined && x !== '') ?? null;
     const ua = String(latest('userAgent') || '');
@@ -897,6 +1028,7 @@ export class ActivityService implements OnModuleInit, OnModuleDestroy {
       visitorId,
       country,
       lead,
+      identity: ids.get(`${tenantId}|${visitorId}`) || null,
       profile: {
         device: latest('deviceType'),
         model: deviceModelOf(ua) || null,

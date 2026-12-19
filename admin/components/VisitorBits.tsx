@@ -165,3 +165,46 @@ export function Kpi({
   );
 }
 
+
+/** who a visitor is across ALL dealerships (Platform Admin only; backend activity.identity.ts) */
+export type VisitorIdentity = {
+  name: string | null;
+  phone: string | null;
+  email: string | null;
+  via: 'lead' | 'device' | 'contact';
+  dealers: { tenantId: string; name: string }[];
+};
+
+/** the name to show: this site's lead, else the person recognized on another dealer's site */
+export function identityName(lead?: { name?: string | null; phone?: string | null; email?: string | null } | null, identity?: VisitorIdentity | null): string | null {
+  if (lead) return lead.name || lead.phone || lead.email || 'Lead';
+  if (identity) return identity.name || identity.phone || identity.email || 'Lead';
+  return null;
+}
+
+/** "Lead by Blue Motors" · "Lead by Peerless" … one badge per dealership the person sent an inquiry to */
+export function LeadByTags({ identity, size = 'sm', className }: { identity?: VisitorIdentity | null; size?: 'sm' | 'md'; className?: string }) {
+  if (!identity?.dealers?.length) return null;
+  const how =
+    identity.via === 'device'
+      ? 'Recognized on this site from the same device and network used on another dealer\'s site'
+      : identity.via === 'contact'
+        ? 'Recognized from the same e-mail / phone on inquiries at other dealerships'
+        : 'Sent an inquiry';
+  return (
+    <span className={cx('inline-flex flex-wrap items-center gap-1', className)}>
+      {identity.dealers.map((d) => (
+        <span
+          key={d.tenantId}
+          title={`${how} · Lead at ${d.name}`}
+          className={cx(
+            'inline-flex items-center whitespace-nowrap rounded-full bg-emerald-50 font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20',
+            size === 'md' ? 'px-2 py-0.5 text-[11px]' : 'px-1.5 py-px text-[10px]',
+          )}
+        >
+          Lead by {d.name}
+        </span>
+      ))}
+    </span>
+  );
+}

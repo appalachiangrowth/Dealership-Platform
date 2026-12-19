@@ -591,6 +591,8 @@ model VisitorActivity {
   userAgent    String?
   /// mobile | desktop
   deviceType   String?
+  /// Platform Admin cross-dealer recognition: keyed hash (HMAC-SHA256) of network address + browser — the address cannot be read back
+  deviceKey    String?
   createdAt    DateTime @default(now())
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -598,6 +600,7 @@ model VisitorActivity {
 
   @@index([tenantId, createdAt])
   @@index([tenantId, visitorId])
+  @@index([deviceKey, createdAt])
   @@index([leadId])
   @@index([createdAt])
   @@index([eventType, createdAt])
