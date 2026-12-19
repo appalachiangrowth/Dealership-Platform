@@ -268,7 +268,7 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts);
   // the dealership is the one this site is pinned to (NEXT_PUBLIC_TENANT, lib/backend.ts) / resolved from the host
-  const out = await finishPage(html, ctx, theme, host, origin, o);
+  const out = rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o));
   // the Google tag goes on last, so it sits immediately after <head> (before every other script)
   return injectGoogleTag(injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle })))));
 }
@@ -292,6 +292,20 @@ function injectGoogleTag(html: string): string {
   const root = /<html(?:\s[^>]*)?>/i;
   if (root.test(html)) return html.replace(root, (m) => `${m}\n<head>${GOOGLE_TAG}</head>`);
   return GOOGLE_TAG + html;
+}
+
+/**
+ * "Powered by Appalachian Growth Solution(s)" in every design's footer → the AGS automotive page. Themes link the
+ * credit to different addresses (appalachiangrowthsolution.com, …solutions.com/), so it is pointed here at serve
+ * time: every design, installed or future, on every dealer site, with no theme reinstall. Only links to the bare
+ * AGS home page change (never the portal sub-domains or other AGS pages).
+ */
+const AGS_CREDIT_URL = 'https://appalachiangrowthsolutions.com/automotive';
+function rewriteAgsCredit(html: string): string {
+  return html.replace(
+    /(<a\b[^>]*?\bhref\s*=\s*)(["'])https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?\2/gi,
+    (_m, pre: string, q: string) => `${pre}${q}${AGS_CREDIT_URL}${q}`,
+  );
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {

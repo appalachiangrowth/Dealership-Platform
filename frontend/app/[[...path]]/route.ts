@@ -267,8 +267,22 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts), and the storefront touches every design gets
   // (live inventory filters, inquiry form below the details on phones, "Ask about this vehicle" → that form: lib/storefront-ux.ts)
-  const out = await finishPage(html, ctx, theme, host, origin, o);
+  const out = rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o));
   return injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || '', vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
+}
+
+/**
+ * "Powered by Appalachian Growth Solution(s)" in every design's footer → the AGS automotive page. Themes link the
+ * credit to different addresses (appalachiangrowthsolution.com, …solutions.com/), so it is pointed here at serve
+ * time: every design, installed or future, on every dealer site, with no theme reinstall. Only links to the bare
+ * AGS home page change (never the portal sub-domains or other AGS pages).
+ */
+const AGS_CREDIT_URL = 'https://appalachiangrowthsolutions.com/automotive';
+function rewriteAgsCredit(html: string): string {
+  return html.replace(
+    /(<a\b[^>]*?\bhref\s*=\s*)(["'])https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?\2/gi,
+    (_m, pre: string, q: string) => `${pre}${q}${AGS_CREDIT_URL}${q}`,
+  );
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
