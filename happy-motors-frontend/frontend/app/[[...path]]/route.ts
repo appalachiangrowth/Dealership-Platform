@@ -273,17 +273,25 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
 }
 
 /**
- * "Powered by Appalachian Growth Solution(s)" in every design's footer → the AGS automotive page. Themes link the
- * credit to different addresses (appalachiangrowthsolution.com, …solutions.com/), so it is pointed here at serve
- * time: every design, installed or future, on every dealer site, with no theme reinstall. Only links to the bare
- * AGS home page change (never the portal sub-domains or other AGS pages).
+ * "Powered by Appalachian Growth Solutions" in every design's footer → the AGS automotive page. Themes link the
+ * credit to different addresses (appalachiangrowthsolution.com, …solutions.com/) and some spell the name without the
+ * final "s", so both are fixed at serve time on every design, installed or future, with no theme reinstall:
+ *  · links to the bare AGS home page (either spelling, http/https, www) → AGS_CREDIT_URL (never the portal sub-domains
+ *    or other AGS pages)
+ *  · "Appalachian Growth Solution" → "Appalachian Growth Solutions"
+ * A tiny script repeats both in the browser for footers a design builds with JavaScript or swaps in on page changes.
  */
 const AGS_CREDIT_URL = 'https://appalachiangrowthsolutions.com/automotive';
+const AGS_HOME_RE = /^https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?$/i;
+const AGS_CREDIT_SCRIPT = `<script>(function(){var U=${JSON.stringify(AGS_CREDIT_URL)},H=${AGS_HOME_RE.toString()},N=/Appalachian Growth Solution(?!s)/g;function fix(){var a=document.querySelectorAll('a[href*="appalachiangrowthsolution"]');for(var i=0;i<a.length;i++){var h=a[i].getAttribute('href')||'';if(H.test(h.trim())){a[i].setAttribute('href',U);a[i].setAttribute('target','_blank');a[i].setAttribute('rel','noopener');}if(N.test(a[i].textContent||'')){N.lastIndex=0;a[i].textContent=a[i].textContent.replace(N,'Appalachian Growth Solutions');}N.lastIndex=0;}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',fix);else fix();try{new MutationObserver(function(){fix();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}})();</script>`;
 function rewriteAgsCredit(html: string): string {
-  return html.replace(
-    /(<a\b[^>]*?\bhref\s*=\s*)(["'])https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?\2/gi,
-    (_m, pre: string, q: string) => `${pre}${q}${AGS_CREDIT_URL}${q}`,
-  );
+  const out = html
+    .replace(
+      /(<a\b[^>]*?\bhref\s*=\s*)(["'])(https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?)\2/gi,
+      (m, pre: string, q: string, url: string) => (AGS_HOME_RE.test(url) ? `${pre}${q}${AGS_CREDIT_URL}${q}` : m),
+    )
+    .replace(/Appalachian Growth Solution(?!s)/g, 'Appalachian Growth Solutions');
+  return injectHead(out, AGS_CREDIT_SCRIPT);
 }
 
 async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: string, origin: string, o?: SeoOpts): Promise<string> {
