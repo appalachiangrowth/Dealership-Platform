@@ -1,14 +1,54 @@
 import { createHash, randomBytes, randomInt } from 'crypto';
-import { readFile, stat, writeFile } from 'fs/promises';
-import { extname, join, resolve, sep } from 'path';
+import { stat, writeFile } from 'fs/promises';
+import { join, resolve, sep } from 'path';
 import { loadSharp } from '../media/jpeg.js';
 
 /**
- * Photos for one Facebook publish. Facebook recognises a re-used photo file by its exact bytes, so every publish
- * uploads fresh copies: the photo is re-encoded with a slightly different JPEG quality (86–92) and one random edge
- * loses 1 pixel — invisible, but every copy has a new SHA-256 hash. The dealer's stored photos are never touched;
- * the copies live in storage/facebook/tmp and are deleted as soon as the vehicle is done.
+ * Photos for one Facebook publish. Facebook recognises a re-used photo by its exact bytes AND by a perceptual
+ * fingerprint (PDQ-style: what the picture looks like), so every publish uploads fresh copies that differ in both:
+ *  - a small random crop (1–3 % of the width and of the height, split at random between the two sides);
+ *  - a slight brightness / saturation / contrast nudge (each ±3 %);
+ *  - a slightly different JPEG quality (86–92);
+ * all invisible to a buyer, and every copy has a new SHA-256 hash. All photo metadata (EXIF: GPS position, camera,
+ * date) is dropped — sharp writes none unless asked to.
+ * Without the image converter (sharp) or for a file it cannot read, NO copy is made (PhotoPrepError): the original
+ * file is never uploaded as it is, because it can carry the dealer's GPS position and is byte-identical to earlier
+ * posts. The dealer's stored photos are never touched; the copies live in storage/facebook/tmp and are deleted as
+ * soon as the vehicle is done.
  */
+
+/** a photo could not be prepared safely: it is left out (or the post fails when no photo is left) — never uploaded raw */
+export class PhotoPrepError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PhotoPrepError';
+  }
+}
+
+/** is the image converter installed? (no converter = no Facebook photos: originals are never uploaded raw) */
+export async function photoToolsReady(): Promise<boolean> {
+  return !!(await loadSharp());
+}
+
+const between = (lo: number, hi: number) => lo + Math.random() * (hi - lo);
+
+/**
+ * The random, invisible variation of one copy: crop box inside a `width` × `height` picture (1–3 % of each side in
+ * total, at least 1 pixel, split at random between the two edges) and the colour nudges.
+ */
+export function variationFor(width: number, height: number) {
+  const cutW = Math.max(1, Math.round(width * between(0.01, 0.03)));
+  const cutH = Math.max(1, Math.round(height * between(0.01, 0.03)));
+  const left = randomInt(cutW + 1);
+  const top = randomInt(cutH + 1);
+  return {
+    crop: { left, top, width: Math.max(1, width - cutW), height: Math.max(1, height - cutH) },
+    brightness: between(0.97, 1.03),
+    saturation: between(0.97, 1.03),
+    contrast: between(0.97, 1.03),
+    quality: randomInt(86, 93),
+  };
+}
 
 /**
  * A stored photo of THIS dealership: the resolved path must be inside <root>/<tenantId>/ — compared with a trailing
@@ -62,17 +102,17 @@ export function copySize(width: number, height: number, orientation = 1, max = F
 let tuned = false;
 /**
  * A fresh copy of one photo in `dir` with a hash that was never uploaded before (`used` holds the hashes of this
- * publish). One libvips pass, straight from the file: turned upright, shrunk to 1440 px on the long side, one random
- * edge loses 1 pixel, re-encoded at a random quality (86–92). No full-size raw pixel buffer is made in Node and the
- * plain (fast) JPEG encoder is used, so a 12 MP photo costs a few MB instead of ~40 MB and far less CPU.
- * Falls back to the original bytes plus 16 random bytes after the end of the image (ignored by every image reader)
- * when the image converter is not installed or cannot read the file.
+ * publish). One libvips pass, straight from the file: turned upright, shrunk to 1440 px on the long side, cropped
+ * 1–3 % at random, colours nudged ±3 %, re-encoded at a random quality (86–92), no metadata. No full-size raw pixel
+ * buffer is made in Node and the plain (fast) JPEG encoder is used, so a 12 MP photo costs a few MB instead of ~40 MB.
+ * Throws PhotoPrepError when the image converter is not installed or cannot read the file (never a raw upload).
  */
 export async function uniquePhotoCopy(src: string, dir: string, used: Set<string>): Promise<{ path: string; hash: string }> {
   const sharp = (await loadSharp()) as unknown as SharpAny | null;
+  if (!sharp) throw new PhotoPrepError('The image converter (sharp) is not installed on the server, so the photo could not be prepared safely.');
   let out: Buffer | null = null;
-  let ext = '.jpg';
-  if (sharp) {
+  const ext = '.jpg';
+  {
     if (!tuned) {
       tuned = true;
       try {
@@ -86,15 +126,15 @@ export async function uniquePhotoCopy(src: string, dir: string, used: Set<string
       if (meta.width && meta.height) {
         const size = copySize(meta.width, meta.height, meta.orientation || 1);
         for (let attempt = 0; attempt < 3 && !out; attempt++) {
-          const edge = randomInt(4); // 0 left · 1 top · 2 right · 3 bottom
-          const w = size.width - (edge % 2 === 0 ? 1 : 0);
-          const h = size.height - (edge % 2 === 1 ? 1 : 0);
+          const v = variationFor(size.width, size.height);
           const buf: Buffer = await sharp(src, { failOn: 'none', animated: false, sequentialRead: true })
             .rotate()
             .resize(size.width, size.height, { fit: 'fill' })
-            .extract({ left: edge === 0 ? 1 : 0, top: edge === 1 ? 1 : 0, width: w, height: h })
+            .extract(v.crop)
             .flatten({ background: '#ffffff' })
-            .jpeg({ quality: randomInt(86, 93), mozjpeg: false, chromaSubsampling: '4:2:0' })
+            .modulate({ brightness: v.brightness, saturation: v.saturation })
+            .linear(v.contrast, 128 * (1 - v.contrast))
+            .jpeg({ quality: v.quality, mozjpeg: false, chromaSubsampling: '4:2:0' })
             .toBuffer();
           const hash = createHash('sha256').update(buf).digest('hex');
           if (!used.has(hash)) out = buf;
@@ -104,10 +144,7 @@ export async function uniquePhotoCopy(src: string, dir: string, used: Set<string
       out = null;
     }
   }
-  if (!out) {
-    ext = extname(src).toLowerCase() || '.jpg';
-    out = Buffer.concat([await readFile(src), randomBytes(16)]);
-  }
+  if (!out) throw new PhotoPrepError('This photo could not be read by the image converter, so it was left out (the original file is never uploaded as it is).');
   const hash = createHash('sha256').update(out).digest('hex');
   used.add(hash);
   const path = join(dir, `${Date.now()}_${randomBytes(6).toString('hex')}${ext}`);

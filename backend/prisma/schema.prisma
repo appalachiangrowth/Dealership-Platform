@@ -837,6 +837,13 @@ model FbAccount {
   pageUsedToday     Int       @default(0)
   /// human safety spacing: no post starts before this time (kept here so it survives a restart)
   nextSlotAt        DateTime?
+  /// the last Facebook account (c_user) connected here — kept after a disconnect, so the account's pause / spacing /
+  /// flagged counter carry over when it is connected again on another login (limits follow the Facebook account)
+  lastFbUserId      String    @default("")
+  /// Category B breaker: vehicles in a row Facebook flagged as similar / duplicate (3 → safety pause), kept on restart
+  flaggedStreak     Int       @default(0)
+  /// warm-up after an early "Resume posting": posts left that are spaced at least 15 minutes
+  warmupPosts       Int       @default(0)
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -845,6 +852,9 @@ model FbAccount {
   @@unique([tenantId, userKey])
   /// the queue worker: cooldowns that have ended
   @@index([cooldownUntil])
+  /// one Facebook account = one login (also a partial UNIQUE index in prisma/sql/2026-12-22_fb_security.sql)
+  @@index([fbUserId])
+  @@index([lastFbUserId])
 }
 
 /// Saved sets of groups (old collections.json), per Facebook login
@@ -972,11 +982,14 @@ model FbPostAttempt {
   kind      String
   /// the queue job (mp) or post run (page) it belongs to
   ref       String   @default("")
+  /// the Facebook account (c_user) that made the attempt: the 24 h limit counts per Facebook account too
+  fbUserId  String   @default("")
   createdAt DateTime @default(now())
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, userKey, kind, createdAt])
+  @@index([fbUserId, kind, createdAt])
   @@index([createdAt])
 }
 

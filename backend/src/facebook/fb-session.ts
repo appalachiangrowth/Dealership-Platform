@@ -37,7 +37,17 @@ export const SAFETY = {
   MAX_ERRORS: 2,
   /** vehicles in a row Facebook flags as similar / duplicate that pause the account */
   MAX_FLAGGED: 3,
+  /** "Check listing" (verify) jobs only open a page, but are still spaced: 60–120 s after the last action (L2) */
+  VERIFY_GAP_MS: [60_000, 120_000],
 };
+/**
+ * The saved Facebook login is gone (no c_user cookie). For automatic posting this is Category A: the account is paused
+ * for 24 hours at once and the rest of the queue is cleared. The service matches this text ("Not logged in") to clear
+ * the queue (facebook.service.ts LOGIN_LOST_RE) — keep the words "Not logged in" at the start.
+ */
+export const LOGIN_LOST_TEXT = 'Not logged in: Facebook ended the saved login on this account. Open FB Poster, click "Connect Facebook" and log in again, then post again.';
+/** another portal login already has this Facebook account connected (one Facebook account = one portal login) */
+export const IDENTITY_CLASH_TEXT = 'This Facebook account is already connected to another FB Poster login on the platform. One Facebook account can be connected to only one login: disconnect it there first.';
 const RISK_PATH = /^\/(checkpoint|two_step_verification|two_factor|recover|account_status|accountquality|locked|disabled|login(\.php)?)(\/|$)/i;
 const RISK_TEXT =
   /temporarily blocked|temporarily restricted|try again later|misusing (this|a|the) feature|reached (the|your|a) limit|can.?t create (any )?more listings|suspicious activity|action blocked|confirm (your identity|it.?s you|that it.?s you)|account (has been|was|is) (temporarily )?(locked|disabled|suspended|restricted)|we limit how often/i;
@@ -93,7 +103,7 @@ export const PAUSED_NOTE = 'Waiting for the cooldown to end — it is posted by 
 /** the car that was being posted when the cooldown started: it may or may not be on Facebook, so never re-sent by itself */
 export const PAUSED_RUNNING_NOTE = 'This car was being posted when the cooldown started. Check Facebook, then post it again if it is not there.';
 /** failures that say nothing about the account (the dealer stopped it, a manual step timed out, a Page setting) */
-const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not/i;
+const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not|already connected to another FB Poster login|proxy|photos could not be prepared/i;
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.3gp', '.wmv', '.mpg', '.mpeg', '.flv', '.ogv']);
 const isVideoFile = (f) => VIDEO_EXT.has(path.extname(f).toLowerCase());
 const clamp = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
@@ -229,7 +239,7 @@ export function createFbSession(opts) {
   // ---------- safety: circuit breaker, error streaks and the spacing between posts ----------
   // until: the account is paused until then (ms) · errStreak: unexpected failures in a row · flagStreak: vehicles in a
   // row Facebook flagged as similar / duplicate · nextSlotAt: no post (listing or Page post) starts before this time
-  const safety = { until: 0, reason: '', errStreak: 0, flagStreak: 0, nextSlotAt: 0 };
+  const safety = { until: 0, reason: '', errStreak: 0, flagStreak: 0, nextSlotAt: 0, persist: Promise.resolve() };
   const breakerOn = () => safety.until > Date.now();
   /** 300 s (or the dealer's longer setting) ±20 % → 4–6 minutes */
   function gapMs() {
@@ -237,10 +247,55 @@ export function createFbSession(opts) {
     return Math.round(g * (0.8 + Math.random() * 0.4)) * 1000;
   }
   /** a post was made (or tried) on Facebook: the next one waits the human safety spacing */
-  function markPosted() {
+  function markPosted(light = false) {
+    if (light) {
+      // a listing check (only a page load): a short 60–120 s gap, never shortening a longer one already set
+      const at = Date.now() + rand(SAFETY.VERIFY_GAP_MS[0], SAFETY.VERIFY_GAP_MS[1]);
+      if (at <= safety.nextSlotAt) return;
+      safety.nextSlotAt = at;
+      try { hooks.onSlot && hooks.onSlot(new Date(at), true); } catch (e) {}
+      return;
+    }
     safety.nextSlotAt = Date.now() + gapMs();
-    try { hooks.onSlot && hooks.onSlot(new Date(safety.nextSlotAt)); } catch (e) {} // kept in the database (restart-safe)
+    try { hooks.onSlot && hooks.onSlot(new Date(safety.nextSlotAt), false); } catch (e) {} // kept in the database (restart-safe)
     log(`Safety spacing: the next post starts in about ${Math.round((safety.nextSlotAt - Date.now()) / 60000)} minutes.`);
+  }
+  /** the 3-in-a-row flagged-vehicle counter, saved in the database (Category B breaker survives a restart) */
+  function setFlagStreak(n) {
+    if (safety.flagStreak === n) return;
+    safety.flagStreak = n;
+    try { hooks.onFlags && hooks.onFlags(n); } catch (e) {}
+  }
+  /**
+   * Human-like pointer: scroll the element into view, move the mouse there in small steps (from a nearby point, as a
+   * hand would), hover a moment. Returns the point, or null when the element has no visible box.
+   */
+  async function hoverTo(pg, h) {
+    await h.evaluate((e) => e.scrollIntoView({ block: 'center' })).catch(() => {});
+    await sleep(rand(200, 500));
+    const box = await h.boundingBox().catch(() => null);
+    if (!box || box.width < 2 || box.height < 2) return null;
+    const x = box.x + box.width * (0.3 + Math.random() * 0.4);
+    const y = box.y + box.height * (0.3 + Math.random() * 0.4);
+    await pg.mouse.move(x + rand(-60, 60), y + rand(-40, 40), { steps: rand(5, 10) }).catch(() => {});
+    await pg.mouse.move(x, y, { steps: rand(8, 18) });
+    await sleep(rand(120, 380));
+    return { x, y };
+  }
+  /**
+   * Next / Publish: a real mouse press on the button after a hover — never a synthetic JavaScript click (Facebook can
+   * tell those apart). If the real click cannot be made, the step fails safely: nothing else is clicked.
+   */
+  async function submitClick(pg, h, label) {
+    try {
+      const at = await hoverTo(pg, h);
+      if (!at) throw new Error('the button is not visible');
+      await pg.mouse.down();
+      await sleep(rand(60, 140));
+      await pg.mouse.up();
+    } catch (e) {
+      throw new Error(`Facebook's ${label} button could not be clicked safely (${e.message}). Nothing else was clicked — finish it in Live Browser, or post the car again.`);
+    }
   }
   const humanPause = () => sleep(rand(400, 1100));
   function riskError(reason) {
@@ -281,7 +336,7 @@ export function createFbSession(opts) {
       safety.reason = String(reason || 'Facebook showed a warning on this account').slice(0, 300);
     }
     safety.errStreak = 0;
-    safety.flagStreak = 0;
+    safety.flagStreak = 0; // the service resets the saved counter with the pause (onCooldown)
     cancelFlag = true;
     mpCancel = true;
     for (const t of queue.splice(0)) {
@@ -299,7 +354,12 @@ export function createFbSession(opts) {
     }
     if (first) {
       log(`Cooldown period started: ${safety.reason}. Automatic posting takes a 24-hour break to keep the account safe (the account is not locked). It starts again by itself.`);
-      try { hooks.onCooldown && hooks.onCooldown(new Date(safety.until), safety.reason); } catch (e) {}
+      // saved in the database (awaited by the engine before the task ends: a restart never loses the pause)
+      try {
+        safety.persist = Promise.resolve(hooks.onCooldown && hooks.onCooldown(new Date(safety.until), safety.reason)).catch((e) => {
+          log(`The safety pause could not be saved (${e && e.message}). It stays active while the server runs.`);
+        });
+      } catch (e) {}
     }
   }
 
@@ -359,7 +419,13 @@ export function createFbSession(opts) {
   // ---------- the browser ----------
   async function launch(puppeteer) {
     const exe = findBrowserPath();
-    const proxy = parseProxy(hooks.proxy ? hooks.proxy() : '');
+    // H1: never fall back to the server's own address. A proxy that is unreadable / invalid / used by another
+    // dealership, or none while FB_REQUIRE_PROXY is on (the service decides: hooks.proxyError), stops the start here.
+    const proxyError = hooks.proxyError ? hooks.proxyError() : '';
+    if (proxyError) throw new Error(proxyError);
+    const rawProxy = String((hooks.proxy ? hooks.proxy() : '') || '').trim();
+    const proxy = parseProxy(rawProxy);
+    if (rawProxy && !proxy) throw new Error('The proxy saved for this Facebook login is not valid (use host:port or http://user:password@host:port). Chrome was not started, so the server\'s own address was not used.');
     const args = [
       '--disable-notifications', '--lang=en-US', `--window-size=${VIEW_W},${VIEW_H + 140}`, '--disable-dev-shm-usage',
       // lighter Chrome for a server that runs several of them (none of this changes what Facebook sees)
@@ -371,6 +437,10 @@ export function createFbSession(opts) {
     ];
     if (process.platform === 'linux') args.push('--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu');
     if (proxy) args.push(`--proxy-server=${proxy.server}`);
+    // H2: WebRTC (UDP) never goes around the proxy — without this a page can learn the server's real address
+    args.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--webrtc-ip-handling-policy=disable_non_proxied_udp');
+    // Timezone / language matched to each dealer's proxy region: set later together with the static regional proxies
+    // (page.emulateTimezone + Accept-Language from the proxy's region) — intentionally not hard-coded here.
     // browser-wide backstop of the Facebook lock (also service workers and tabs a link opens before their lock is set):
     // other host names do not resolve. (With a proxy the proxy resolves names; the per-tab lock still applies.)
     args.push(`--host-resolver-rules=${HOST_RULES}`);
@@ -505,10 +575,20 @@ export function createFbSession(opts) {
     return c ? String(c.value) : '';
   }
 
-  async function needLogin() {
+  /**
+   * The saved Facebook login must be there. automated = a queued post (Marketplace / Page): a lost login is Category A
+   * — the 24-hour pause starts at once and the queue is cleared (no daily slot is used: this runs before the budget).
+   */
+  async function needLogin(automated = false) {
     await ensureBrowser();
     if (!(await isLoggedIn())) {
       S.loginLost = true;
+      if (automated) {
+        tripBreaker('Facebook logged this account out (Not logged in)');
+        const e = riskError(LOGIN_LOST_TEXT);
+        e.loginLost = true;
+        throw e;
+      }
       throw new Error('Facebook is not connected (the login was never made or Facebook ended it). Open FB Poster, click "Connect Facebook" and log in once — after that posting works by itself again.');
     }
     S.loginLost = false;
@@ -1709,7 +1789,7 @@ export function createFbSession(opts) {
         }
         // daily safety budget (5 Page / profile posts per day, kept in the database)
         // fail closed: when the check itself fails (database down) nothing is posted
-        const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('page', job && job.runId) : false).catch((e) => {
+        const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('page', job && job.runId, loginCache.userId || (await fbUserId().catch(() => ''))) : false).catch((e) => {
           log(`The safety check could not be completed (${e.message}): not posted.`);
           return null;
         });
@@ -1812,7 +1892,8 @@ export function createFbSession(opts) {
   async function startPost({ targets, names, mediaPaths, tempFiles, caption, delayMin, delayMax, runId, actAs, label, jobId }) {
     if (breakerOn()) throw new Error(`Posting is paused for safety: ${safety.reason}. Fix it in the live browser, then press "Resume posting".`);
     if (busy && busyWhat !== 'Marketplace' && busyWhat !== 'posting') throw new Error('Another task is running (' + (busyWhat || 'Facebook') + '). Wait for it to finish or press Stop.');
-    await needLogin(); // starts Chrome with the saved login when it is asleep
+    await needLogin(true); // starts Chrome with the saved login when it is asleep (lost login = Category A)
+    if (hooks.checkIdentity) await hooks.checkIdentity(await fbUserId()); // one Facebook account = one portal login
     const spec = { targets, mediaPaths, tempFiles, caption, delayMin, delayMax, actAs };
     const newJob = {
       runId, jobId: jobId || '', label: String(label || '').slice(0, 120), status: 'running', total: targets.length, ok: 0, failed: 0, cancelled: false, startedAt: Date.now(), finishedAt: null, nextAt: null,
@@ -1925,7 +2006,9 @@ export function createFbSession(opts) {
       }
 
       async function realClick(h) {
-        try { await h.evaluate((e) => e.scrollIntoView({ block: 'center' })); await sleep(60); await h.click(); return true; }
+        // a short human-like move + hover first (fields and menus); the JS fallback stays for those only — Next and
+        // Publish use submitClick (real press or a safe failure, never a synthetic click)
+        try { await hoverTo(page(), h); await h.click(); return true; }
         catch (e) { try { await h.evaluate((e2) => e2.click()); return true; } catch (e3) { return false; } }
       }
 
@@ -2484,7 +2567,7 @@ export function createFbSession(opts) {
             await humanPause();
             await riskGuard();
             log('Marketplace: clicking Next...');
-            await realClick(next.h);
+            await submitClick(page(), next.h, 'Next');
             pub = await waitFbButton(['publish', 'post', 'list item'], 20000);
           } else {
             pub = await waitFbButton(['publish', 'post', 'list item'], 3000); // some layouts publish from page 1
@@ -2493,7 +2576,7 @@ export function createFbSession(opts) {
             await humanPause();
             await riskGuard();
             log('Marketplace: clicking Publish...');
-            await realClick(pub.h);
+            await submitClick(page(), pub.h, 'Publish');
             published = true;
           } else {
             const s1 = await shot('mp_autopublish');
@@ -2550,7 +2633,7 @@ export function createFbSession(opts) {
         if (hit && hit.flagged) {
           // Category 3: under review = Facebook's normal 5–15 minute check of a new listing → success
           if (/review|pending/i.test(hit.flagged) && !/needs attention|duplicate|similar|reject|declin|violat|removed/i.test(hit.flagged)) {
-            safety.flagStreak = 0;
+            setFlagStreak(0);
             setListing(v, { status: 'in_review', url: hit.url, fbId: hit.fbId, postedPrice: v.price, error: '', publishedAt: now(), checkedAt: now(), retryAfter: null },
               'Submitted — Facebook standard review in progress');
             log('Marketplace: submitted ✓ — Facebook is reviewing it (usually 5–15 minutes).');
@@ -2562,13 +2645,13 @@ export function createFbSession(opts) {
           return;
         }
         if (hit) {
-          safety.flagStreak = 0;
+          setFlagStreak(0);
           setListing(v, { status: 'published', url: hit.url, fbId: hit.fbId, postedPrice: v.price, error: '', publishedAt: now(), checkedAt: now(), retryAfter: null }, 'Published, listing link found: ' + hit.url);
           log(`Marketplace: PUBLISHED ✓ ${hit.url}`);
           return;
         }
         if (reviewSeen) {
-          safety.flagStreak = 0;
+          setFlagStreak(0);
           setListing(v, { status: 'in_review', error: '', publishedAt: now(), checkedAt: now(), retryAfter: null }, 'Submitted — Facebook standard review in progress');
           log('Marketplace: submitted ✓ — Facebook is reviewing it. Use "Check listing" later, or paste the link once it is live.');
           return;
@@ -2594,7 +2677,7 @@ export function createFbSession(opts) {
           retryAfter: new Date(Date.now() + SAFETY.FLAG_LOCK_MS).toISOString(),
           error: `${reason}. This car is not posted again for 48 hours; the other cars continue.${screenshot ? ` (screenshot ${screenshot})` : ''}`,
         }, (similar ? 'Similar listing — skipped: ' : 'Needs attention — skipped: ') + flagText);
-        safety.flagStreak++;
+        setFlagStreak(safety.flagStreak + 1);
         log(`Marketplace: ${reason} ("${flagText}"). Continuing with the next vehicle.`);
         if (safety.flagStreak >= SAFETY.MAX_FLAGGED) {
           tripBreaker(`Facebook flagged ${safety.flagStreak} vehicles in a row as similar / duplicate listings`);
@@ -2750,8 +2833,11 @@ export function createFbSession(opts) {
     }
   }
 
-  /** Marketplace actions that create or change something on Facebook wait the safety spacing (a check does not) */
-  const spaced = (action) => action !== 'verify';
+  /**
+   * Every Marketplace action waits the safety spacing. A listing check (verify) only opens a page: after it the next
+   * action waits the short 60–120 s gap instead of 4–6 minutes (L2: a batch of checks is never back-to-back loads).
+   */
+  const spaced = () => true;
 
   async function pump() {
     if (running) return;
@@ -2798,15 +2884,19 @@ export function createFbSession(opts) {
           if (mpCancel) throw new Error(breakerOn() ? `Posting is paused: ${safety.reason}` : 'Stopped by you.');
           busy = true; busyWhat = 'Marketplace'; mpCancel = false; S.lastAction = Date.now(); // claimed right after the wait
           try {
-            // daily safety budget: 5 listing attempts per day (published, flagged and failed ones all count)
+            // the login first (M2): a lost login pauses the account at once and uses no daily slot
+            mpStep('Starting Facebook');
+            await needLogin(true); // starts Chrome with the saved login when it is asleep
+            // one Facebook account = one portal login on the platform (H3); also binds the account the limits count on
+            const fbId = await fbUserId();
+            if (hooks.checkIdentity) await hooks.checkIdentity(fbId);
+            // daily safety budget: 5 listing attempts per 24 h per Facebook account (published, flagged and failed count)
             if (task.action === 'publish') {
               // fail closed: when the check itself fails (database down) the car is not posted
-              const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('mp', task.jobId) : false).catch(() => null);
+              const allowed = await Promise.resolve(hooks.attempt ? hooks.attempt('mp', task.jobId, fbId) : false).catch(() => null);
               if (allowed === null) throw new Error('The safety check could not be completed (database). Nothing was posted; try again in a moment.');
               if (!allowed) throw new Error('Daily safety limit reached: 5 Marketplace listings in 24 hours. It can be posted again later.');
             }
-            mpStep('Starting Facebook');
-            await needLogin(); // starts Chrome with the saved login when it is asleep
             touched = true;
             if (task.action === 'publish') await MP.publishVehicle(v);
             else if (task.action === 'update') await MP.updateListing(v, task.opts || {});
@@ -2826,7 +2916,13 @@ export function createFbSession(opts) {
             if (r) { tripBreaker(r); e = riskError(r); }
           }
           log(`Marketplace: ${task.action} ${e.accountRisk ? 'stopped' : 'failed'}: ${e.message}`);
-          if (e.accountRisk || (breakerOn() && /paused/i.test(e.message))) {
+          // the pause is in the database before this task reports back (M7)
+          await safety.persist;
+          if (e.loginLost) {
+            // never reached Facebook: the car is simply not posted; the service clears the rest of the queue
+            finishItem(it, 'failed', e.message);
+            if (task.action === 'publish') hooks.setListing(v.id, { status: 'failed', error: e.message }, 'Failed: ' + e.message);
+          } else if (e.accountRisk || (breakerOn() && /paused/i.test(e.message))) {
             finishItem(it, 'cancelled', PAUSED_RUNNING_NOTE);
             if (task.action === 'publish') hooks.setListing(v.id, { status: 'paused', error: PAUSED_RUNNING_NOTE }, 'Paused: the cooldown started while this car was being posted');
           } else {
@@ -2840,8 +2936,8 @@ export function createFbSession(opts) {
           try { hooks.releaseVehicle && hooks.releaseVehicle(v.id); } catch (e) {} // the unique temp photo copies are deleted now
           taskDone(task, it);
         }
-        // something was done on Facebook: the next post waits the human safety spacing (4–6 minutes)
-        if (touched && spaced(task.action)) markPosted();
+        // something was done on Facebook: the next post waits the human safety spacing (4–6 minutes; 60–120 s after a check)
+        if (touched && spaced(task.action)) markPosted(task.action === 'verify');
         if (queue.length && !breakerOn()) log(`Marketplace: ${queue.length} vehicle${queue.length === 1 ? '' : 's'} left in the safe queue.`);
       }
     } finally {
@@ -3026,12 +3122,13 @@ export function createFbSession(opts) {
   }
 
   /** the pause saved in the database (after a restart, or tripped by another request) */
-  function setCooldown(untilMs, reason, errStreak) {
+  function setCooldown(untilMs, reason, errStreak, flagStreak) {
     if (untilMs && untilMs > Date.now() && untilMs > safety.until) {
       safety.until = untilMs;
       safety.reason = String(reason || safety.reason || 'Safety pause').slice(0, 300);
     }
     if (Number.isFinite(errStreak) && errStreak > safety.errStreak) safety.errStreak = errStreak;
+    if (Number.isFinite(flagStreak) && flagStreak > safety.flagStreak) safety.flagStreak = flagStreak; // saved Category B counter
   }
   /** the spacing saved in the database (after a restart): the next post never starts sooner */
   function setNextSlot(ms) {
@@ -3051,7 +3148,7 @@ export function createFbSession(opts) {
     safety.flagStreak = 0;
     cancelFlag = false;
     mpCancel = false;
-    log('Posting resumed by you. The 5-per-day limits and the 5-minute spacing still apply.');
+    log('Posting resumed by you. Warm-up: the first post waits about 10 minutes and the next ones are spaced 15+ minutes. The 5-per-day limits still apply.');
   }
   /** before "Resume posting": does the open Facebook tab still show the problem? (null when the browser is closed) */
   async function riskNow() {

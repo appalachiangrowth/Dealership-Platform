@@ -9,7 +9,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { extname, join, basename } from 'path';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, unlink } from 'fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, unlink } from 'fs';
 import { readFile, writeFile } from 'fs/promises';
 import { freemem, totalmem } from 'os';
 import { execFile } from 'child_process';
@@ -17,15 +17,16 @@ import { randomBytes } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TenantsService } from '../tenants/tenants.service.js';
 import { AuditService } from '../audit/audit.service.js';
-import { decryptSecret, encryptSecret } from '../common/secret-box.js';
+import { assertSecretKey, decryptSecret, encryptSecret } from '../common/secret-box.js';
+import { MailService } from '../mail/mail.service.js';
 import { BrandingService } from '../branding/branding.service.js';
 import { UPLOAD_ROOT } from '../media/media.service.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
-import { createFbSession, parseProxy, privateDir, PAUSED_NOTE, SAFETY, VIEW_H, VIEW_W } from './fb-session.js';
+import { createFbSession, parseProxy, privateDir, IDENTITY_CLASH_TEXT, LOGIN_LOST_TEXT, PAUSED_NOTE, SAFETY, VIEW_H, VIEW_W } from './fb-session.js';
 import { isFacebookUrl } from './fb-net-guard.js';
 import { COPY_TEMPLATE_IDS, DEFAULT_SETTINGS, aiCopy, cleanTags, fbDescription, templateCopy, templateSamples, validate } from './fb-copy.js';
-import { isPlaceholderUrl, isRealPhotoFile, tenantUploadPath, uniquePhotoCopy } from './fb-photos.js';
+import { isPlaceholderUrl, isRealPhotoFile, photoToolsReady, tenantUploadPath, uniquePhotoCopy } from './fb-photos.js';
 
 /** Everything the poster keeps on disk: Chrome profiles (= Facebook logins), problem screenshots, temp media. */
 export const FB_STORAGE = process.env.FB_STORAGE_DIR || join(process.cwd(), 'storage', 'facebook');
@@ -114,13 +115,37 @@ type JobRow = {
 };
 type JobRef = Pick<JobRow, 'id' | 'tenantId' | 'vehicleId' | 'action'>;
 /** the worker's view of one Facebook login: its next waiting job (no opts) + the login's pause and spacing */
-type HeadRow = SafetyAccount & { id: string; tenantId: string; userKey: string; action: string; createdAt: Date; proxy: string };
+type HeadRow = SafetyAccount & { id: string; tenantId: string; userKey: string; action: string; createdAt: Date; proxy: string; flaggedStreak: number; warmupPosts: number };
 /** the Marketplace queue of one Facebook login, from the database (what the portal's progress bar shows) */
 type QueueView = Awaited<ReturnType<FacebookService['queueView']>>;
+/**
+ * H1 — proxy enforcement. FB_REQUIRE_PROXY=true (production, once every dealer has a proxy): a Facebook login without a
+ * proxy cannot start Chrome or post. Off (default, local testing): a login without a proxy may run on the server's
+ * address. Either way a proxy that IS saved but cannot be read, is invalid, or is used by another dealership stops
+ * Chrome — never a silent fallback to the server's own IP.
+ */
+const REQUIRE_PROXY = /^(1|true|yes|on)$/i.test(String(process.env.FB_REQUIRE_PROXY || ''));
+/** host:port of a proxy ("" when not a valid proxy) — how two dealerships' proxies are compared */
+const proxyHostKey = (plain: string) => {
+  const p = parseProxy(plain);
+  return p ? p.server.replace(/^\w+:\/\//, '').toLowerCase() : '';
+};
+/** M2: the engine's lost-login error (fb-session LOGIN_LOST_TEXT): the rest of this login's queue is cleared */
+const LOGIN_LOST_RE = /^Not logged in|asked for login/i;
+/** H3: one Facebook account on two portal logins — that login's queue is cleared too */
+const IDENTITY_CLASH_RE = /already connected to another FB Poster login/i;
+/** M4: early "Resume posting" warm-up — first post after 10 minutes, the next WARMUP_POSTS spaced at least 15 minutes */
+const WARMUP_FIRST_MS = 10 * 60_000;
+const WARMUP_POSTS = 3;
+const WARMUP_GAP_SECONDS = 15 * 60;
+/** L4: problem screenshots older than this are deleted by the hourly sweep */
+const DEBUG_KEEP_MS = 7 * 86400_000;
+
 const pausedUntil = (a: SafetyAccount) => (a.cooldownUntil && a.cooldownUntil.getTime() > Date.now() ? a.cooldownUntil : null);
 /** "Post to my profile": your own timeline */
 const PROFILE_URL = 'https://www.facebook.com/me';
 const MAX_MEDIA = 20;
+const VIDEO_RE = /\.(mp4|mov|m4v|webm|avi|mkv|3gp|wmv|mpg|mpeg|flv|ogv)$/i;
 
 type Session = ReturnType<typeof createFbSession>;
 type Item = { name: string; url: string };
@@ -131,6 +156,10 @@ type Listing = {
 };
 
 const safe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+/** H3: one advisory lock per Facebook account (c_user) once it is known, else per portal login */
+const budgetLock = (tenantId: string, uk: string, fbId: string) => (fbId ? `fb-budget:fb:${fbId}` : `fb-budget:${tenantId}:${uk}`);
+/** H3: attempts that count against a login — its own, and every attempt of the same Facebook account (any login) */
+const whoPosted = (tenantId: string, uk: string, fbId: string) => [{ tenantId, userKey: uk }, ...(fbId ? [{ fbUserId: fbId }] : [])];
 const nowIso = () => new Date().toISOString();
 const isoOrNull = (v: unknown) => (v ? new Date(String(v)) : null);
 
@@ -167,6 +196,12 @@ const num = (v: unknown) => {
 export class FacebookService implements OnModuleInit, OnModuleDestroy {
   private sessions = new Map<string, Session & { tenantId: string; userKey: string }>();
   private proxies = new Map<string, string>();
+  /** H1: why this login may not start Chrome ('' = fine): unreadable / invalid / shared proxy, or none while required */
+  private proxyErrors = new Map<string, string>();
+  /** host:port → dealerships whose logins use it (refreshed every minute; never holds passwords) */
+  private proxyIndex: { at: number; map: Map<string, Set<string>> } = { at: 0, map: new Map() };
+  /** M4: posts left in the warm-up after an early "Resume posting" (also saved in FbAccount.warmupPosts) */
+  private warmup = new Map<string, number>();
   private settingsCache = new Map<string, MpSettings>();
   private nameFetched = new Set<string>();
   /** temp copies of web photos per vehicle task */
@@ -191,9 +226,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     private readonly tenants: TenantsService,
     private readonly branding: BrandingService,
     private readonly audit: AuditService,
+    private readonly mail: MailService,
   ) {}
 
   async onModuleInit() {
+    assertSecretKey(); // L5: production without APP_ENCRYPTION_KEY stops here with a clear message
+    if (!REQUIRE_PROXY) console.warn('FB Poster: FB_REQUIRE_PROXY is off — Facebook logins without a proxy run on this server\'s own address. Set FB_REQUIRE_PROXY=true in production once every dealer has a proxy.');
     cleanupStaleTemp(); // media left from a run that was cut off by a restart
     await cleanupStaleChrome(); // Chromes / profile locks left by a crash or a hard restart
     // A job that was running when the server stopped cannot still be in progress (it may or may not have been
@@ -248,36 +286,209 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     return `${tenantId}::${uk}`;
   }
 
+  // ───────────────────────── proxy, identity, alerts (security hardening) ─────────────────────────
+
+  /** host:port → dealerships using it (decrypted in memory only; cached 60 s) */
+  private async proxyOwners(fresh = false) {
+    if (!fresh && Date.now() - this.proxyIndex.at < 60_000) return this.proxyIndex.map;
+    const rows = (await this.prisma.fbAccount.findMany({ where: { proxy: { not: '' } }, select: { tenantId: true, proxy: true } })) as { tenantId: string; proxy: string }[];
+    const map = new Map<string, Set<string>>();
+    for (const r of rows) {
+      const hk = proxyHostKey(decryptSecret(r.proxy));
+      if (!hk) continue;
+      (map.get(hk) || map.set(hk, new Set()).get(hk)!).add(r.tenantId);
+    }
+    this.proxyIndex = { at: Date.now(), map };
+    return map;
+  }
+
+  /**
+   * H1: the proxy this login's Chrome must use, from its stored (encrypted) value. Returns the reason Chrome may NOT
+   * start ('' = fine) and keeps both for the engine (hooks.proxy / hooks.proxyError).
+   */
+  private async loadProxy(tenantId: string, uk: string, stored: string): Promise<string> {
+    const k = this.key(tenantId, uk);
+    const saved = String(stored || '').trim();
+    const plain = decryptSecret(saved).trim();
+    let error = '';
+    if (saved && !plain) {
+      error = 'The proxy saved for this Facebook login cannot be read (the server\'s encryption key changed). Enter the proxy again in FB Poster. Chrome was not started, so the server\'s own address was not used.';
+    } else if (plain && !parseProxy(plain)) {
+      error = 'The proxy saved for this Facebook login is not valid (use host:port or http://user:password@host:port). Chrome was not started, so the server\'s own address was not used.';
+    } else if (!plain && REQUIRE_PROXY) {
+      error = 'This Facebook login has no proxy yet. A proxy is required for posting (FB_REQUIRE_PROXY): ask the platform team to set one, then post again.';
+    } else if (plain) {
+      const owners = (await this.proxyOwners().catch(() => new Map<string, Set<string>>())).get(proxyHostKey(plain));
+      if (owners && [...owners].some((t) => t !== tenantId)) {
+        error = 'The proxy of this Facebook login (host:port) is also used by another dealership. Each dealership needs its own proxy: set a different one, then post again.';
+      }
+    }
+    this.proxies.set(k, error ? '' : plain);
+    this.proxyErrors.set(k, error);
+    return error;
+  }
+
+  /**
+   * H3: may this login post with the Facebook account `fbId` (c_user)? Not when another portal login on the platform
+   * has it connected. Binds it to this login when it is new (also when the dealer switched accounts in the browser).
+   */
+  private async checkIdentity(tenantId: string, uk: string, fbId: string) {
+    if (!fbId) throw new Error(LOGIN_LOST_TEXT);
+    const acc = (await this.prisma.fbAccount.findUnique({ where: { tenantId_userKey: { tenantId, userKey: uk } }, select: { id: true, fbUserId: true } })) as { id: string; fbUserId: string } | null;
+    if (!acc) throw new Error(LOGIN_LOST_TEXT);
+    if (acc.fbUserId === fbId) {
+      const clash = await this.prisma.fbAccount.findFirst({ where: { fbUserId: fbId, NOT: { id: acc.id } }, select: { id: true } });
+      if (clash) throw new Error(IDENTITY_CLASH_TEXT);
+      return true;
+    }
+    const bound = await this.bindIdentity(tenantId, uk, acc.id, fbId);
+    if (!bound) throw new Error(IDENTITY_CLASH_TEXT);
+    return true;
+  }
+
+  /**
+   * H3: connect Facebook account `fbId` to this login — refused (null) when another login on the platform has it
+   * (checked here and by the partial unique index FbAccount_fbUserId_uniq). The account's safety state carries over
+   * from a login that had it before (lastFbUserId): an open 24 h pause, the spacing and the flagged-car counter — so
+   * disconnecting and reconnecting elsewhere never resets the limits.
+   */
+  private async bindIdentity(tenantId: string, uk: string, accountId: string, fbId: string) {
+    const clash = (await this.prisma.fbAccount.findFirst({ where: { fbUserId: fbId, NOT: { id: accountId } }, select: { tenantId: true } })) as { tenantId: string } | null;
+    const s = this.sessions.get(this.key(tenantId, uk));
+    if (clash) {
+      s?.log(IDENTITY_CLASH_TEXT);
+      return null;
+    }
+    const before = (await this.prisma.fbAccount.findMany({
+      where: { lastFbUserId: fbId, NOT: { id: accountId } },
+      select: { cooldownUntil: true, cooldownReason: true, nextSlotAt: true, flaggedStreak: true },
+    })) as { cooldownUntil: Date | null; cooldownReason: string; nextSlotAt: Date | null; flaggedStreak: number }[];
+    const now = Date.now();
+    const pause = before.filter((b) => b.cooldownUntil && b.cooldownUntil.getTime() > now).sort((x, y) => y.cooldownUntil!.getTime() - x.cooldownUntil!.getTime())[0];
+    const slot = before.map((b) => b.nextSlotAt?.getTime() || 0).reduce((m, t) => Math.max(m, t), 0);
+    const flags = before.reduce((m, b) => Math.max(m, b.flaggedStreak || 0), 0);
+    try {
+      const a = await this.prisma.fbAccount.update({
+        where: { id: accountId },
+        data: {
+          fbUserId: fbId, lastFbUserId: fbId, fbName: '', connectedAt: new Date(), actingAs: {}, pages: [], groups: [],
+          ...(pause ? { cooldownUntil: pause.cooldownUntil, cooldownReason: pause.cooldownReason } : {}),
+          ...(slot > now ? { nextSlotAt: new Date(slot) } : {}),
+          ...(flags ? { flaggedStreak: flags } : {}),
+        },
+      });
+      if (pause) s?.setCooldown(pause.cooldownUntil!.getTime(), pause.cooldownReason, 0, flags);
+      if (slot > now) s?.setNextSlot(slot);
+      return a;
+    } catch (e) {
+      // the unique index: another login connected the same account at the same moment
+      if ((e as { code?: string }).code === 'P2002') {
+        s?.log(IDENTITY_CLASH_TEXT);
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /** M7: a safety write that must not be lost — retried 4 times (0.5 / 2 / 5 s), then logged loudly */
+  private async saveWithRetry(what: string, fn: () => Promise<unknown>) {
+    const waits = [500, 2000, 5000];
+    for (let i = 0; ; i++) {
+      try {
+        await fn();
+        return true;
+      } catch (e) {
+        if (i >= waits.length) {
+          console.error(`FB Poster: the ${what} could NOT be saved after ${i + 1} tries: ${(e as Error).message}`);
+          return false;
+        }
+        await new Promise((r) => setTimeout(r, waits[i]));
+      }
+    }
+  }
+
+  /**
+   * M3: a Category A pause (checkpoint, block, lost login, 2 failures) or the Category B breaker (3 flagged cars) just
+   * started: logged, written to the audit log, and e-mailed to the dealership (Business details e-mail) and, when set,
+   * to FB_ALERT_EMAIL (the platform team). Never throws.
+   */
+  private async safetyAlert(tenantId: string, uk: string, until: Date, reason: string) {
+    try {
+      console.warn(`FB Poster safety pause: dealership ${tenantId}, login ${uk}, until ${until.toISOString()}: ${reason}`);
+      await this.audit.record('facebook.safety_pause', { tenantId, actor: 'system', detail: { userKey: uk, until: until.toISOString(), reason } });
+      const t = (await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true, settings: { select: { name: true, email: true } } } })) as
+        | { name: string; settings: { name: string; email: string } | null }
+        | null;
+      const dealer = t?.settings?.name || t?.name || 'your dealership';
+      const when = until.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+      const text =
+        `FB Poster paused automatic Facebook posting for ${dealer} until ${when}.\n\n` +
+        `Reason: ${reason}\n\n` +
+        'Your Facebook account is not locked by us: posting takes a break to keep the account safe and starts again by itself afterwards. ' +
+        'If Facebook asks for something (a code, "Was this you?", your password), open FB Poster › Live Browser, finish it, then press "Resume posting".';
+      const to = [t?.settings?.email || '', process.env.FB_ALERT_EMAIL || ''].map((x) => x.trim()).filter((x) => /@/.test(x));
+      for (const addr of [...new Set(to)]) {
+        await this.mail.send({ tenantId, to: addr, subject: `FB Poster paused for ${dealer}`, text }).catch(() => undefined);
+      }
+    } catch (e) {
+      console.error('FB Poster: safety alert failed:', (e as Error).message);
+    }
+  }
+
   private session(tenantId: string, uk: string) {
     const k = this.key(tenantId, uk);
     let s = this.sessions.get(k);
     if (s) return s;
     const made = createFbSession({
       profileDir: join(PROFILES, safe(tenantId), safe(uk)),
-      debugDir: join(DEBUG, safe(tenantId)),
+      // L4: problem screenshots per portal user (never a folder the whole dealership shares)
+      debugDir: join(DEBUG, safe(tenantId), safe(uk)),
       hooks: {
         proxy: () => this.proxies.get(k) || '',
+        proxyError: () => this.proxyErrors.get(k) || '',
         autoPublish: () => (this.settingsCache.get(tenantId) || DEFAULT_SETTINGS).autoPublish,
-        gapSeconds: () => (this.settingsCache.get(tenantId) || DEFAULT_SETTINGS).gapSeconds,
+        // M4: during the warm-up after an early resume every gap is at least 15 minutes
+        gapSeconds: () => {
+          const g = (this.settingsCache.get(tenantId) || DEFAULT_SETTINGS).gapSeconds;
+          return (this.warmup.get(k) || 0) > 0 ? Math.max(Number(g) || 0, WARMUP_GAP_SECONDS) : g;
+        },
+        // H3: the Facebook account in this browser may post here (not connected to another portal login)
+        checkIdentity: (fbId: string) => this.checkIdentity(tenantId, uk, fbId),
         getVehicle: (id: string, action?: string) => this.engineVehicle(tenantId, id, action),
         setListing: (id: string, patch: Partial<Listing>, note?: string) => this.queueListingWrite(tenantId, id, patch, note),
         releaseVehicle: (id: string) => this.releasePhotos(id),
         // safety: rolling 24 h budget (true = allowed and counted; throws when the check fails → nothing is posted),
         // the 24 h pause, the error streak — all in the database
-        attempt: (kind: 'mp' | 'page', ref?: string) => this.useBudget(tenantId, uk, kind, ref || ''),
+        attempt: (kind: 'mp' | 'page', ref?: string, fbId?: string) => this.useBudget(tenantId, uk, kind, ref || '', fbId || ''),
         // a Marketplace listing starts: its VIN is locked for 48 h right now (kept if the post is cut off)
         onTaskStart: (task: { jobId?: string; id: string; action: string }) => {
           if (task.action === 'publish') void this.lockVinOnStart(tenantId, task.id).catch(() => undefined);
         },
-        onCooldown: (until: Date, reason: string) => {
-          void this.prisma.fbAccount
-            .update({ where: { tenantId_userKey: { tenantId, userKey: uk } }, data: { cooldownUntil: until, cooldownReason: reason.slice(0, 300), consecutiveErrors: 0 } })
-            .catch((e: unknown) => console.error('FB safety pause not saved:', (e as Error).message));
-          void this.pauseJobs(tenantId, uk);
+        // M3/M7: the 24 h pause is written to the database (retried; the engine awaits it), the waiting jobs are paused,
+        // and the dealership + platform are alerted
+        onCooldown: async (until: Date, reason: string) => {
+          await this.saveWithRetry('safety pause', () =>
+            this.prisma.fbAccount.update({
+              where: { tenantId_userKey: { tenantId, userKey: uk } },
+              data: { cooldownUntil: until, cooldownReason: reason.slice(0, 300), consecutiveErrors: 0, flaggedStreak: 0, warmupPosts: 0 },
+            }),
+          );
+          this.warmup.delete(k);
+          await this.pauseJobs(tenantId, uk).catch((e: unknown) => console.error('FB: waiting jobs not paused:', (e as Error).message));
+          void this.safetyAlert(tenantId, uk, until, reason);
         },
-        // the 5-minute spacing, kept in the database (a restart does not shorten it)
-        onSlot: (at: Date) => {
-          void this.prisma.fbAccount.update({ where: { tenantId_userKey: { tenantId, userKey: uk } }, data: { nextSlotAt: at } }).catch(() => undefined);
+        // M7: the Category B counter (3 flagged cars in a row → pause), saved so a restart does not reset it
+        onFlags: (n: number) => {
+          void this.saveWithRetry('flagged-car counter', () =>
+            this.prisma.fbAccount.update({ where: { tenantId_userKey: { tenantId, userKey: uk } }, data: { flaggedStreak: n } }),
+          );
+        },
+        // the 5-minute spacing, kept in the database (a restart does not shorten it); a real post counts down the warm-up
+        onSlot: (at: Date, light?: boolean) => {
+          const left = this.warmup.get(k) || 0;
+          const warm = !light && left > 0 ? { warmupPosts: left - 1 } : {};
+          if (!light && left > 0) this.warmup.set(k, left - 1);
+          void this.prisma.fbAccount.update({ where: { tenantId_userKey: { tenantId, userKey: uk } }, data: { nextSlotAt: at, ...warm } }).catch(() => undefined);
         },
         onTaskDone: (task: { jobId?: string; id: string; action: string }, r: { status: string; outcome: string; error: string; paused?: boolean }) =>
           void this.finishJob(tenantId, uk, task, r),
@@ -380,10 +591,11 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         create: { tenantId, userKey: uk },
         update: {},
       }));
-    this.proxies.set(this.key(tenantId, uk), decryptSecret(account.proxy));
+    await this.loadProxy(tenantId, uk, account.proxy);
+    this.warmup.set(this.key(tenantId, uk), account.warmupPosts || 0);
     // a pause saved in the database (another request, or before a restart) holds in the running session too
     const known = this.sessions.get(this.key(tenantId, uk));
-    known?.setCooldown(account.cooldownUntil ? account.cooldownUntil.getTime() : 0, account.cooldownReason, account.consecutiveErrors);
+    known?.setCooldown(account.cooldownUntil ? account.cooldownUntil.getTime() : 0, account.cooldownReason, account.consecutiveErrors, account.flaggedStreak);
     if (account.nextSlotAt) known?.setNextSlot(account.nextSlotAt.getTime());
     return { uk, account };
   }
@@ -396,25 +608,26 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
    * (two requests, two workers, two servers) can never both take the last slot. A database error is NOT swallowed:
    * it reaches the engine, which then posts nothing (fail closed).
    */
-  private async useBudget(tenantId: string, uk: string, kind: 'mp' | 'page', ref = ''): Promise<boolean> {
+  private async useBudget(tenantId: string, uk: string, kind: 'mp' | 'page', ref = '', fbId = ''): Promise<boolean> {
     const limit = kind === 'mp' ? MP_DAILY_MAX : PAGE_DAILY_MAX;
     const since = new Date(Date.now() - WINDOW_MS);
     return this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`fb-budget:${tenantId}:${uk}`}))`;
-      const used = await tx.fbPostAttempt.count({ where: { tenantId, userKey: uk, kind, createdAt: { gt: since } } });
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${budgetLock(tenantId, uk, fbId)}))`;
+      // H3: what this portal login started + what this Facebook account started from any login (c_user)
+      const used = await tx.fbPostAttempt.count({ where: { kind, createdAt: { gt: since }, OR: whoPosted(tenantId, uk, fbId) } });
       if (used >= limit) return false;
-      await tx.fbPostAttempt.create({ data: { tenantId, userKey: uk, kind, ref: String(ref).slice(0, 80) } });
+      await tx.fbPostAttempt.create({ data: { tenantId, userKey: uk, kind, ref: String(ref).slice(0, 80), fbUserId: fbId } });
       return true;
     });
   }
 
   /** used in the rolling 24 hours, per kind (one query), and when the oldest one leaves the window */
-  private async usage(tenantId: string, uk: string): Promise<Usage> {
+  private async usage(tenantId: string, uk: string, fbId = ''): Promise<Usage> {
     const since = new Date(Date.now() - WINDOW_MS);
     // cast: Prisma 7's groupBy overloads do not type-check this call (orderBy / _min combination)
     const g = (await (this.prisma.fbPostAttempt.groupBy as any)({
       by: ['kind'],
-      where: { tenantId, userKey: uk, createdAt: { gt: since } },
+      where: { createdAt: { gt: since }, OR: whoPosted(tenantId, uk, fbId) },
       _count: { _all: true },
       _min: { createdAt: true },
       // Prisma 7: groupBy's TypeScript overload needs an orderBy
@@ -567,14 +780,15 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       const heads = await this.prisma.$queryRaw<HeadRow[]>`
         SELECT DISTINCT ON (j."tenantId", j."userKey")
                j."id", j."tenantId", j."userKey", j."action", j."createdAt",
-               a."cooldownUntil", a."cooldownReason", a."consecutiveErrors", a."nextSlotAt", a."proxy"
+               a."cooldownUntil", a."cooldownReason", a."consecutiveErrors", a."nextSlotAt", a."proxy",
+               a."flaggedStreak", a."warmupPosts"
           FROM "FbQueueJob" j
           JOIN "FbAccount" a ON a."tenantId" = j."tenantId" AND a."userKey" = j."userKey"
          WHERE j."status" = 'PENDING'
-           -- only logins that may start something now: not paused, and past their 5-minute spacing (a check of a
-           -- listing link is not spaced)
+           -- only logins that may start something now: not paused, and past their spacing (listing checks are spaced
+           -- too, with a shorter 60–120 s gap — L2)
            AND (a."cooldownUntil" IS NULL OR a."cooldownUntil" <= NOW())
-           AND (a."nextSlotAt" IS NULL OR a."nextSlotAt" <= NOW() OR j."action" = 'verify')
+           AND (a."nextSlotAt" IS NULL OR a."nextSlotAt" <= NOW())
          ORDER BY j."tenantId", j."userKey", j."createdAt" ASC`;
       if (!heads.length) return;
       const running = (await this.prisma.fbQueueJob.findMany({ where: { status: 'PROCESSING' }, select: { tenantId: true, userKey: true } })) as { tenantId: string; userKey: string }[];
@@ -597,7 +811,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
           continue;
         }
         const slot = Math.max(head.nextSlotAt ? new Date(head.nextSlotAt).getTime() : 0, s ? s.nextSlot() : 0);
-        if (head.action !== 'verify' && slot > Date.now()) continue;
+        if (slot > Date.now()) continue;
         if (s && (s.mpBusy() || !s.idle())) continue; // a Page post or a load runs on this browser: next tick
         if (!s?.isOpen()) {
           if (!roomLeft) continue;
@@ -606,6 +820,14 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
             continue;
           }
         }
+        // H1: an unreadable / invalid / shared proxy (or none while FB_REQUIRE_PROXY is on): Chrome is never started
+        // on the server's own address — this login's waiting jobs are paused with the reason
+        const proxyError = await this.loadProxy(head.tenantId, head.userKey, head.proxy);
+        if (proxyError) {
+          await this.pauseJobs(head.tenantId, head.userKey, proxyError);
+          continue;
+        }
+        this.warmup.set(k, head.warmupPosts || 0);
         // fresh settings for the engine BEFORE the claim: an error here leaves the job PENDING, never orphaned
         await this.mpSettings(head.tenantId);
         // claim it (only one worker ever starts a job), then load the whole job
@@ -615,8 +837,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         if (!job) continue;
         await this.prisma.fbQueueJob.update({ where: { id: job.id }, data: { deadlineAt: deadlineFor(job.action, job.opts) } }).catch(() => undefined);
         const sess = this.session(job.tenantId, job.userKey);
-        this.proxies.set(k, decryptSecret(head.proxy));
-        sess.setCooldown(head.cooldownUntil ? new Date(head.cooldownUntil).getTime() : 0, head.cooldownReason, head.consecutiveErrors);
+        sess.setCooldown(head.cooldownUntil ? new Date(head.cooldownUntil).getTime() : 0, head.cooldownReason, head.consecutiveErrors, head.flaggedStreak);
         if (head.nextSlotAt) sess.setNextSlot(new Date(head.nextSlotAt).getTime());
         this.lastServed.set(k, Date.now());
         if (job.action === PAGE_JOB) await this.startPagePost(sess, job);
@@ -682,7 +903,11 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         runId: o.runId, jobId: job.id, actAs: {}, label: o.label,
       });
     } catch (e) {
-      await fail((e as Error).message || 'Facebook could not be started.');
+      const msg = (e as Error).message || 'Facebook could not be started.';
+      await fail(msg);
+      // M2 / H3: a lost login (24 h pause already started by the engine) or a Facebook account connected elsewhere —
+      // nothing else of this login's queue can be posted
+      if (LOGIN_LOST_RE.test(msg) || IDENTITY_CLASH_RE.test(msg)) await this.clearQueue(job.tenantId, job.userKey, msg);
     }
   }
 
@@ -732,6 +957,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       for (const d of dirs) if (!keep.has(d)) this.removeJobMedia(d);
     }
     await this.prisma.fbPostAttempt.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 7 * 86400_000) } } }).catch(() => undefined);
+    cleanupDebug(DEBUG, Date.now() - DEBUG_KEEP_MS); // L4: problem screenshots older than 7 days
   }
 
   /**
@@ -753,7 +979,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   /** the engine finished a job: its result goes to the database, and the next job can be started */
   private async finishJob(tenantId: string, uk: string, task: { jobId?: string; id: string; action: string }, r: { status: string; outcome: string; error: string; paused?: boolean }) {
     if (!task.jobId) return;
-    const status = r.paused && r.status !== 'done'
+    // M2: Facebook ended the login (Category A: the 24 h pause is already saved) · H3: account connected elsewhere —
+    // this job failed before reaching Facebook, and the rest of the queue is cleared (not paused for later)
+    const ended = LOGIN_LOST_RE.test(r.error || '') || IDENTITY_CLASH_RE.test(r.error || '');
+    const status = ended
+      ? 'FAILED'
+      : r.paused && r.status !== 'done'
       ? 'PAUSED'
       : r.status === 'cancelled'
         ? 'CANCELLED'
@@ -774,11 +1005,25 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     // (published, in review, needs attention, unconfirmed or cut off by a pause: the 48 h lock stays)
     if (task.action === 'publish' && (status === 'FAILED' || status === 'CANCELLED')) await this.releaseVinLock(tenantId, task.id, row?.startedAt ?? null);
     if (status === 'PAUSED') await this.pauseJobs(tenantId, uk);
-    // Facebook logged out: the rest of this login's queue cannot go on
-    if (status === 'FAILED' && /asked for login|Not logged in/i.test(r.error || '')) {
-      await this.cancelJobs(tenantId, uk, 'Facebook asked for login again. Connect Facebook, then post again.');
-    }
+    // Facebook logged out / account connected elsewhere: the rest of this login's queue cannot go on
+    if (ended) await this.clearQueue(tenantId, uk, r.error);
     setTimeout(() => void this.tick(), 300);
+  }
+
+  /**
+   * M2 / H3: every waiting AND cooldown-paused job of this login is cancelled (they would only fail again): the
+   * dealer reconnects Facebook and posts them again.
+   */
+  private async clearQueue(tenantId: string, uk: string, reason: string) {
+    const note = LOGIN_LOST_RE.test(reason) ? LOGIN_LOST_TEXT : IDENTITY_CLASH_RE.test(reason) ? IDENTITY_CLASH_TEXT : reason;
+    await this.cancelJobs(tenantId, uk, note);
+    const paused = (await this.prisma.fbQueueJob.findMany({ where: { tenantId, userKey: uk, status: 'PAUSED', startedAt: null }, select: { id: true, vehicleId: true, action: true } })) as Omit<JobRef, 'tenantId'>[];
+    if (!paused.length) return;
+    await this.prisma.fbQueueJob.updateMany({ where: { id: { in: paused.map((j) => j.id) }, status: 'PAUSED' }, data: { status: 'CANCELLED', error: note, finishedAt: new Date() } });
+    for (const j of paused) {
+      if (j.action === 'publish') this.queueListingWrite(tenantId, j.vehicleId, { status: 'none', error: note }, 'Removed from queue: ' + note);
+      if (j.action === PAGE_JOB) this.removeJobMedia(j.id);
+    }
   }
 
   /** safety pause (or FB Poster switched off): every waiting job of this login stops */
@@ -920,7 +1165,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   async status(tenantId: string, u: AuthUser) {
     const { uk, account } = await this.ctx(tenantId, u);
     const s = this.sessions.get(this.key(tenantId, uk));
-    const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, account.nextSlotAt), this.usage(tenantId, uk)]);
+    const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, account.nextSlotAt), this.usage(tenantId, uk, account.fbUserId)]);
     return this.safetyOf(account, s, q, used);
   }
 
@@ -947,10 +1192,22 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       }
     }
     s?.clearCooldown();
+    // M4: an EARLY resume (the dealer just cleared a checkpoint) starts with a warm-up instead of the whole queue at
+    // once: the first post waits 10 minutes, the next WARMUP_POSTS are spaced at least 15 minutes (one at a time)
+    const early = !!(until || s?.safetyView().cooldownUntil);
+    if (early) {
+      const first = new Date(Math.max(Date.now() + WARMUP_FIRST_MS, account.nextSlotAt ? account.nextSlotAt.getTime() : 0));
+      await this.saveWithRetry('warm-up', () =>
+        this.prisma.fbAccount.update({ where: { id: account.id }, data: { warmupPosts: WARMUP_POSTS, nextSlotAt: first } }),
+      );
+      this.warmup.set(this.key(tenantId, uk), WARMUP_POSTS);
+      s?.setNextSlot(first.getTime());
+      account.nextSlotAt = first;
+    }
     await this.endCooldown(tenantId, uk, account.cooldownUntil);
     setTimeout(() => void this.tick(), 300);
-    const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, account.nextSlotAt), this.usage(tenantId, uk)]);
-    return { ok: true, safety: this.safetyOf({ ...account, cooldownUntil: null, cooldownReason: '', consecutiveErrors: 0 }, s, q, used) };
+    const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, account.nextSlotAt), this.usage(tenantId, uk, account.fbUserId)]);
+    return { ok: true, warmup: early, safety: this.safetyOf({ ...account, cooldownUntil: null, cooldownReason: '', consecutiveErrors: 0 }, s, q, used) };
   }
 
   /** a session whose browser may be started (respects the browser limit) */
@@ -1002,10 +1259,9 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       // from the last cookie check (never waits on Chrome: this endpoint is polled and must answer fast)
       const id: string = typeof s.cachedUserId === 'function' ? s.cachedUserId() : '';
       if (id && id !== a.fbUserId) {
-        a = await this.prisma.fbAccount.update({
-          where: { id: a.id },
-          data: { fbUserId: id, fbName: '', connectedAt: new Date(), actingAs: {}, pages: [], groups: [] },
-        });
+        // H3: connected only when no other portal login on the platform has this Facebook account
+        const bound = await this.bindIdentity(tenantId, uk, a.id, id).catch(() => null);
+        if (bound) a = bound;
       }
       if (id && !a.fbName && !this.nameFetched.has(`${a.id}:${id}`) && s.idle()) {
         this.nameFetched.add(`${a.id}:${id}`);
@@ -1018,7 +1274,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       }
     }
     // the Marketplace queue lives in the database: its waiting list and progress come from there
-    const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, a.nextSlotAt), this.usage(tenantId, uk)]);
+    const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, a.nextSlotAt), this.usage(tenantId, uk, a.fbUserId)]);
     const mp = { ...st.mp, queue: q.queue, running: st.mp.running || q.processing > 0 || q.pending > 0, batch: q.batch };
     // Page posts wait in the database queue now (the engine only holds the one running)
     const postQueue = [...(st.postQueue || []), ...q.pageQueue];
@@ -1105,9 +1361,17 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const { uk, account } = await this.ctx(tenantId, u);
     const v = String(raw || '').trim();
     if (v && !parseProxy(v)) throw new BadRequestException('Use the form host:port or http://user:password@host:port');
+    // H1: one proxy (host:port) belongs to one dealership — two dealerships on the same address get linked by Facebook
+    if (v) {
+      const owners = (await this.proxyOwners(true)).get(proxyHostKey(v));
+      if (owners && [...owners].some((t) => t !== tenantId)) {
+        throw new BadRequestException('This proxy (host:port) is already used by another dealership on the platform. Each dealership needs its own proxy.');
+      }
+    }
     // stored encrypted (it can hold a proxy password); older plain-text values are still read
     await this.prisma.fbAccount.update({ where: { id: account.id }, data: { proxy: encryptSecret(v) } });
-    this.proxies.set(this.key(tenantId, uk), v);
+    this.proxyIndex.at = 0; // rebuilt on the next check
+    await this.loadProxy(tenantId, uk, encryptSecret(v));
     const s = this.session(tenantId, uk);
     if (s.isOpen() && s.idle()) await s.close(); // the next start uses the new proxy
     return { ok: true, restarted: true };
@@ -1184,11 +1448,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   }
 
   async debugFile(tenantId: string, u: AuthUser, file: string) {
-    await this.ctx(tenantId, u); // FB Poster switched on for this dealership, signed-in user
+    // FB Poster switched on for this dealership, signed-in user (checked by ctx below)
     if (!/^[\w-]+\.png$/.test(file)) throw new NotFoundException();
-    const p = join(DEBUG, safe(tenantId), file);
+    const { uk } = await this.ctx(tenantId, u);
+    const p = join(DEBUG, safe(tenantId), safe(uk), file); // L4: only this user's own screenshots
     return readFile(p).catch(() => {
-      throw new NotFoundException('Screenshot not found (screenshots are kept until the server is cleaned up).');
+      throw new NotFoundException('Screenshot not found (screenshots are kept for 7 days).');
     });
   }
 
@@ -1346,7 +1611,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
 
       return await this.serial(this.key(tenantId, uk), async () => {
         // rolling 24 h: posts started + the Pages of posts already waiting / running
-        const [used, q] = await Promise.all([this.usage(tenantId, uk), this.queueView(tenantId, uk, known, account.nextSlotAt)]);
+        const [used, q] = await Promise.all([this.usage(tenantId, uk, account.fbUserId), this.queueView(tenantId, uk, known, account.nextSlotAt)]);
         const pageUsed = used.page + q.pagePending + (known ? known.pendingPagePosts() : 0);
         const left = Math.max(0, PAGE_DAILY_MAX - pageUsed);
         if (targets.length > left) {
@@ -1371,7 +1636,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
               if (copy) {
                 mediaPaths.push(copy.path);
                 tempFiles.push(copy.path);
-              } else mediaPaths.push(f.path);
+              } else if (VIDEO_RE.test(f.path)) mediaPaths.push(f.path); // videos are posted as uploaded
+              // M5: a photo that could not be prepared is left out — never uploaded raw (GPS / camera data)
             }
           } else if (o.startsWith('v:')) {
             if (isPlaceholderUrl(o.slice(2))) continue;
@@ -1617,7 +1883,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         facebookOn: r.syndicateFacebook !== false,
       };
     });
-    const safety = this.safetyOf(account, s, q, await this.usage(tenantId, uk));
+    const safety = this.safetyOf(account, s, q, await this.usage(tenantId, uk, account.fbUserId));
     return {
       vehicles,
       // the rolling 24 h budget: started + queued (both hold a place), out of 5
@@ -1713,7 +1979,13 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const files: string[] = [];
     const temps: string[] = [];
     if (action === 'publish') {
-      // fresh copies with a new file hash for this publish (the stored photos are not changed); placeholders skipped
+      // M5: no image converter = no photos (an original file is never uploaded as it is: GPS / camera data)
+      if (!(await photoToolsReady())) {
+        this.tempPhotos.set(id, []);
+        throw new Error('The photos could not be prepared safely: the image converter (sharp) is not available on the server. Run "npm install" in the backend folder, restart it, then post again.');
+      }
+      // fresh copies with a new file hash and a slightly different look for this publish (the stored photos are not
+      // changed); placeholders skipped; a photo the converter cannot read is left out
       const used = new Set<string>();
       for (const url of (v.images as string[]).filter((u: string) => !isPlaceholderUrl(u)).slice(0, 20)) {
         const got = await this.photoFile(tenantId, url).catch(() => null);
@@ -1785,9 +2057,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const known = this.sessions.get(this.key(tenantId, pre.uk));
     this.assertNotPaused(pre.account, known);
     const uk = pre.uk;
+    // H1: never queue cars for a login whose Chrome may not start (proxy unreadable / invalid / shared / missing)
+    const proxyError = this.proxyErrors.get(this.key(tenantId, uk));
+    if (proxyError) throw new BadRequestException(proxyError);
     // one Publish of this login at a time in this process (a double click); the transaction below also holds a
     // database lock, so even two servers could not both take the last places
-    return this.serial(this.key(tenantId, uk), () => this.publishNow(tenantId, u, uk, ids));
+    return this.serial(this.key(tenantId, uk), () => this.publishNow(tenantId, u, uk, ids, pre.account.fbUserId || ''));
   }
 
   /**
@@ -1799,7 +2074,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
    *  3. the safety limit, the "already in the queue" check, the listing rows and the queue jobs are written in ONE
    *     transaction under the login's advisory lock (plus the partial unique index on open jobs per vehicle).
    */
-  private async publishNow(tenantId: string, u: AuthUser, uk: string, ids: string[]) {
+  private async publishNow(tenantId: string, u: AuthUser, uk: string, ids: string[], fbId = '') {
     await this.mpSettings(tenantId); // fresh settings (writing style, auto publish, spacing)
     const want = [...new Set(ids.map(String))].slice(0, 200);
     const [rows, openJobs, vinUntil, locked] = await Promise.all([
@@ -1920,15 +2195,15 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     if (candidates.length) {
       try {
         accepted = await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`fb-budget:${tenantId}:${uk}`}))`;
-          // used = listings started in the last 24 h + open publish jobs not counted yet
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${budgetLock(tenantId, uk, fbId)}))`;
+          // used = listings started in the last 24 h (this login + this Facebook account anywhere) + open publish jobs not counted yet
           const open = (await tx.fbQueueJob.findMany({
             where: { tenantId, userKey: uk, action: 'publish', status: { in: ['PENDING', 'PROCESSING'] } },
             select: { id: true },
           })) as { id: string }[];
           const [started, counted, stillOpen] = await Promise.all([
-            tx.fbPostAttempt.count({ where: { tenantId, userKey: uk, kind: 'mp', createdAt: { gt: since } } }),
-            open.length ? tx.fbPostAttempt.count({ where: { tenantId, userKey: uk, kind: 'mp', ref: { in: open.map((j) => j.id) }, createdAt: { gt: since } } }) : Promise.resolve(0),
+            tx.fbPostAttempt.count({ where: { kind: 'mp', createdAt: { gt: since }, OR: whoPosted(tenantId, uk, fbId) } }),
+            open.length ? tx.fbPostAttempt.count({ where: { kind: 'mp', ref: { in: open.map((j) => j.id) }, createdAt: { gt: since }, OR: whoPosted(tenantId, uk, fbId) } }) : Promise.resolve(0),
             // a job created for one of these cars since the bulk read (another tab / request)
             tx.fbQueueJob.findMany({ where: { tenantId, vehicleId: { in: candidates.map((c) => c.id) }, status: { in: ['PENDING', 'PROCESSING'] } }, select: { vehicleId: true } }),
           ]);
@@ -2130,4 +2405,25 @@ async function cleanupStaleChrome() {
     if (depth < 2) for (const d of list) if (!d.startsWith('Singleton')) walk(join(dir, d), depth + 1);
   };
   walk(PROFILES, 0);
+}
+
+/** L4: delete problem screenshots older than `before` (ms) under the debug folder (dealership / user folders, old flat files) */
+export function cleanupDebug(root: string, before: number, depth = 0) {
+  let list: string[] = [];
+  try {
+    list = readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const name of list) {
+    const p = join(root, name);
+    try {
+      const st = statSync(p);
+      if (st.isDirectory()) {
+        if (depth < 2) cleanupDebug(p, before, depth + 1);
+      } else if (/\.png$/i.test(name) && st.mtimeMs < before) rmSync(p, { force: true });
+    } catch {
+      /* gone meanwhile */
+    }
+  }
 }

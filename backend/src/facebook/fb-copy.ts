@@ -39,26 +39,149 @@ export const DEFAULT_SETTINGS = {
   aiKey: '',
 };
 
+/* ---------- content guard: what Facebook's spam filters dislike never reaches a listing ----------
+ * Applied to EVERY text that goes to Facebook — template copy, the dealer's own comments, AI-written copy, text the
+ * dealer edited — via plainText():
+ *  - emojis / pictographs removed; "!!!" → "!";
+ *  - links removed (http(s)://…, www.…, example.com/…) — Marketplace listings with outside links get flagged;
+ *  - the same phone number written more than once: only the first one is kept;
+ *  - hype phrases removed ("must see", "call now", "won't last", "guaranteed approval" …);
+ *  - shouting softened: a line written mostly in CAPITALS becomes normal sentence case, a single shouted word in a
+ *    normal sentence is lower-cased. Acronyms and codes stay (AWD, 4WD, SR5, VIN, A/C, anything with a digit), and the
+ *    vehicle's make / model / dealership name keep their normal spelling (Toyota, not toyota).
+ */
+
 /** emojis, pictographs, flags, check marks, stars and their joiners */
 const EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{2190}-\u{21FF}\u{2300}-\u{23FF}\u{1F1E6}-\u{1F1FF}\u{FE0F}\u{200D}\u{20E3}\u{2122}\u{00AE}\u{00A9}]/gu;
-/** plain text for Facebook: no emojis, no shouting headers, no stacked blank lines */
-export function plainText(text) {
-  return String(text || '')
-    .replace(EMOJI_RE, '')
+/** web links: with a scheme, www., or a bare domain with a common ending (never an e-mail address) */
+const URL_RE = /(?<![@\w.-])(?:https?:\/\/|www\.)[^\s<>()"']+|(?<![@\w.-])[a-z0-9][a-z0-9-]{1,62}\.(?:com|net|org|us|biz|info|co|io|ly|me|site|online|shop|store|auto|cars|link|app)(?:\/[^\s<>()"']*)?(?![\w@-])/gi;
+/** a removed link takes its lead-in / tail with it ("Visit … for more details") */
+const LINK_RE = new RegExp(`(?:\\b(?:visit|go to|check(?: us)? out|see|find us)(?: us)?(?: at| on)?\\s+)?(?:${URL_RE.source})(?:\\s+for (?:more|details)(?: details| info| information| photos| pictures)?)?`, 'gi');
+/** North American phone numbers: (540) 555-0101 · 540.555.0101 · +1 540 555 0101 · 5405550101 */
+const PHONE_RE = /(?:\+?1[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]?\d{3}[\s.-]?\d{4}\b/g;
+/** hype / pressure phrases Facebook's filters and buyers read as spam */
+const HYPE = [
+  'must[\\s-]+see', "won[\\u2019']?t last(?: long)?", 'will not last(?: long)?', 'act (?:now|fast|quickly|quick)', 'hurry(?: in| up)?',
+  'call now', 'buy (?:it )?now', "don[\\u2019']?t miss (?:out|this(?: one| deal)?)", 'first come,? first served?', 'guaranteed (?:credit )?approval',
+  'everyone (?:is )?approved', 'no credit check', 'best (?:deal|price)s? in town', 'lowest prices? (?:in town|anywhere|around)',
+  'priced to sell(?: fast| quick(?:ly)?)?', 'limited time(?: offer| only)?', 'today only', 'deal of the (?:day|week|year|century)',
+  'unbeatable(?: prices?| deals?)?', "won[\\u2019']?t find a better deal", 'why pay more', 'cash talks',
+];
+const HYPE_RE = new RegExp(`\\b(?:${HYPE.join('|')})\\b[ \\t]*[!.]*`, 'gi');
+/** acronyms and codes that are written in capitals on purpose */
+const ACRONYMS = new Set(('AWD FWD RWD 4WD 4X4 2WD AC ABS SUV GPS USB LED HID MPG HP VIN CVT DOHC SOHC LTZ LT LS XLT XLE XSE SE LE GT GTI EX LX ' +
+  'SR SR5 TRD SV SL SLT SXT SRT RS SS ST BMW GMC CPO OBO USA DVD CD AM FM TV RV EV PHEV AMG TDI TSI TFSI NAV RAM JBL BOSE ' +
+  'AUX OEM MSRP KBB NADA ATV UTV CDL CARFAX AUTOCHECK NISMO TRX DRW SRW').split(' '));
+/** short everyday words: lower-cased in a shouted sentence (other 2–3 letter capitals are kept as acronyms) */
+const SHORT_WORDS = new Set(('A AN THE AND OR BUT FOR NOR SO YET TO OF IN ON AT BY UP AS IS IT BE DO GO NO MY WE US OUR YOU ' +
+  'ARE WAS HAS HAD NOT ALL ANY CAN GET GOT NEW OLD LOW ONE TWO OWN RUN RAN SEE ITS OFF OUT NOW BUY CAR TOP BIG HOT ' +
+  'FUN DAY WAY TOO WHO HOW WHY YES HIM HER SHE HE ME').split(' '));
+const isAcronymish = (w) => /\d/.test(w) || ACRONYMS.has(w.toUpperCase()) || (w.length <= 3 && !SHORT_WORDS.has(w.toUpperCase()));
+const titleWord = (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+
+/** the spelling names must keep: "TOYOTA" → "Toyota", "BMW" stays BMW, "Crystal Black" as written */
+function canonicalNames(names) {
+  const out = [];
+  for (const raw of names || []) {
+    const n = String(raw || '').trim();
+    if (n.length < 2) continue;
+    out.push(n === n.toUpperCase() ? n.replace(/[A-Za-z]+/g, (p) => (isAcronymish(p) ? p : titleWord(p))) : n);
+  }
+  return out;
+}
+
+/** a shouted line → sentence case, a shouted word → lower case (acronyms, codes and the given names keep their form) */
+function softenCaps(line, names, title) {
+  const words = line.match(/[A-Za-z0-9][A-Za-z0-9'\u2019]*/g) || [];
+  const long = words.filter((w) => w.length >= 2 && !isAcronymish(w));
+  const caps = long.filter((w) => w === w.toUpperCase() && /[A-Z]/.test(w));
+  const shouting = long.length >= 3 && caps.length / long.length >= 0.6;
+  let out = line.replace(/[A-Za-z0-9][A-Za-z0-9'\u2019]*/g, (w) => {
+    if (w !== w.toUpperCase() || !/[A-Z]{2}/.test(w) || isAcronymish(w)) return w;
+    if (title) return titleWord(w); // titles: "TOYOTA TACOMA DELUXE" → "Toyota Tacoma Deluxe"
+    if (shouting || w.length >= 4) return w.toLowerCase();
+    return w;
+  });
+  if (!title && out !== line) {
+    // sentence starts get their capital back ("clean title. runs great" → "Clean title. Runs great")
+    out = out.replace(/(^|[.!?]\s+)([a-z])/g, (m, a, b) => a + b.toUpperCase());
+  }
+  for (const n of canonicalNames(names)) {
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`(?<![A-Za-z0-9#])${esc}(?![A-Za-z0-9])`, 'gi'), n);
+  }
+  return out;
+}
+
+/**
+ * the same phone number more than once: only its LAST appearance stays (the closing "call or text …" line of the
+ * listing), earlier copies — usually in the dealer's comments — go, with a "call" left dangling before them
+ */
+function dedupePhones(text) {
+  const all = [...text.matchAll(PHONE_RE)].map((m) => ({ i: m.index, len: m[0].length, k: m[0].replace(/\D/g, '').slice(-10) }));
+  const last = new Map();
+  for (const m of all) if (m.k.length === 10) last.set(m.k, m.i);
+  let out = text;
+  for (const m of all.reverse()) {
+    if (m.k.length !== 10 || last.get(m.k) === m.i) continue;
+    out = out.slice(0, m.i) + '\u0000' + out.slice(m.i + m.len);
+  }
+  return out
+    .replace(/\b(?:call(?: or text)?|text|phone|tel|contact)(?: us)?(?: at| on)?:?[ \t]*\u0000(?:[ \t]+(?:today|now|anytime|any time|for (?:more )?(?:info|information|details)))?/gi, '')
+    .replace(/\u0000/g, '');
+}
+
+/** tidy what removing words left behind: double spaces, " ,", lone punctuation, empty sentences */
+function tidy(line) {
+  return line
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\b(or|and)\s+(?:or|and)\b/gi, '$1')
+    .replace(/(^|[.!?]\s+)(?:or|and)\s+/gi, '$1')
+    .replace(/\s+(?:or|and)(?=\s*[.,!?]|\s*$)/gi, '')
+    .replace(/\s+([,.!?;:])/g, '$1')
+    .replace(/([,;:])(?=[.!?])/g, '')
+    .replace(/([.!?])(?:\s*[.!?])+/g, '$1')
+    .replace(/\(\s*\)|\[\s*\]/g, '')
+    .replace(/^[\s,.;:!?-]+(?=\S)/, '')
+    .replace(/^[\s,.;:!?-]+$/, '')
+    .trim();
+}
+
+/**
+ * plain text for Facebook (the content guard above). `names`: spellings to keep (make, model, dealership);
+ * `opts.title`: a title line — shouted words become Title Case instead of lower case.
+ */
+export function plainText(text, names = [], opts = {}) {
+  const lines = dedupePhones(String(text || '').replace(EMOJI_RE, '').replace(LINK_RE, ''))
     .split('\n')
     .map((line) => {
-      const l = line.replace(/[ \t]+/g, ' ').trim();
-      // "VEHICLE DETAILS" / "CALL NOW" headers → "Vehicle details" (lines with a VIN or a code keep their capitals)
-      const letters = l.replace(/[^A-Za-z]/g, '');
-      if (letters.length >= 6 && letters === letters.toUpperCase() && /[A-Z]{3,}\s+[A-Z]{2,}/.test(l) && l.length <= 60 && !/\d{3,}/.test(l)) {
-        return l.charAt(0) + l.slice(1).toLowerCase();
-      }
-      return l;
-    })
-    .join('\n')
-    .replace(/([!?])\1+/g, '$1') // "Great deal!!!" → "Great deal!"
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+      const l = tidy(line.replace(HYPE_RE, ' ').replace(/([!?])\1+/g, '$1')); // "Great deal!!!" → "Great deal!"
+      return softenCaps(l, names, !!opts.title);
+    });
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** the names a vehicle's text must keep spelled right */
+export const namesOf = (v, s) => [v && v.make, v && v.model, s && s.dealerName].filter(Boolean);
+
+/**
+ * Default hashtags differ a little per dealership (the same three for every dealer on the platform were a shared
+ * pattern across accounts): three of a pool, chosen by the dealership, plus its city when known.
+ */
+const TAG_POOL = ['#carsforsale', '#usedcars', '#cardealer', '#carshopping', '#preownedcars', '#usedcarsforsale', '#carsales', '#autosales', '#cardeals', '#qualitycars', '#localdealer', '#testdrive', '#nextcar', '#cardealership'];
+export function dealerHashtags(s) {
+  const key = [s && s.dealerName, s && s.city, s && s.phone].map((x) => String(x || '').toLowerCase()).join('|');
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 16777619); }
+  const pool = [...TAG_POOL];
+  const out = [];
+  for (let i = 0; i < 3; i++) {
+    h = Math.imul(h ^ (h >>> 15), 2246822507) >>> 0;
+    out.push(pool.splice(h % pool.length, 1)[0]);
+  }
+  const city = String((s && s.city) || '').split(',')[0].replace(/[^A-Za-z]/g, '');
+  if (city.length >= 3) out.push(`#${city.toLowerCase()}cars`);
+  return out.join(' ');
 }
 
 export function validate(v) {
@@ -130,7 +253,7 @@ function factsOf(v, s) {
     fuel: v.fuelType && !/gas/i.test(v.fuelType) ? lc(v.fuelType) : '', body: lc(v.bodyStyle || ''),
     hist: listJoin(hist), feats, top: (n) => listJoin(feats.slice(0, n)) + (feats.length > n ? ', plus more' : ''), safety,
     doors: String(v.doors || '').trim(), seats: String(v.seats || '').trim(),
-    notes: plainText(String(v.comments || '').slice(0, 1500)),
+    notes: plainText(String(v.comments || '').slice(0, 1500), namesOf(v, s)),
     ids: cap([v.stock && `stock number ${v.stock}`, v.vin && `VIN ${v.vin}`].filter(Boolean).join(', ')),
     phone, addr, cap,
   };
@@ -268,7 +391,7 @@ export function templateFor(v, s) {
 /** the listing text as a salesperson would write it, in the dealership's assigned style ({story} in templates) */
 export function storyText(v, s) {
   const t = templateFor(v, s);
-  return plainText(t.write(factsOf(v, s), seedOf(v, s)));
+  return plainText(t.write(factsOf(v, s), seedOf(v, s)), namesOf(v, s));
 }
 
 /** Platform Admin preview: every style written out for one sample vehicle (with the dealership's own details) */
@@ -280,7 +403,7 @@ export function templateSamples(dealer = {}) {
     features: ['Apple CarPlay', 'Android Auto', 'Sunroof', 'Heated seats', 'Backup camera', 'Remote start'], safetyFeatures: ['Lane keeping assist', 'Adaptive cruise control', 'Collision mitigation braking'],
     owners: '1', accidents: '0', mpg: '32/42', seats: '5', doors: '4', comments: '', certified: false,
   };
-  return COPY_TEMPLATES.map((t) => ({ id: t.id, name: t.name, style: t.style, sample: plainText(t.write(factsOf(v, s), seedOf(v, s))) }));
+  return COPY_TEMPLATES.map((t) => ({ id: t.id, name: t.name, style: t.style, sample: plainText(t.write(factsOf(v, s), seedOf(v, s)), namesOf(v, s)) }));
 }
 
 function tokens(v, s) {
@@ -347,15 +470,18 @@ export function cleanTags(raw) {
 }
 export function templateCopy(v, s) {
   const t = tokens(v, s);
-  const title = plainText(fill(s.titleTemplate || DEFAULT_SETTINGS.titleTemplate, t)).replace(/\s+/g, ' ').trim().slice(0, 100);
+  const title = plainText(fill(s.titleTemplate || DEFAULT_SETTINGS.titleTemplate, t), namesOf(v, s), { title: true }).replace(/\s+/g, ' ').trim().slice(0, 100);
   t.title = title;
   // saved settings that still hold one of our earlier default templates get the plain {story} text
   const tpl = isLegacyDefault(s.descriptionTemplate) ? STORY_TEMPLATE : s.descriptionTemplate;
-  let description = plainText(fill(tpl, t));
+  let description = plainText(fill(tpl, t), namesOf(v, s));
   if (t.processing_fee && !/processing fee/i.test(description)) description += `\n\nProcessing fee: ${t.processing_fee}`;
   // a few relevant hashtags (the dealer's own + make and model), not a wall of tags
   const slug = (x) => String(x || '').replace(/[^A-Za-z0-9]/g, '');
-  const tags = [s.defaultHashtags, slug(v.make), slug(v.make) + slug(v.model)].filter(Boolean).join(' ');
+  // the platform's default tags are varied per dealership; tags the dealer typed are used as they are
+  const own = String(s.defaultHashtags || '').trim();
+  const base = !own || own === DEFAULT_SETTINGS.defaultHashtags ? dealerHashtags(s) : own;
+  const tags = [base, slug(v.make).toLowerCase(), (slug(v.make) + slug(v.model)).toLowerCase()].filter(Boolean).join(' ');
   return { title, description, hashtags: cleanTags(tags).split(' ').slice(0, 6).join(' '), source: 'template' };
 }
 
@@ -403,14 +529,15 @@ export async function aiCopy(v, s) {
   if (!m) throw new Error('AI did not return JSON');
   const out = JSON.parse(m[0]);
   if (!out.title || !out.description) throw new Error('AI response missing title/description');
-  return { title: plainText(String(out.title)).slice(0, 100), description: plainText(String(out.description)).slice(0, 6000), hashtags: cleanTags(out.hashtags), source: 'ai' };
+  // AI text goes through exactly the same content guard as template text (links, phones, hype, capitals, emojis)
+  return { title: plainText(String(out.title), namesOf(v, s), { title: true }).slice(0, 100), description: plainText(String(out.description), namesOf(v, s)).slice(0, 6000), hashtags: cleanTags(out.hashtags), source: 'ai' };
 }
 
 
 // Text that goes into Facebook's Description box (always plain: no emojis, no shouting headers)
 export function fbDescription(v, s) {
   const parts = [];
-  if (v.title) parts.push(v.title);
+  if (v.title) parts.push(plainText(v.title, namesOf(v, s), { title: true }));
   if (v.description) {
     let desc = v.title && v.description.startsWith(v.title) ? v.description.slice(v.title.length).trim() : v.description;
     const fee = v.processingFee ? Number(v.processingFee) : 0;
@@ -421,5 +548,5 @@ export function fbDescription(v, s) {
   }
   if (v.hashtags) parts.push(cleanTags(v.hashtags));
   if (s.disclaimer) parts.push(s.disclaimer);
-  return plainText(parts.filter(Boolean).join('\n\n')).slice(0, 9000);
+  return plainText(parts.filter(Boolean).join('\n\n'), namesOf(v, s)).slice(0, 9000);
 }
