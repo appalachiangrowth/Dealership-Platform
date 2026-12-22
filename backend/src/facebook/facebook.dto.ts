@@ -1,6 +1,7 @@
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsBoolean,
   IsIn,
@@ -144,6 +145,16 @@ export class RefreshQueryDto {
 }
 export class ReportListingDto {
   @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+/** the dealer's approval of one Delete & Relist / Relist: this vehicle, exactly this action */
+export class RefreshApprovalDto {
+  @IsString() @MaxLength(80) id!: string;
+  @IsIn(['delete_and_relist', 'relist']) action!: 'delete_and_relist' | 'relist';
+}
+/** POST mp/refresh: vehicle ids + approvals */
+export class RefreshListingsDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(300) @IsString({ each: true }) @MaxLength(80, { each: true }) ids!: string[];
+  @IsOptional() @IsArray() @ArrayMaxSize(300) @ValidateNested({ each: true }) @Type(() => RefreshApprovalDto) approved?: RefreshApprovalDto[];
 }
 export class RemoveListingDto {
   @IsOptional() @IsIn(['sold', 'delete']) mode?: 'sold' | 'delete';

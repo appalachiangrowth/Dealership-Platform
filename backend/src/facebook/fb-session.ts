@@ -37,6 +37,8 @@ export const SAFETY = {
   MAX_ERRORS: 2,
   /** vehicles in a row Facebook flags as similar / duplicate that pause the account */
   MAX_FLAGGED: 3,
+  /** refresh jobs (Facebook's own Renew / Relist): exactly this pause between two vehicles */
+  REFRESH_GAP_MS: 120_000,
   /** "Check listing" (verify) jobs only open a page, but are still spaced: 60–120 s after the last action (L2) */
   VERIFY_GAP_MS: [60_000, 120_000],
 };
@@ -103,7 +105,7 @@ export const PAUSED_NOTE = 'Waiting for the cooldown to end — it is posted by 
 /** the car that was being posted when the cooldown started: it may or may not be on Facebook, so never re-sent by itself */
 export const PAUSED_RUNNING_NOTE = 'This car was being posted when the cooldown started. Check Facebook, then post it again if it is not there.';
 /** failures that say nothing about the account (the dealer stopped it, a manual step timed out, a Page setting) */
-const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not|already connected to another FB Poster login|proxy|photos could not be prepared/i;
+const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|^Refresh skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not|already connected to another FB Poster login|proxy|photos could not be prepared/i;
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.3gp', '.wmv', '.mpg', '.mpeg', '.flv', '.ogv']);
 const isVideoFile = (f) => VIDEO_EXT.has(path.extname(f).toLowerCase());
 const clamp = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
@@ -251,8 +253,10 @@ export function createFbSession(opts) {
   /** a post was made (or tried) on Facebook: the next one waits the human safety spacing */
   function markPosted(light = false) {
     if (light) {
-      // a listing check (only a page load): a short 60–120 s gap, never shortening a longer one already set
-      const at = Date.now() + rand(SAFETY.VERIFY_GAP_MS[0], SAFETY.VERIFY_GAP_MS[1]);
+      // a listing check (only a page load): a short 60–120 s gap; a refresh: 2 minutes (the 15-minute warm-up gap
+      // holds for it too). Never shortening a longer one already set
+      const at = Date.now() + (light !== 'refresh' ? rand(SAFETY.VERIFY_GAP_MS[0], SAFETY.VERIFY_GAP_MS[1])
+        : hooks.warmingUp && hooks.warmingUp() ? Math.max(gapMs(), SAFETY.REFRESH_GAP_MS) : SAFETY.REFRESH_GAP_MS);
       if (at <= safety.nextSlotAt) return;
       safety.nextSlotAt = at;
       try { hooks.onSlot && hooks.onSlot(new Date(at), true); } catch (e) {}
@@ -2788,8 +2792,377 @@ export function createFbSession(opts) {
         log(`Marketplace: listing check for ${v.year} ${v.make} ${v.model}: ${st}`);
       }
 
+      // ================================================================ Facebook's own refresh actions
+      /**
+       * Only the four actions Facebook itself offers on a listing are read and clicked, best one first:
+       * Renew → Renew Again → Delete & Relist → Relist. The text must be exactly one of them; anything that says
+       * promote / boost (paid) is never looked at. The last two need the dealer's approval of exactly that action.
+       */
+      const NATIVE_ORDER = ['renew', 'renew_again', 'delete_and_relist', 'relist'];
+      const best = (a, b) => (!a ? b : !b ? a : NATIVE_ORDER.indexOf(a) <= NATIVE_ORDER.indexOf(b) ? a : b);
 
-    return { publishVehicle, updateListing, removeListing, verifyListing, removeOverlay };
+      /** runs inside the Facebook page (one function, so all helpers travel with it) */
+      function nativeDom(op, arg, want) {
+        const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1 && getComputedStyle(e).visibility !== 'hidden'; };
+        const off = (e) => e.getAttribute('aria-disabled') === 'true' || e.hasAttribute('disabled');
+        const PAID = /promot|boost|sponsor|advert|\bads?\b/i;
+        const MAP = {
+          renew: 'renew', 'renew again': 'renew_again', 'delete and relist': 'delete_and_relist', 'delete listing and relist': 'delete_and_relist', relist: 'relist',
+        };
+        const clean = (t) => String(t || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+        const toAction = (t) => {
+          const n = clean(t).replace(/\s+/g, ' ').toLowerCase().replace(/&/g, ' and ').replace(/\bre-list/g, 'relist').replace(/\s+/g, ' ').trim()
+            .replace(/ (this |your |the )?(listing|item|vehicle)$/, '');
+          return Object.prototype.hasOwnProperty.call(MAP, n) ? MAP[n] : null;
+        };
+        const actionOf = (e) => {
+          const text = `${e.innerText || ''} ${e.getAttribute('aria-label') || ''}`;
+          if (PAID.test(text) || off(e)) return null;
+          return toAction(e.innerText) || toAction(e.getAttribute('aria-label'));
+        };
+        const pick = (els) => {
+          const order = ['renew', 'renew_again', 'delete_and_relist', 'relist'];
+          for (const a of order) { const e = els.find((x) => actionOf(x) === a); if (e) return { action: a, el: e }; }
+          return { action: null, el: null };
+        };
+        const BTN = '[role="button"], button, a[role="link"], [role="menuitem"]';
+        const buttons = (root) => Array.from(root.querySelectorAll(BTN)).filter((e) => vis(e) && !e.closest('#__mp_overlay'));
+        const LINKS = 'a[href*="/marketplace/item/"], a[href*="listing_id="]';
+        const idOf = (a) => { const m = a.href.match(/marketplace\/item\/(\d+)/) || a.href.match(/[?&]listing_id=(\d+)/); return m ? m[1] : ''; };
+        const idsIn = (root) => new Set(Array.from(root.querySelectorAll(LINKS)).map(idOf).filter(Boolean));
+        const isMenu = (e) => {
+          const t = String(e.getAttribute('aria-label') || e.innerText || '').trim().toLowerCase();
+          if (PAID.test(t)) return false;
+          if (/^(see )?(more|more options|more actions|options|actions|menu)( (for|on) .*)?$/.test(t)) return true;
+          return e.getAttribute('aria-haspopup') === 'menu' && /^[.…⋯·•\s]*$/.test(t);
+        };
+        // a button inside a button of the same kind is one button
+        const outer = (e, same) => { for (let p = e.parentElement; p; p = p.parentElement) if (p.matches(BTN) && same(p)) return false; return true; };
+        const menus = (root) => buttons(root).filter((e) => isMenu(e) && outer(e, isMenu));
+        const dup = (root) => {
+          const n = {};
+          const kind = (e) => actionOf(e) || (/^mark as sold/i.test(clean(e.innerText)) ? 'sold' : '');
+          for (const b of buttons(root)) {
+            const k = kind(b);
+            if (k && outer(b, (p) => kind(p) === k) && (n[k] = (n[k] || 0) + 1) > 1) return true;
+          }
+          return false;
+        };
+        /** the card of ONE listing: as wide as possible, but never holding a second listing, menu or action button */
+        const boxOf = (id) => {
+          let out = null;
+          for (const a of Array.from(document.querySelectorAll(LINKS)).filter((x) => idOf(x) === id && vis(x))) {
+            let box = a;
+            for (let p = a.parentElement; p && p !== document.body && p.getAttribute('role') !== 'main'; p = p.parentElement) {
+              if (idsIn(p).size > 1 || p.getBoundingClientRect().height > 640 || menus(p).length > 1 || dup(p)) break;
+              box = p;
+            }
+            if (!out || buttons(box).length > buttons(out).length) out = box;
+          }
+          return out;
+        };
+        const issueOf = (box) => {
+          const RULES = [
+            ['duplicate', /duplicate|similar listing|similar to (a|an|another|one of)/i],
+            ['flagged', /reject|violat|commerce polic|removed by facebook|was removed|not approved|declined|flagged/i],
+            ['needs_attention', /needs attention|action (needed|required)|not visible to buyers|isn.t visible|not published|(wasn|couldn).t (be )?published/i],
+          ];
+          const lines = String(box.innerText || '').split('\n').map((x) => x.trim()).filter((x) => x && x.length < 220);
+          for (const [code, re] of RULES) { const l = lines.find((x) => re.test(x)); if (l) return { issue: code, issueText: l.slice(0, 200) }; }
+          return { issue: '', issueText: '' };
+        };
+        const openMenu = () => Array.from(document.querySelectorAll('[role="menu"]')).filter(vis).pop() || null;
+        const dialogs = () => Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).filter(vis);
+
+        if (op === 'cards') {
+          const all = idsIn(document);
+          const cards = [];
+          for (const id of arg) {
+            if (!all.has(id)) continue;
+            const box = boxOf(id);
+            if (!box) continue;
+            cards.push({ id, action: pick(buttons(box)).action, menu: menus(box).length > 0, text: String(box.innerText || '').slice(0, 600), ...issueOf(box) });
+          }
+          return { total: all.size, cards };
+        }
+        if (op === 'ids') return [...idsIn(document)];
+        if (op === 'menuButton') { const b = boxOf(arg); return b ? menus(b)[0] || null : null; }
+        if (op === 'cardAction') { const b = boxOf(arg); return b ? buttons(b).find((e) => actionOf(e) === want) || null : null; }
+        if (op === 'menuRead') { const m = openMenu(); return m ? { open: true, action: pick(buttons(m)).action } : { open: false, action: null }; }
+        if (op === 'menuAction') { const m = openMenu(); return m ? buttons(m).find((e) => actionOf(e) === want) || null : null; }
+        if (op === 'confirm') {
+          // Facebook's own confirmation of the same action — never an upsell, a payment or a plain "Delete"
+          for (const d of dialogs().reverse()) {
+            const bs = buttons(d);
+            const same = bs.find((e) => actionOf(e) === want);
+            if (same) return same;
+            const t = d.innerText || '';
+            if (PAID.test(t) || /budget|payment|per day/i.test(t) || !/renew|re-?list/i.test(t)) continue;
+            const ok = bs.find((e) => !off(e) && /^(confirm|continue|yes|ok)$/i.test(clean(e.innerText || e.getAttribute('aria-label'))));
+            if (ok) return ok;
+          }
+          return null;
+        }
+        if (op === 'says') {
+          return Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [aria-live]')).filter(vis).map((d) => d.innerText || '').join('\n').slice(0, 3000);
+        }
+        return null;
+      }
+      /** runs inside the page on the button about to be clicked */
+      function nativeDomActionCheck(e) {
+        const t = `${e.innerText || ''} ${e.getAttribute('aria-label') || ''}`;
+        const r = e.getBoundingClientRect();
+        return /renew|re-?list/i.test(t) && !/promot|boost|sponsor|advert|\bads?\b/i.test(t) && e.getAttribute('aria-disabled') !== 'true' && !e.hasAttribute('disabled') && r.width > 1 && r.height > 1;
+      }
+      const dom = (op, arg, want) => page().evaluate(nativeDom, op, arg, want);
+      const domEl = async (op, arg, want) => { const h = await page().evaluateHandle(nativeDom, op, arg, want).catch(() => null); return h ? h.asElement() : null; };
+      const stopCheck = () => { if (mpCancel) throw new Error(breakerOn() ? `Posting is paused: ${safety.reason}` : 'Stopped by you.'); };
+
+      async function openSelling() {
+        await page().goto('https://www.facebook.com/marketplace/you/selling', { waitUntil: 'domcontentloaded' });
+        await page().waitForSelector('a[href*="/marketplace/item/"], a[href*="listing_id="]', { timeout: 12000 }).catch(() => {});
+        await sleep(rand(1200, 2500));
+        await riskGuard();
+      }
+      async function closeMenu() {
+        for (let i = 0; i < 2 && (await dom('menuRead').catch(() => ({ open: false }))).open; i++) {
+          await page().keyboard.press('Escape').catch(() => {});
+          await sleep(rand(300, 700));
+        }
+      }
+      /** opens the card's "more options" menu with a real mouse click; false = it did not open */
+      async function openCardMenu(id) {
+        // twice at most: Facebook redraws the list while it loads, and the first click can miss
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await closeMenu();
+          const h = await domEl('menuButton', id);
+          if (!h || !(await hoverTo(page(), h).catch(() => null))) continue;
+          await page().mouse.down();
+          await sleep(rand(60, 140));
+          await page().mouse.up();
+          for (let i = 0; i < 12; i++) {
+            await sleep(250);
+            if ((await dom('menuRead')).open) { await sleep(rand(250, 600)); return true; }
+          }
+        }
+        return false;
+      }
+      /** the best action Facebook offers on a card. known: false = its menu did not open, so nothing can be said */
+      async function offeredOn(card, keepOpen) {
+        if (card.action === 'renew' || !card.menu) return { known: true, action: card.action, from: 'card' };
+        if (!(await openCardMenu(card.id))) return { known: !!card.action, action: card.action, from: 'card' };
+        const m = await dom('menuRead');
+        const action = best(card.action, m.action);
+        const from = action && action === card.action ? 'card' : 'menu';
+        if (!keepOpen || from === 'card' || !action) await closeMenu();
+        return { known: true, action, from };
+      }
+      /** scrolls "Your listings" and calls onCard once for each wanted id that shows up; false = stopped by the time limit */
+      async function walkCards(ids, onCard, until) {
+        const left = new Set(ids);
+        let quiet = 0, total = 0;
+        for (let round = 0; round < 150 && left.size; round++) {
+          stopCheck();
+          const r = await dom('cards', [...left]);
+          for (const c of r.cards) {
+            stopCheck();
+            if (Date.now() > until) return false;
+            left.delete(c.id);
+            await onCard(c);
+          }
+          if (r.cards.length || r.total > total) quiet = 0;
+          else if (++quiet >= 4) break; // nothing new after four scrolls: the end of the list
+          total = r.total;
+          await page().mouse.move(rand(520, 760), rand(420, 620)).catch(() => {});
+          await page().mouse.wheel({ deltaY: rand(700, 1200) }).catch(() => {});
+          await sleep(rand(700, 1500));
+        }
+        return true;
+      }
+
+      /**
+       * Background check of "Your listings": which of the four actions Facebook offers per saved listing id, and any
+       * warning on it. Reads only — nothing on a listing is changed. A card whose menu did not open is reported as
+       * not checked; a check that ran out of time or matched nothing is reported as incomplete.
+       */
+      async function scanRefresh(v) {
+        const ids = [...new Set((v.targets || []).map((t) => String(t.fbId)).filter(Boolean))];
+        const until = Date.now() + 14 * 60000;
+        const found = new Map();
+        log(`Refresh check: reading "Your listings" (${ids.length} saved listing${ids.length === 1 ? '' : 's'})...`);
+        const read = (fallback) => async (c) => {
+          const o = await offeredOn(c, false);
+          found.set(c.id, { fbId: c.id, checked: o.known, action: o.action, issue: c.issue || fallback, issueText: c.issueText || (fallback ? 'Needs attention' : '') });
+          if (found.size % 8 === 0) await riskGuard();
+          await sleep(rand(600, 1600));
+        };
+        await openSelling();
+        let complete = await walkCards(ids, read(''), until);
+        const missing = ids.filter((id) => !found.has(id));
+        if (complete && missing.length) {
+          await page().mouse.wheel({ deltaY: -20000 }).catch(() => {});
+          await sleep(rand(600, 1200));
+          if (await openNeedsAttention()) complete = await walkCards(missing, read('needs_attention'), until);
+        }
+        await riskGuard();
+        if (ids.length && !found.size) {
+          complete = false;
+          log(`Refresh check: none of the saved listings was found in "Your listings" (screenshot ${await shot('mp_refresh_scan')}).`);
+        }
+        const results = [...found.values()];
+        await hooks.onRefreshScan({ results, complete, wanted: ids });
+        log(`Refresh check finished: ${results.length} of ${ids.length} listings found, ${results.filter((r) => r.action).length} can be refreshed.`);
+      }
+
+      async function findCard(id) {
+        let card = null;
+        const take = async (c) => { card = c; };
+        const until = Date.now() + 5 * 60000;
+        await walkCards([id], take, until);
+        if (!card) {
+          await page().mouse.wheel({ deltaY: -20000 }).catch(() => {});
+          await sleep(rand(500, 1000));
+          if (await openNeedsAttention()) await walkCards([id], take, until);
+        }
+        return card;
+      }
+
+      /** the new listing of a relisted car: an id that was not there before, on a card that shows this car */
+      async function findRelisted(v, skip) {
+        const words = [String(v.year), String(v.make), String(v.model || '').split(' ')[0]].map((w) => w.toLowerCase()).filter(Boolean);
+        const look = async (fallback) => {
+          for (let i = 0; i < 2; i++) { await page().mouse.wheel({ deltaY: 1200 }).catch(() => {}); await sleep(rand(400, 800)); }
+          const ids = (await dom('ids')).filter((id) => !skip.has(id));
+          const c = (await dom('cards', ids)).cards.find((x) => words.every((w) => x.text.toLowerCase().includes(w)));
+          if (!c) return null;
+          const review = !c.issue && /under review|being reviewed|pending review|in review/i.test(c.text);
+          return { fbId: c.id, url: `https://www.facebook.com/marketplace/item/${c.id}/`, review, flagged: c.issueText || (review ? '' : fallback) };
+        };
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          stopCheck();
+          await openSelling();
+          let hit = await look('');
+          if (!hit && attempt >= 2 && (await openNeedsAttention())) hit = await look('Needs attention');
+          if (hit) return hit;
+          await sleep(3000);
+        }
+        return null;
+      }
+
+      const NATIVE_TEXT = { renew: 'Renew', renew_again: 'Renew Again', delete_and_relist: 'Delete & Relist', relist: 'Relist' };
+      const REFRESH_OFF = { refreshEligible: false, refreshActionType: null };
+
+      /**
+       * One refresh through Facebook's own button. What Facebook offers is read again right before the click; an
+       * action that needs approval is clicked only when the dealer approved exactly that action.
+       * "Refresh skipped: …" = nothing was clicked (not an account problem).
+       */
+      async function refreshListing(v, opts) {
+        const id = String((v.listing && v.listing.fbId) || '');
+        if (!id) throw new Error('Refresh skipped: this vehicle has no saved Facebook listing. Paste the listing link first.');
+        mpActive = { vehicleId: v.id, action: 'refresh' }; emit({ type: 'mp', active: mpActive });
+        mpStep('Finding the listing on Facebook');
+        await openSelling();
+        const card = await findCard(id);
+        if (!card) throw new Error('Refresh skipped: the listing was not found in "Your listings" on Facebook. Use "Check listing on Facebook".');
+        const offer = await offeredOn(card, true);
+        if (!offer.known) throw new Error('Refresh skipped: the options of this listing did not open on Facebook. Try again later.');
+        const action = offer.action;
+        if (!action) {
+          setListing(v, { ...REFRESH_OFF, lastRefreshCheckedAt: now() });
+          throw new Error('Refresh skipped: Facebook does not offer a refresh for this listing right now.');
+        }
+        const label = NATIVE_TEXT[action];
+        const destructive = action === 'delete_and_relist' || action === 'relist';
+        if (destructive) {
+          if (!opts || opts.approved !== action) {
+            await closeMenu();
+            setListing(v, { refreshEligible: true, refreshActionType: action, lastRefreshCheckedAt: now() });
+            throw new Error(`Refresh skipped: Facebook now offers "${label}" for this vehicle, which needs your approval. Press Refresh again to approve it.`);
+          }
+          // second identity check before something is deleted: the card must show this car
+          const t = card.text.toLowerCase();
+          if (!v.year || !v.make || !t.includes(String(v.year)) || !t.includes(String(v.make).toLowerCase())) {
+            await closeMenu();
+            throw new Error(`Refresh skipped: the listing on Facebook does not show "${v.year || ''} ${v.make || ''}". Check the saved listing link.`);
+          }
+        }
+        stopCheck();
+        await riskGuard();
+        const before = new Set([...(await dom('ids')), ...knownIds(v), id]);
+        const h = await domEl(offer.from === 'menu' ? 'menuAction' : 'cardAction', id, action);
+        // read the button once more: exactly this action, not paid, not disabled
+        if (!h || (await h.evaluate(nativeDomActionCheck)) !== true) throw new Error(`Refresh skipped: the "${label}" button could not be found again. Try again later.`);
+        mpStep(`Pressing ${label}`);
+        try { await submitClick(page(), h, label); } catch (e) { throw new Error(`Refresh skipped: Facebook's "${label}" button could not be clicked safely.`); }
+        if (destructive) v.refreshClicked = true;
+        log(`Marketplace: pressed Facebook's "${label}" for ${v.year} ${v.make} ${v.model}.`);
+
+        // Facebook's own confirmation (and, for a relist, its prefilled form: Next → Publish)
+        const DONE = /\b(renewed|relisted)\b|listing (is|was|has been) (published|live)/i;
+        let said = false, presses = 0, quiet = 0;
+        const end = Date.now() + (destructive ? 120000 : 25000);
+        while (Date.now() < end && quiet < (destructive ? 8 : 4)) {
+          stopCheck();
+          await sleep(1000);
+          await riskGuard();
+          const msg = await dom('says').catch(() => '');
+          const bad = (msg.match(/(couldn.t (renew|relist|publish|delete)[^.\n]*|something went wrong[^.\n]*|you can.t (renew|relist|list|post|sell)[^.\n]*)/i) || [])[0];
+          if (bad) throw new Error('Facebook said: "' + bad.trim() + '"');
+          if (DONE.test(msg)) { said = true; break; }
+          const c = presses < 3 ? await domEl('confirm', null, action) : null;
+          if (c) { presses++; quiet = 0; await submitClick(page(), c, label); continue; }
+          if (destructive && /\/marketplace\/(create|edit|composer)/.test(page().url())) {
+            quiet = 0;
+            const b = (await findFbButton(['publish', 'relist'])) || (await findFbButton(['next']));
+            if (b && !b.disabled) { await submitClick(page(), b.h, 'Publish'); await sleep(rand(2000, 3500)); }
+            continue;
+          }
+          quiet++;
+        }
+
+        mpStep('Confirming on Facebook');
+        const fine = { ...REFRESH_OFF, lastRefreshedAt: now(), lastRefreshCheckedAt: now(), refreshError: '', fbIssue: '', fbIssueText: '' };
+        if (!destructive) {
+          await openSelling();
+          const again = await findCard(id);
+          const o = again ? await offeredOn(again, false) : { known: false };
+          if (!said && (!o.known || o.action === action)) {
+            throw new Error(`"${label}" was pressed, but Facebook does not confirm it yet (screenshot ${await shot('mp_refresh')}). Check the listing on Facebook.`);
+          }
+          setListing(v, fine, `Refreshed on Facebook: ${label}`);
+          log(`Marketplace: refreshed ✓ (${label}).`);
+          return;
+        }
+        // relisted: Facebook usually gives the listing a new id. Listings that were there before are skipped.
+        const hit = await findRelisted(v, before);
+        if (hit) {
+          const link = { url: hit.url, fbId: hit.fbId, postedPrice: v.price, publishedAt: now(), checkedAt: now() };
+          if (hit.flagged) {
+            const s = await shot('mp_needs_attention');
+            setListing(v, fine);
+            flagVehicle(v, hit.flagged, link, s);
+            return;
+          }
+          setListing(v, { ...fine, ...link, status: hit.review ? 'in_review' : 'published', error: '', retryAfter: null }, `Refreshed on Facebook: ${label}. New listing link: ${hit.url}`);
+          log(`Marketplace: relisted ✓ ${hit.url}`);
+          return;
+        }
+        await openSelling();
+        const old = await findCard(id);
+        const o = old ? await offeredOn(old, false) : null;
+        if (old && (said || (o.known && o.action !== action))) {
+          setListing(v, fine, `Refreshed on Facebook: ${label} (same listing link)`);
+          return;
+        }
+        if (old) throw new Error(`"${label}" was pressed, but Facebook still shows the old listing (screenshot ${await shot('mp_refresh')}). Check it on Facebook.`);
+        setListing(v, {
+          ...fine, status: 'unconfirmed', url: '', fbId: '',
+          error: `${label} was done, but the new listing link was not found yet. Open Facebook, copy the listing link and paste it here.`,
+        }, `${label} done, new listing link not found yet`);
+      }
+
+    return { publishVehicle, updateListing, removeListing, verifyListing, scanRefresh, refreshListing, removeOverlay };
   })();
   S.page = () => page;
 
@@ -2804,7 +3177,7 @@ export function createFbSession(opts) {
    */
   let batch = null;
   let batchSeq = 0;
-  const ACTION_TEXT = { publish: 'Listing', update: 'Updating the price of', sold: 'Marking as sold', delete: 'Deleting the listing of', verify: 'Checking' };
+  const ACTION_TEXT = { publish: 'Listing', update: 'Updating the price of', sold: 'Marking as sold', delete: 'Deleting the listing of', verify: 'Checking', refresh: 'Refreshing', refresh_scan: 'Checking' };
   const ended = (it) => ['done', 'attention', 'failed', 'cancelled'].includes(it.status);
   function batchItem(id, action) {
     if (!batch) return null;
@@ -2895,11 +3268,13 @@ export function createFbSession(opts) {
           }
           if (batch) batch.nextAt = null;
           if (mpCancel) throw new Error(breakerOn() ? `Posting is paused: ${safety.reason}` : 'Stopped by you.');
-          busy = true; busyWhat = 'Marketplace'; mpCancel = false; S.lastAction = Date.now(); // claimed right after the wait
+          busy = true; busyWhat = task.action === 'refresh_scan' ? 'Marketplace refresh check' : 'Marketplace'; mpCancel = false; S.lastAction = Date.now(); // claimed right after the wait
           try {
             // the login first (M2): a lost login pauses the account at once and uses no daily slot
             mpStep('Starting Facebook');
-            await needLogin(true); // starts Chrome with the saved login when it is asleep
+            // (the background check posts nothing: a lost login only ends the check, it does not start the 24 h pause)
+            if (task.action === 'refresh_scan') await needLogin().catch((e) => { throw new Error(S.loginLost ? 'Facebook is not connected any more. Open FB Poster and connect Facebook again.' : e.message); });
+            else await needLogin(true); // starts Chrome with the saved login when it is asleep
             // one Facebook account = one portal login on the platform (H3); also binds the account the limits count on
             const fbId = await fbUserId();
             if (hooks.checkIdentity) await hooks.checkIdentity(fbId);
@@ -2915,12 +3290,14 @@ export function createFbSession(opts) {
             else if (task.action === 'update') await MP.updateListing(v, task.opts || {});
             else if (task.action === 'sold' || task.action === 'delete') await MP.removeListing(v, task.action);
             else if (task.action === 'verify') await MP.verifyListing(v);
+            else if (task.action === 'refresh') await MP.refreshListing(v, task.opts || {});
+            else if (task.action === 'refresh_scan') await MP.scanRefresh(v);
           } finally {
             busy = false; busyWhat = ''; mpActive = null;
             await MP.removeOverlay();
           }
           finishItem(it, 'done');
-          noteOutcome(true);
+          if (task.action !== 'refresh_scan') noteOutcome(true); // a check that only reads does not reset the error streak
         } catch (caught) {
           let e = caught;
           // right after any error: is it the account? (checkpoint, block dialog, logout) → safety pause, no retry
@@ -2938,11 +3315,15 @@ export function createFbSession(opts) {
           } else if (e.accountRisk || (breakerOn() && /paused/i.test(e.message))) {
             finishItem(it, 'cancelled', PAUSED_RUNNING_NOTE);
             if (task.action === 'publish') hooks.setListing(v.id, { status: 'paused', error: PAUSED_RUNNING_NOTE }, 'Paused: the cooldown started while this car was being posted');
+            else if (task.action === 'refresh' && v.refreshClicked) hooks.setListing(v.id, { refreshEligible: false, refreshActionType: null, refreshError: 'The cooldown started during the relist. Check this listing on Facebook.' }, 'Refresh stopped by the cooldown');
           } else {
             finishItem(it, /Stopped by you/.test(e.message) ? 'cancelled' : 'failed', e.message);
             if (task.action === 'publish') hooks.setListing(v.id, { status: /Daily safety limit/.test(e.message) ? 'none' : 'failed', error: e.message }, 'Failed: ' + e.message);
-            else hooks.setListing(v.id, { error: e.message }, `${task.action} failed: ${e.message}`);
-            noteOutcome(false, e);
+            else if (task.action === 'refresh') {
+              // after an approved relist was pressed it is never offered again without a new check
+              if (!/Stopped by you/.test(e.message) || v.refreshClicked) hooks.setListing(v.id, { refreshError: e.message.replace(/^Refresh skipped: /, ''), ...(v.refreshClicked ? { refreshEligible: false, refreshActionType: null } : {}) }, `Refresh failed: ${e.message.replace(/^Refresh skipped: /, '')}`);
+            } else if (task.action !== 'refresh_scan') hooks.setListing(v.id, { error: e.message }, `${task.action} failed: ${e.message}`);
+            if (task.action !== 'refresh_scan') noteOutcome(false, e);
             if (/Stopped by you|login|Not logged in/i.test(e.message)) dropQueue(/Stopped by you/.test(e.message) ? '' : 'Facebook asked for login again. Connect Facebook, then retry.');
           }
         } finally {
@@ -2950,7 +3331,8 @@ export function createFbSession(opts) {
           taskDone(task, it);
         }
         // something was done on Facebook: the next post waits the human safety spacing (4–6 minutes; 60–120 s after a check)
-        if (touched && spaced(task.action)) markPosted(task.action === 'verify');
+        // (2 minutes after a refresh; none of these count as a new post)
+        if (touched && spaced(task.action)) markPosted(task.action === 'refresh' ? 'refresh' : task.action === 'verify' || task.action === 'refresh_scan');
         if (queue.length && !breakerOn()) log(`Marketplace: ${queue.length} vehicle${queue.length === 1 ? '' : 's'} left in the safe queue.`);
       }
     } finally {

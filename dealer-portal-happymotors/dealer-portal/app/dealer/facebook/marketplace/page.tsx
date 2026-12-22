@@ -5,11 +5,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Info, ChevronDown } from 'lucide-react';
 import { mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
-import { fb, fbLeft, useFb, type FbSafety } from '@/lib/facebook';
+import { fb, fbLeft, fbPaused, useFb, type FbSafety } from '@/lib/facebook';
 import { Badge, Button, Card, Drawer, Empty, Field, Input, Modal, Select, Textarea, Toggle, cx, ErrorBox, Loading } from '@/components/ui';
 import { useToast } from '@/components/toast';
 import { FbActivity } from '@/components/fb/FbChrome';
-import { FbRefresh } from '@/components/fb/FbRefresh';
+import {
+  ON_FACEBOOK, RefreshAllButton, RefreshApprovalModal, RefreshButton, RefreshCheckLine, RefreshIssues, listingIssue, needsApproval, refreshOff,
+  type RefreshApproval, type RefreshCheck,
+} from '@/components/fb/FbRefresh';
 import { CrossDealerVinModal, MpListingStatus, crossDealerOf, fbBlockReason, publishErrors, safeHttps, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type Listing = {
@@ -17,11 +20,16 @@ type Listing = {
   postedBy: string; mine: boolean; history: { at: string; note: string }[];
   /** Facebook flagged this car (similar / duplicate / needs attention): not posted again before this time */
   retryAfter: string | null;
+  /** Facebook offers one of its own refresh actions on this listing (found by the background check) */
+  refreshEligible: boolean; refreshActionType: string | null; lastRefreshedAt: string | null;
+  fbIssue: string; fbIssueText: string; refreshError: string;
 };
 type Copy = { title: string; description: string; hashtags: string; copySource: string; fbCondition: string; cleanTitle: boolean };
 type V = {
   id: string; status: string; title: string; year: number | null; make: string; model: string; trim: string; stock: string; vin: string;
   price: number | null; mileage: number | null; photo: string; photos: number; missing: string[]; copy: Copy; listing: Listing; queued: boolean;
+  /** the queued job is a refresh, not a new post */
+  refreshing?: boolean;
   /** place in the safe queue (1 = next), 0 = not queued */
   queuePosition: number;
   /** 48 h VIN guard: this dealership posted this VIN recently (ISO), null = free */
@@ -30,6 +38,7 @@ type V = {
 type Data = {
   vehicles: V[]; publishedToday: number; dailyLimit: number; autoPublish: string; active: { vehicleId: string; action: string } | null; queue: { id: string; action: string }[];
   safety?: FbSafety;
+  refresh?: RefreshCheck;
 };
 type Settings = {
   titleTemplate: string; descriptionTemplate: string; defaultHashtags: string; disclaimer: string; dailyLimit: number; autoPublish: string; gapSeconds: number;
@@ -63,6 +72,8 @@ export default function MarketplacePage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // VIN active at another dealership: hard block, the dealer can only close the notice
   const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
+  // Delete & Relist / Relist waiting for the dealer's approval (one row, or Refresh All)
+  const [approve, setApprove] = useState<{ vehicles: V[]; all: boolean } | null>(null);
 
   // keep the list fresh while something is happening — without re-reading the whole inventory every few seconds:
   // the live status (already polled by the FB Poster bar) says when a car changes state; the list is read again
@@ -95,6 +106,19 @@ export default function MarketplacePage() {
     return () => clearInterval(t);
   }, [mpBusy, reload]);
 
+  // a check of "Your listings" is running: look every few seconds (a tiny request), then read the list once
+  const scanning = !!data?.refresh?.scanning;
+  useEffect(() => {
+    if (!scanning) return;
+    const t = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void fb.get<RefreshCheck>('mp/refresh').then((r) => {
+        if (!r.scanning) void reload();
+      }, () => undefined);
+    }, 6000);
+    return () => clearInterval(t);
+  }, [scanning, reload]);
+
   useEffect(() => {
     const close = () => setMenu('');
     window.addEventListener('click', close);
@@ -109,7 +133,7 @@ export default function MarketplacePage() {
       if (filter === 'instock') return v.status !== 'SOLD';
       if (filter === 'notlisted') return POSTABLE.includes(st) && v.status !== 'SOLD';
       if (filter === 'listed') return ['published', 'in_review', 'unconfirmed', 'needs_attention', 'awaiting_publish', 'publishing', 'queued'].includes(st);
-      if (filter === 'problems') return ['failed', 'unconfirmed', 'needs_attention', 'awaiting_publish', 'paused'].includes(st) || (st === 'published' && v.listing.postedPrice !== null && v.price !== null && v.listing.postedPrice !== v.price);
+      if (filter === 'problems') return ['failed', 'unconfirmed', 'needs_attention', 'awaiting_publish', 'paused'].includes(st) || !!listingIssue(v) || (st === 'published' && v.listing.postedPrice !== null && v.price !== null && v.listing.postedPrice !== v.price);
       if (filter === 'soldlisted') return v.status === 'SOLD' && st === 'published';
       return true;
     });
@@ -145,6 +169,18 @@ export default function MarketplacePage() {
       setCross(crossDealerOf(r));
     });
 
+  /** Renew / Renew Again are queued at once; Delete & Relist / Relist only with the approvals from the dialog */
+  const refresh = (what: string, vehicles: V[], approved: RefreshApproval[] = []) =>
+    act(what, async () => {
+      const ids = vehicles.filter((v) => !needsApproval(v) || approved.some((a) => a.id === v.id)).map((v) => v.id);
+      const r = await fb.post<{ queued: number; rejected: { id: string; error: string }[] }>('mp/refresh', { ids, approved });
+      if (r.queued) toast.ok(`${r.queued} listing${r.queued === 1 ? '' : 's'} queued for refresh${r.queued > 1 ? ', 2 minutes apart' : ''}.`);
+      for (const x of r.rejected.slice(0, 4)) toast.error(x.error);
+      setApprove(null);
+    });
+  const canRefresh = (data?.vehicles || []).filter((v) => ON_FACEBOOK.includes(v.listing.status) && !refreshOff(v));
+  const hasPosted = !!data?.vehicles.some((v) => ON_FACEBOOK.includes(v.listing.status));
+
   const bulkText = (ai: boolean) =>
     act('bulk' + ai, async () => {
       const ids = [...sel];
@@ -160,6 +196,7 @@ export default function MarketplacePage() {
   // safety: the live status (polled every few seconds) wins over the list's copy
   const safety = state?.safety || data?.safety || null;
   const blocked = fbBlockReason(safety, 'mp');
+  const paused = fbPaused(safety); // a refresh does not use the daily limit: only the cooldown stops it
   const mpLeft = fbLeft(safety).mp;
   const overSel = !blocked && sel.size > mpLeft;
 
@@ -194,12 +231,18 @@ export default function MarketplacePage() {
               <Square className="h-3.5 w-3.5" /> Stop
             </Button>
           )}
-          <FbRefresh onChanged={reload} />
+          <RefreshAllButton
+            count={canRefresh.length}
+            paused={paused}
+            busy={busy === 'refresh-all'}
+            onClick={() => (canRefresh.some(needsApproval) ? setApprove({ vehicles: canRefresh, all: true }) : void refresh('refresh-all', canRefresh))}
+          />
           <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
             <Settings2 className="h-4 w-4" /> Settings
           </Button>
         </div>
 
+        <RefreshIssues vehicles={data?.vehicles || []} />
         {(blocked || overSel) && (
           <div
             role="note"
@@ -219,6 +262,15 @@ export default function MarketplacePage() {
               <Monitor className="h-3.5 w-3.5" /> Show browser
             </Button>
           </div>
+        )}
+
+        {hasPosted && data?.refresh && (
+          <RefreshCheckLine
+            check={data.refresh}
+            paused={paused}
+            busy={busy === 'scan'}
+            onCheck={() => void act('scan', () => fb.post('mp/refresh/scan'), 'Checking your listings on Facebook. This can take a few minutes.')}
+          />
         )}
 
         {loading && !data ? (
@@ -247,6 +299,7 @@ export default function MarketplacePage() {
                 {visible.map((v) => {
                   const l = v.listing;
                   const working = data?.active?.vehicleId === v.id;
+                  const posted = ON_FACEBOOK.includes(l.status);
                   const priceDiff = l.status === 'published' && l.postedPrice !== null && v.price !== null && l.postedPrice !== v.price;
                   return (
                     <tr key={v.id} className={cx('align-top', working && 'bg-blue-50/60')}>
@@ -302,7 +355,7 @@ export default function MarketplacePage() {
                       </td>
                       <td className="max-w-[340px] px-3 py-3">
                         <div className="flex flex-wrap items-start gap-2">
-                          <MpListingStatus listing={l} queued={v.queued || l.status === 'queued'} queuePosition={v.queuePosition} working={working} />
+                          <MpListingStatus listing={l} queued={(v.queued && !v.refreshing) || l.status === 'queued'} queuePosition={v.queuePosition} working={working && !v.refreshing} />
                           {!!safeHttps(l.url) && (
                             <a href={safeHttps(l.url)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline">
                               View <ExternalLink className="h-3 w-3" />
@@ -322,8 +375,14 @@ export default function MarketplacePage() {
                         )}
                         {l.error && !['paused', 'needs_attention'].includes(l.status) && <div className="mt-1 text-xs text-red-600">{l.error}</div>}
                         {l.error && l.status === 'needs_attention' && !l.retryAfter && <div className="mt-1 text-xs text-red-600">{l.error}</div>}
+                        {v.refreshing && <div className="mt-1 text-xs font-medium text-blue-700">{v.queuePosition ? `Refresh queued (#${v.queuePosition})` : 'Refreshing on Facebook…'}</div>}
                         {!l.mine && <div className="mt-1 text-xs text-slate-500">Posted with another team member&apos;s Facebook login.</div>}
-                        {l.publishedAt && <div className="mt-0.5 text-[11px] text-slate-400">listed {new Date(l.publishedAt).toLocaleDateString()}</div>}
+                        {l.publishedAt && (
+                          <div className="mt-0.5 text-[11px] text-slate-400">
+                            listed {new Date(l.publishedAt).toLocaleDateString()}
+                            {posted && l.lastRefreshedAt && ` · refreshed ${new Date(l.lastRefreshedAt).toLocaleDateString()}`}
+                          </div>
+                        )}
                       </td>
                       <td className="whitespace-nowrap px-3 py-3 text-right">
                         <div className="relative inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
@@ -333,6 +392,14 @@ export default function MarketplacePage() {
                                 Post
                               </Button>
                             </span>
+                          )}
+                          {posted && (!v.queued || v.refreshing) && (
+                            <RefreshButton
+                              vehicle={v}
+                              paused={paused}
+                              busy={busy === 'refresh' + v.id}
+                              onClick={() => (needsApproval(v) ? setApprove({ vehicles: [v], all: false }) : void refresh('refresh' + v.id, [v]))}
+                            />
                           )}
                           <Button size="sm" variant="secondary" onClick={() => setEdit(v)}>
                             <Pencil className="h-3.5 w-3.5" /> Text
@@ -393,6 +460,10 @@ export default function MarketplacePage() {
               For safety, posting is limited to 5 vehicles per day, about 5 minutes apart. Similar listings are skipped for 48 hours, and if Facebook requests a slower pace, posting
               pauses for 24 hours before automatically resuming the remaining vehicles.
             </p>
+            <p>
+              Once or twice a day your listings are checked for the refresh buttons Facebook offers. Refresh turns blue when one is available. Refreshes run 2 minutes apart and do not
+              count toward the 5 vehicles per day. Delete &amp; Relist and Relist only run after you approve them.
+            </p>
           </div>
         </details>
       </Card>
@@ -402,6 +473,15 @@ export default function MarketplacePage() {
       {edit && <EditCopy v={edit} onClose={() => setEdit(null)} onSaved={reload} />}
       {settingsOpen && <SettingsDrawer onClose={() => setSettingsOpen(false)} onSaved={reload} />}
 
+      {approve && (
+        <RefreshApprovalModal
+          vehicles={approve.vehicles}
+          all={approve.all}
+          busy={busy.startsWith('refresh')}
+          onClose={() => setApprove(null)}
+          onConfirm={(ok) => void refresh(approve.all ? 'refresh-all' : 'refresh' + approve.vehicles[0].id, approve.vehicles, ok)}
+        />
+      )}
       <CrossDealerVinModal items={cross} onClose={() => setCross(null)} />
       <PasteLink v={paste} onClose={() => setPaste(null)} onSaved={reload} />
       <PriceModal v={priceFor} onClose={() => setPriceFor(null)} onSaved={reload} />

@@ -844,6 +844,10 @@ model FbAccount {
   flaggedStreak     Int       @default(0)
   /// warm-up after an early "Resume posting": posts left that are spaced at least 15 minutes
   warmupPosts       Int       @default(0)
+  /// background refresh check of "Your listings": next one due, last one finished, last one started by hand
+  nextRefreshScanAt DateTime?
+  lastRefreshScanAt DateTime?
+  manualRefreshScanAt DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -852,6 +856,8 @@ model FbAccount {
   @@unique([tenantId, userKey])
   /// the queue worker: cooldowns that have ended
   @@index([cooldownUntil])
+  /// refresh checks that are due
+  @@index([nextRefreshScanAt])
   /// one Facebook account = one login (also a partial UNIQUE index in prisma/sql/2026-12-22_fb_security.sql)
   @@index([fbUserId])
   @@index([lastFbUserId])
@@ -911,6 +917,18 @@ model FbListing {
   deletedAt    DateTime?
   reportedAt   DateTime?
   reportReason String?
+  // ── refresh through Facebook's own buttons (background check of "Your listings", see facebook.service.ts)
+  /// Facebook offers one of its four refresh actions on this listing right now
+  refreshEligible      Boolean   @default(false)
+  /// renew | renew_again | delete_and_relist | relist (the last two need the dealer's approval)
+  refreshActionType    String?
+  lastRefreshCheckedAt DateTime?
+  lastRefreshedAt      DateTime?
+  /// warning Facebook shows on the listing: needs_attention | flagged | duplicate ("" = none), and its own words
+  fbIssue              String    @default("")
+  fbIssueText          String    @default("")
+  /// why the last refresh did not work ("" = fine)
+  refreshError         String    @default("")
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
@@ -922,6 +940,8 @@ model FbListing {
   @@index([tenantId, retryAfter])
   /// posts due for a refresh
   @@index([tenantId, postStatus, publishedAt])
+  /// "X listings can be refreshed" (Overview, Marketplace page)
+  @@index([tenantId, refreshEligible])
 }
 
 /**
@@ -956,7 +976,8 @@ model FbQueueJob {
   tenantId   String
   userKey    String
   vehicleId  String
-  /// publish | update | sold | delete | verify | page_post (a Page / profile post: opts holds the post)
+  /// publish | update | sold | delete | verify | page_post (a Page / profile post: opts holds the post) |
+  /// refresh (opts: { actionType, approved }) | refresh_scan (vehicleId is "scan:<userKey>")
   action     String    @default("publish")
   /// { price } for update
   opts       Json      @default("{}")

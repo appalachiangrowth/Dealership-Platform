@@ -8,7 +8,7 @@ import type { AuthUser } from '../common/auth.types.js';
 import { FbRateLimit, FbRateLimitGuard } from './fb-rate-limit.js';
 import {
   FrameQueryDto, GenerateBulkDto, GenerateDto, ManualListingDto, MpSettingsDto, PostDto, ProxyDto, PublishDto, QuickConfigDto,
-  RefreshQueryDto, RemoveListingDto, ReportListingDto, SaveCopyDto, StateQueryDto, TargetsDto, UpdateListingDto, ViewInputDto, ViewNavDto,
+  RefreshListingsDto, RefreshQueryDto, RemoveListingDto, ReportListingDto, SaveCopyDto, StateQueryDto, TargetsDto, UpdateListingDto, ViewInputDto, ViewNavDto,
 } from './facebook.dto.js';
 
 type Upload = { path: string; originalname: string; fieldname: string; mimetype: string };
@@ -264,6 +264,28 @@ export class FacebookController {
   @Post('mp/vehicles/:id/listing')
   mpManual(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: ManualListingDto) {
     return this.fb.manualListing(t, u, id, b);
+  }
+
+  // ───────── refresh through Facebook's own buttons (Renew / Renew Again / Delete & Relist / Relist) ─────────
+
+  /** is a check of "Your listings" running, when was the last one, when may the next one be started by hand */
+  @Get('mp/refresh')
+  refreshStatus(@TenantId() t: string, @CurrentUser() u: AuthUser) {
+    return this.fb.refreshStatus(t, u);
+  }
+
+  /** "Check now" (once per 45 minutes) */
+  @Post('mp/refresh/scan')
+  @FbRateLimit(10, 60)
+  refreshScan(@TenantId() t: string, @CurrentUser() u: AuthUser) {
+    return this.fb.refreshScanNow(t, u);
+  }
+
+  /** { ids, approved?: [{ id, action }] } — queues the refresh Facebook offers; Delete & Relist / Relist only when approved */
+  @Post('mp/refresh')
+  @FbRateLimit(30, 60)
+  refresh(@TenantId() t: string, @CurrentUser() u: AuthUser, @Body() b: RefreshListingsDto) {
+    return this.fb.refreshListings(t, u, b.ids, b.approved);
   }
 
   // ───────── 4-day post refresh (:id = the listing's own id, not the vehicle's) ─────────

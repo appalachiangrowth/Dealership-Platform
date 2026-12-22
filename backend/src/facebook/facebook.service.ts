@@ -25,6 +25,7 @@ import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { createFbSession, parseProxy, privateDir, IDENTITY_CLASH_TEXT, LOGIN_LOST_TEXT, PAUSED_NOTE, SAFETY, VIEW_H, VIEW_W } from './fb-session.js';
 import { isFacebookUrl } from './fb-net-guard.js';
+import { invalidateDashboard } from '../dashboard/dashboard.cache.js';
 import { COPY_TEMPLATE_IDS, DEFAULT_SETTINGS, aiCopy, cleanTags, fbDescription, templateCopy, templateSamples, validate } from './fb-copy.js';
 import { isPlaceholderUrl, isRealPhotoFile, photoToolsReady, tenantUploadPath, uniquePhotoCopy } from './fb-photos.js';
 
@@ -148,7 +149,29 @@ const NOT_CONNECTED_TEXT = 'Facebook is not connected. Open FB Poster, press "Co
 /** listing statuses that mean "on Marketplace now" */
 const LIVE_LISTING = ['published', 'in_review'];
 /** a new post of a car (or a new link) starts without the previous post's report / delete marks */
-const FRESH_POST = { postStatus: 'ACTIVE', deletedAt: null, reportedAt: null, reportReason: null };
+const FRESH_POST = {
+  postStatus: 'ACTIVE', deletedAt: null, reportedAt: null, reportReason: null,
+  refreshEligible: false, refreshActionType: null, lastRefreshCheckedAt: null, lastRefreshedAt: null, fbIssue: '', fbIssueText: '', refreshError: '',
+};
+/** a listing that is no longer on Facebook has nothing to refresh */
+const NOT_LISTED = { refreshEligible: false, refreshActionType: null, fbIssue: '', fbIssueText: '', refreshError: '' };
+/** queue jobs of the refresh through Facebook's own buttons: one vehicle, and the check of "Your listings" */
+const REFRESH_JOB = 'refresh';
+const SCAN_JOB = 'refresh_scan';
+/** the four actions Facebook offers itself; the last two replace the listing, so the dealer approves each one */
+const NATIVE_ACTIONS = ['renew', 'renew_again', 'delete_and_relist', 'relist'];
+const NEEDS_APPROVAL = ['delete_and_relist', 'relist'];
+const isNativeAction = (a: string | null | undefined): a is string => !!a && NATIVE_ACTIONS.includes(a);
+/** listing statuses with a listing on Facebook (the Refresh button takes the place of Post) */
+export const POSTED_LISTING = ['published', 'in_review', 'needs_attention', 'unconfirmed'];
+/** "Check now" by hand: once per this time */
+const MANUAL_SCAN_COOLDOWN_MS = 45 * 60_000;
+const minutesFromNow = (min: number, max: number) => new Date(Date.now() + (min + Math.random() * (max - min)) * 60_000);
+/** the next background check: 12–24 hours from now, shifted by another 15–45 minutes either way (never under 12 h) */
+const nextScanAt = () => {
+  const shift = (15 + Math.random() * 30) * (Math.random() < 0.5 ? -1 : 1);
+  return new Date(Date.now() + Math.max(12 * 60, (12 + Math.random() * 12) * 60 + shift) * 60_000);
+};
 
 const pausedUntil = (a: SafetyAccount) => (a.cooldownUntil && a.cooldownUntil.getTime() > Date.now() ? a.cooldownUntil : null);
 /** "Post to my profile": your own timeline */
@@ -162,13 +185,21 @@ type MpSettings = typeof DEFAULT_SETTINGS;
 type Listing = {
   status: string; url: string; fbId: string; postedPrice: number | null; error: string;
   publishedAt: string | null; checkedAt: string | null; retryAfter: string | null; postedBy: string; history: { at: string; note: string }[];
+  refreshEligible: boolean; refreshActionType: string | null; lastRefreshCheckedAt: string | null; lastRefreshedAt: string | null;
+  fbIssue: string; fbIssueText: string; refreshError: string;
 };
+/** what the engine read in "Your listings" (checked: false = that listing's menu did not open) */
+type RefreshScan = { results: { fbId: string; checked: boolean; action: string | null; issue: string; issueText: string }[]; complete: boolean; wanted: string[] };
 
 type VehicleName = { year: number | null; make: string; model: string; trim: string };
 type RefreshRow = {
   id: string; vehicleId: string; title: string; url: string; fbId: string; postedPrice: Prisma.Decimal | null; postedBy: string;
   publishedAt: Date | null; checkedAt: Date | null; createdAt: Date; postStatus: string; reportedAt: Date | null; reportReason: string | null;
   vehicle: VehicleName & { title: string; stockNumber: string; vin: string; images: string[] };
+};
+type RefreshRowNow = {
+  vehicleId: string; status: string; postStatus: string; fbId: string; postedBy: string; retryAfter: Date | null;
+  refreshEligible: boolean; refreshActionType: string | null; vehicle: VehicleName & { status: string };
 };
 type LivePost = { id: string; vehicleId: string; status: string; url: string; postedBy: string; history: Listing['history'] | null; vehicle: VehicleName };
 const vehicleName = (v: VehicleName) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
@@ -261,6 +292,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     if (cut.length) {
       await this.prisma.fbQueueJob.updateMany({ where: { id: { in: cut.map((j) => j.id) } }, data: { status: 'FAILED', error: RESTART, finishedAt: new Date() } }).catch(() => undefined);
       for (const j of cut) {
+        if (j.action === REFRESH_JOB) this.refreshCutOff(j, 'The server was restarted during this refresh. Check the listing on Facebook.');
         if (j.action !== PAGE_JOB) continue;
         this.removeJobMedia(j.id);
         const runId = String((j.opts as PagePostOpts)?.runId || '');
@@ -471,8 +503,14 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
           return (this.warmup.get(k) || 0) > 0 ? Math.max(Number(g) || 0, WARMUP_GAP_SECONDS) : g;
         },
         // H3: the Facebook account in this browser may post here (not connected to another portal login)
+        warmingUp: () => (this.warmup.get(k) || 0) > 0,
         checkIdentity: (fbId: string) => this.checkIdentity(tenantId, uk, fbId),
-        getVehicle: (id: string, action?: string) => this.engineVehicle(tenantId, id, action),
+        // a refresh check is not about one vehicle: it gets the listings to look for
+        getVehicle: async (id: string, action?: string) =>
+          action === SCAN_JOB
+            ? { id, name: 'Refresh check', targets: await this.prisma.fbListing.findMany({ where: this.refreshable(tenantId, uk), select: { fbId: true }, orderBy: { lastRefreshCheckedAt: 'asc' } }) }
+            : this.engineVehicle(tenantId, id, action),
+        onRefreshScan: (r: RefreshScan) => this.saveScan(tenantId, uk, r),
         setListing: (id: string, patch: Partial<Listing>, note?: string) => this.queueListingWrite(tenantId, id, patch, note),
         releaseVehicle: (id: string) => this.releasePhotos(id),
         // safety: rolling 24 h budget (true = allowed and counted; throws when the check fails → nothing is posted),
@@ -563,6 +601,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   /** every minute: close unused Chromes, stop unwatched live views, restart frozen or old ones */
   private async reap() {
     void this.sweep().catch(() => undefined);
+    void this.scheduleScans().catch((e: unknown) => console.error('FB refresh checks not scheduled:', (e as Error).message));
     const now = Date.now();
     const checkHealth = now - this.lastHealth > 5 * 60_000;
     if (checkHealth) this.lastHealth = now;
@@ -899,6 +938,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       if (!done.count) continue;
       console.warn(`FB queue watchdog: job ${j.id} (${j.action}) of ${j.tenantId} timed out`);
       if (j.action === 'publish') this.queueListingWrite(j.tenantId, j.vehicleId, { status: 'failed', error: msg }, msg);
+      if (j.action === REFRESH_JOB) this.refreshCutOff(j, 'This refresh did not finish in time. Check the listing on Facebook.');
       if (j.action === PAGE_JOB) {
         const runId = String((j.opts as PagePostOpts)?.runId || '');
         if (runId) await this.prisma.fbPostRun.update({ where: { id: runId }, data: { finishedAt: now, cancelled: true } }).catch(() => undefined);
@@ -912,6 +952,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         await s.close().catch(() => undefined);
       }
     }
+  }
+
+  /** a refresh that was cut off half-way: an approved relist is not offered again before a new check */
+  private refreshCutOff(j: JobRef & { opts: unknown }, error: string) {
+    const relist = !!(j.opts as { approved?: string } | null)?.approved;
+    this.queueListingWrite(j.tenantId, j.vehicleId, { refreshError: error, ...(relist ? { refreshEligible: false, refreshActionType: null } : {}) }, error);
   }
 
   /** a Page post job from the database queue starts in the engine (its media files were kept for it) */
@@ -1115,7 +1161,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const now = Date.now();
     // the Marketplace jobs (Page posts are listed apart below); no opts JSON — the portal does not need it
     const jobs = (await this.prisma.fbQueueJob.findMany({
-      where: { tenantId, userKey: uk, action: { not: PAGE_JOB }, createdAt: { gte: new Date(now - 24 * 3600_000) } },
+      where: { tenantId, userKey: uk, action: { notIn: [PAGE_JOB, SCAN_JOB] }, createdAt: { gte: new Date(now - 24 * 3600_000) } },
       orderBy: { createdAt: 'asc' },
       take: 300,
       select: { id: true, tenantId: true, userKey: true, vehicleId: true, action: true, name: true, status: true, error: true, createdAt: true, startedAt: true, finishedAt: true },
@@ -1166,7 +1212,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const view = items.map((j, i) => {
       const st = j.status === 'DONE' && j.error ? 'attention' : JOB_VIEW[j.status] || 'failed';
       return {
-        id: j.vehicleId, action: j.action, verb: j.action === 'publish' ? 'Listing' : j.action === 'update' ? 'Updating the price of' : j.action === 'verify' ? 'Checking' : j.action === 'sold' ? 'Marking as sold' : 'Deleting the listing of',
+        id: j.vehicleId, action: j.action, verb: j.action === 'publish' ? 'Listing' : j.action === 'update' ? 'Updating the price of' : j.action === 'verify' ? 'Checking' : j.action === REFRESH_JOB ? 'Refreshing' : j.action === 'sold' ? 'Marking as sold' : 'Deleting the listing of',
         name: j.name, position: i + 1, status: st,
         step: j.status === 'PROCESSING' && run && run.id === j.vehicleId ? run.step : j.status === 'PROCESSING' ? 'Starting Facebook' : '',
         error: j.error, outcome: JOB_OUTCOME[j.status] || (j.status === 'DONE' && j.error ? 'unconfirmed' : ''), tries: 1,
@@ -1304,7 +1350,9 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     }
     // the Marketplace queue lives in the database: its waiting list and progress come from there
     const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, a.nextSlotAt), this.usage(tenantId, uk, a.fbUserId)]);
-    const mp = { ...st.mp, queue: q.queue, running: st.mp.running || q.processing > 0 || q.pending > 0, batch: q.batch };
+    // (the background refresh check is not a vehicle job: it does not show up as a running post)
+    const scanning = s.mpRunning()?.action === SCAN_JOB;
+    const mp = { ...st.mp, queue: q.queue, running: (st.mp.running && !scanning) || q.processing > 0 || q.pending > 0, batch: q.batch };
     // Page posts wait in the database queue now (the engine only holds the one running)
     const postQueue = [...(st.postQueue || []), ...q.pageQueue];
     return { ...st, mp, postQueue, safety: this.safetyOf(a, s, q, used), account: this.accountView(a), screen: { width: VIEW_W, height: VIEW_H } };
@@ -1885,6 +1933,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   private emptyListing() {
     return {
       status: 'none', url: '', fbId: '', postedPrice: null as number | null, error: '', publishedAt: null as Date | null, checkedAt: null as Date | null, retryAfter: null as Date | null,
+      refreshEligible: false, refreshActionType: null as string | null, lastRefreshCheckedAt: null as Date | null, lastRefreshedAt: null as Date | null, fbIssue: '', fbIssueText: '', refreshError: '',
       postedBy: '', title: '', description: '', hashtags: '', copySource: '', fbCondition: '', cleanTitle: true, history: [] as unknown[],
     };
   }
@@ -1938,6 +1987,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const q = await this.queueView(tenantId, uk, s, account.nextSlotAt);
     const queued = new Set([...q.queue.map((x) => x.id), ...(q.batch?.items.filter((x) => x.status === 'running').map((x) => x.id) || [])]);
     const queuePos = q.positions;
+    const refreshing = new Set([...q.queue, ...(q.batch?.items.filter((x) => x.status === 'running') || [])].filter((x) => x.action === REFRESH_JOB).map((x) => x.id));
     const vinUntil = await this.vinLocks(tenantId);
     const vehicles = rows.map((r) => {
       const l = r.fbListing as unknown as ReturnType<FacebookService['emptyListing']> | null;
@@ -1955,9 +2005,13 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
               status: l.status, url: l.url, fbId: l.fbId, postedPrice: l.postedPrice === null ? null : Number(l.postedPrice), error: l.error,
               publishedAt: l.publishedAt, checkedAt: l.checkedAt, postedBy: l.postedBy, mine: !l.postedBy || l.postedBy === uk, history: l.history,
               retryAfter: l.retryAfter && new Date(l.retryAfter).getTime() > Date.now() ? l.retryAfter : null,
+              refreshEligible: l.refreshEligible && r.status !== 'SOLD', refreshActionType: l.refreshActionType, lastRefreshCheckedAt: l.lastRefreshCheckedAt, lastRefreshedAt: l.lastRefreshedAt,
+              fbIssue: l.fbIssue, fbIssueText: l.fbIssueText, refreshError: l.refreshError,
             }
-          : { status: 'none', url: '', fbId: '', postedPrice: null, error: '', publishedAt: null, checkedAt: null, postedBy: '', mine: true, history: [], retryAfter: null },
+          : { status: 'none', url: '', fbId: '', postedPrice: null, error: '', publishedAt: null, checkedAt: null, postedBy: '', mine: true, history: [], retryAfter: null, refreshEligible: false, refreshActionType: null, lastRefreshCheckedAt: null, lastRefreshedAt: null, fbIssue: '', fbIssueText: '', refreshError: '' },
         queued: queued.has(r.id),
+        /** the job in the queue is a refresh of the listing, not a new post */
+        refreshing: refreshing.has(r.id),
         queuePosition: queuePos.get(r.id) || 0,
         /** 48 h VIN guard: this dealership posted this VIN recently (only shown while the car is not on Facebook) */
         vinLockedUntil: (() => {
@@ -1980,6 +2034,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       active: st?.mp.active || null,
       queue: q.queue,
       report: st?.mp.report || null,
+      refresh: await this.refreshView(tenantId, uk, account),
     };
   }
 
@@ -2122,15 +2177,22 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   private async writeListing(tenantId: string, vehicleId: string, patch: Partial<Listing>, note?: string) {
     const cur = await this.prisma.fbListing.findUnique({ where: { vehicleId } });
     const data: Record<string, unknown> = {};
-    for (const k of ['status', 'url', 'fbId', 'error', 'postedBy'] as const) if (patch[k] !== undefined) data[k] = String(patch[k] ?? '');
+    for (const k of ['status', 'url', 'fbId', 'error', 'postedBy', 'fbIssue', 'fbIssueText', 'refreshError'] as const) if (patch[k] !== undefined) data[k] = String(patch[k] ?? '');
     if (patch.postedPrice !== undefined) data.postedPrice = patch.postedPrice === null ? null : Number(patch.postedPrice);
     if (patch.publishedAt !== undefined) data.publishedAt = isoOrNull(patch.publishedAt);
     if (patch.checkedAt !== undefined) data.checkedAt = isoOrNull(patch.checkedAt);
     if (patch.retryAfter !== undefined) data.retryAfter = isoOrNull(patch.retryAfter);
+    if (patch.refreshEligible !== undefined) data.refreshEligible = patch.refreshEligible;
+    if (patch.refreshActionType !== undefined) data.refreshActionType = patch.refreshActionType;
+    if (patch.lastRefreshCheckedAt !== undefined) data.lastRefreshCheckedAt = isoOrNull(patch.lastRefreshCheckedAt);
+    if (patch.lastRefreshedAt !== undefined) data.lastRefreshedAt = isoOrNull(patch.lastRefreshedAt);
+    // sold / removed: nothing left to refresh or to warn about
+    if (patch.status === 'sold' || patch.status === 'removed') Object.assign(data, NOT_LISTED);
     if (note) data.history = [{ at: nowIso(), note }, ...((cur?.history as { at: string; note: string }[]) || [])].slice(0, 30);
     const exists = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, tenantId }, select: { id: true, vin: true } });
     if (!exists) return;
     await this.upsertListing(tenantId, vehicleId, data);
+    if (data.refreshEligible !== undefined) invalidateDashboard(tenantId); // the "can be refreshed" note on the Overview
     // published, submitted or flagged on Facebook: this VIN is guarded for 48 h for this dealership
     if (patch.status && ['published', 'in_review', 'needs_attention'].includes(patch.status) && patch.status !== cur?.status && exists.vin) {
       await this.logVin(tenantId, vehicleId, exists.vin, patch.status);
@@ -2432,9 +2494,9 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       });
       if (l?.status !== 'published' && v.vin) await this.logVin(tenantId, id, v.vin, 'published');
     } else if (b.action === 'mark_removed') {
-      await this.upsertListing(tenantId, id, { status: 'removed', error: '', history: hist('Marked removed by you') });
+      await this.upsertListing(tenantId, id, { status: 'removed', error: '', ...NOT_LISTED, history: hist('Marked removed by you') });
     } else if (b.action === 'mark_sold') {
-      await this.upsertListing(tenantId, id, { status: 'sold', error: '', history: hist('Marked sold by you') });
+      await this.upsertListing(tenantId, id, { status: 'sold', error: '', ...NOT_LISTED, history: hist('Marked sold by you') });
     } else if (b.action === 'reset') {
       if (['queued', 'publishing', 'awaiting_publish'].includes(l?.status || '') || (await this.jobOpen(tenantId, id))) throw new BadRequestException('This vehicle is being posted right now. Press Stop first.');
       await this.upsertListing(tenantId, id, {
@@ -2553,6 +2615,159 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     if (!done.count) throw new NotFoundException('This post was not found, or it was already deleted.');
     await this.audit.record('facebook.listing_reported', { tenantId, actor: u.login, detail: { userId: u.id, listingId: id, vehicleId: l.vehicleId, reason } });
     return { ok: true, id, status: 'REPORTED', reportedAt: now, reportReason: reason };
+  }
+
+  // ───────────────────────── refresh through Facebook's own buttons ─────────────────────────
+
+  /** listings of this login the refresh check looks for: on Facebook, with a saved listing id */
+  private refreshable(tenantId: string, uk: string) {
+    return { tenantId, status: { in: POSTED_LISTING }, postStatus: { not: 'DELETED' }, fbId: { not: '' }, postedBy: { in: ['', uk] }, vehicle: { status: { not: 'SOLD' as const } } };
+  }
+
+  /**
+   * Every minute: logins whose refresh check is due get one "refresh_scan" job. It runs through the normal queue
+   * worker, so it uses the login's own proxy, identity check, pause and spacing. A login that is posting (or whose
+   * browser is in use) is left alone and looked at again a little later.
+   */
+  private async scheduleScans() {
+    const now = new Date();
+    const due = (await this.prisma.fbAccount.findMany({
+      where: {
+        fbUserId: { not: '' },
+        tenant: { status: 'ACTIVE' },
+        AND: [{ OR: [{ nextRefreshScanAt: null }, { nextRefreshScanAt: { lte: now } }] }, { OR: [{ cooldownUntil: null }, { cooldownUntil: { lte: now } }] }],
+      },
+      orderBy: { nextRefreshScanAt: 'asc' },
+      take: 50,
+      select: { id: true, tenantId: true, userKey: true, nextRefreshScanAt: true },
+    })) as { id: string; tenantId: string; userKey: string; nextRefreshScanAt: Date | null }[];
+    for (const a of due) {
+      const s = this.sessions.get(this.key(a.tenantId, a.userKey));
+      let next = nextScanAt();
+      let run = false;
+      if (!a.nextRefreshScanAt) next = minutesFromNow(10, 90); // first check: spread out, never every dealer at once
+      else if (await this.queueBusy(a.tenantId, a.userKey) || (s && (!s.idle() || s.viewOn()))) next = minutesFromNow(20, 40);
+      else run = (await this.facebookOn(a.tenantId)) && (await this.prisma.fbListing.count({ where: this.refreshable(a.tenantId, a.userKey) })) > 0;
+      // the next date is written first: one check per due date, also with two servers or a failing job
+      const mine = await this.prisma.fbAccount.updateMany({ where: { id: a.id, nextRefreshScanAt: a.nextRefreshScanAt }, data: { nextRefreshScanAt: next } });
+      if (run && mine.count) await this.enqueueScan(a.tenantId, a.userKey).catch(() => undefined);
+    }
+  }
+
+  /** is any job of this login waiting or running? */
+  private async queueBusy(tenantId: string, uk: string) {
+    return !!(await this.prisma.fbQueueJob.findFirst({ where: { tenantId, userKey: uk, status: { in: ['PENDING', 'PROCESSING'] } }, select: { id: true } }));
+  }
+
+  private enqueueScan(tenantId: string, uk: string) {
+    return this.enqueue(tenantId, uk, [{ vehicleId: `scan:${uk}`, action: SCAN_JOB, name: 'Refresh check' }]);
+  }
+
+  /** GET mp/refresh — state of the refresh check, for the Marketplace page */
+  async refreshStatus(tenantId: string, u: AuthUser) {
+    const { uk, account } = await this.ctx(tenantId, u);
+    return this.refreshView(tenantId, uk, account);
+  }
+
+  private async refreshView(tenantId: string, uk: string, a: { lastRefreshScanAt: Date | null; manualRefreshScanAt: Date | null }) {
+    const last = (await this.prisma.fbQueueJob.findFirst({
+      where: { tenantId, userKey: uk, action: SCAN_JOB },
+      orderBy: { createdAt: 'desc' },
+      select: { status: true, error: true },
+    })) as { status: string; error: string } | null;
+    const manualAt = a.manualRefreshScanAt ? a.manualRefreshScanAt.getTime() + MANUAL_SCAN_COOLDOWN_MS : 0;
+    return {
+      scanning: !!last && ['PENDING', 'PROCESSING'].includes(last.status),
+      lastScanAt: a.lastRefreshScanAt,
+      /** why the last check did not finish ('' = fine) */
+      scanError: last?.status === 'FAILED' ? last.error : '',
+      nextManualScanAt: manualAt > Date.now() ? new Date(manualAt) : null,
+    };
+  }
+
+  /** POST mp/refresh/scan — "Check now": once per 45 minutes per login, and never while something is being posted */
+  async refreshScanNow(tenantId: string, u: AuthUser) {
+    const { uk, account } = await this.ctx(tenantId, u);
+    this.assertConnected(account);
+    this.assertNotPaused(account, this.sessions.get(this.key(tenantId, uk)));
+    if (await this.queueBusy(tenantId, uk)) throw new ConflictException('Facebook is busy with your queue right now. Check again when it is finished.');
+    if (!(await this.prisma.fbListing.count({ where: this.refreshable(tenantId, uk) }))) throw new BadRequestException('None of your vehicles is listed on Marketplace with a saved link yet.');
+    const now = new Date();
+    const free = await this.prisma.fbAccount.updateMany({
+      where: { id: account.id, OR: [{ manualRefreshScanAt: null }, { manualRefreshScanAt: { lte: new Date(now.getTime() - MANUAL_SCAN_COOLDOWN_MS) } }] },
+      data: { manualRefreshScanAt: now, nextRefreshScanAt: nextScanAt() },
+    });
+    if (!free.count) {
+      const at = new Date((account.manualRefreshScanAt ?? now).getTime() + MANUAL_SCAN_COOLDOWN_MS);
+      throw new ConflictException(`Your listings were checked a short time ago. You can check again in ${Math.max(1, Math.ceil((at.getTime() - now.getTime()) / 60_000))} minutes.`);
+    }
+    await this.enqueueScan(tenantId, uk);
+    return { ok: true, ...(await this.refreshView(tenantId, uk, { ...account, manualRefreshScanAt: now })) };
+  }
+
+  /** what a check found, matched by Facebook listing id only */
+  private async saveScan(tenantId: string, uk: string, r: RefreshScan) {
+    const now = new Date();
+    const mine = this.refreshable(tenantId, uk);
+    for (const x of r.results) {
+      const action = x.checked && isNativeAction(x.action) ? x.action : null;
+      await this.prisma.fbListing.updateMany({
+        where: { ...mine, fbId: x.fbId },
+        data: {
+          fbIssue: x.issue, fbIssueText: x.issueText.slice(0, 200),
+          ...(x.checked ? { refreshEligible: !!action, refreshActionType: action, lastRefreshCheckedAt: now, refreshError: '' } : {}),
+        },
+      });
+    }
+    if (r.complete) {
+      // not among "Your listings" in a full check: not offered (the listing itself is left as it is)
+      const seen = new Set(r.results.map((x) => x.fbId));
+      const gone = r.wanted.filter((id) => !seen.has(id));
+      if (gone.length) await this.prisma.fbListing.updateMany({ where: { ...mine, fbId: { in: gone } }, data: { refreshEligible: false, refreshActionType: null, fbIssue: '', fbIssueText: '' } });
+    }
+    await this.prisma.fbAccount.update({ where: { tenantId_userKey: { tenantId, userKey: uk } }, data: { lastRefreshScanAt: now } });
+    invalidateDashboard(tenantId);
+  }
+
+  /**
+   * POST mp/refresh { ids, approved? } — the row's Refresh button and Refresh All. Renew / Renew Again are queued at
+   * once; Delete & Relist / Relist only when `approved` names this vehicle with exactly the action Facebook offers.
+   * Uses Facebook's own buttons on existing listings, so nothing here counts toward the 5 new listings a day.
+   */
+  async refreshListings(tenantId: string, u: AuthUser, ids: string[], approved: { id: string; action: string }[] = []) {
+    const { uk, account } = await this.ctx(tenantId, u);
+    this.assertConnected(account);
+    this.assertNotPaused(account, this.sessions.get(this.key(tenantId, uk)));
+    const want = [...new Set(ids)];
+    const rows = (await this.prisma.fbListing.findMany({
+      where: { tenantId, vehicleId: { in: want } },
+      select: { vehicleId: true, status: true, postStatus: true, fbId: true, postedBy: true, retryAfter: true, refreshEligible: true, refreshActionType: true, vehicle: { select: { year: true, make: true, model: true, trim: true, status: true } } },
+    })) as unknown as RefreshRowNow[];
+    const openJobs = (await this.prisma.fbQueueJob.findMany({ where: { tenantId, vehicleId: { in: want }, status: { in: ['PENDING', 'PROCESSING'] } }, select: { vehicleId: true } })) as { vehicleId: string }[];
+    const waiting = new Set(openJobs.map((j) => j.vehicleId));
+    const ok = new Map(approved.map((a) => [a.id, a.action]));
+    const rejected: { id: string; error: string; needsApproval?: string }[] = [];
+    const jobs: { vehicleId: string; action: string; name: string; opts: { actionType: string; approved: string } }[] = [];
+    for (const id of want) {
+      const l = rows.find((r) => r.vehicleId === id);
+      const name = l ? vehicleName(l.vehicle) : 'Vehicle';
+      const no = (error: string, needsApproval?: string) => rejected.push({ id, error: `${name}: ${error}`, ...(needsApproval ? { needsApproval } : {}) });
+      const action = l?.refreshActionType;
+      if (!l || !l.fbId || !POSTED_LISTING.includes(l.status) || l.postStatus === 'DELETED') no('not listed on Marketplace.');
+      else if (l.postedBy && l.postedBy !== uk) no('posted with another team member\'s Facebook login. Only that login can refresh it.');
+      else if (l.vehicle.status === 'SOLD') no('marked as sold in your inventory.');
+      else if (waiting.has(id)) no('already waiting in the queue.');
+      else if (!l.refreshEligible || !isNativeAction(action)) no('Facebook does not offer a refresh for this listing right now.');
+      else if (NEEDS_APPROVAL.includes(action) && l.retryAfter && l.retryAfter.getTime() > Date.now()) no('Facebook flagged this car. It can be relisted when the 48-hour wait is over.');
+      else if (NEEDS_APPROVAL.includes(action) && ok.get(id) !== action) no('needs your approval first.', action);
+      else jobs.push({ vehicleId: id, action: REFRESH_JOB, name, opts: { actionType: action, approved: NEEDS_APPROVAL.includes(action) ? action : '' } });
+    }
+    await this.enqueue(tenantId, uk, jobs);
+    const relists = jobs.filter((j) => j.opts.approved);
+    if (relists.length) {
+      await this.audit.record('facebook.relist_approved', { tenantId, actor: u.login, detail: { userId: u.id, vehicles: relists.map((j) => ({ id: j.vehicleId, action: j.opts.approved })) } });
+    }
+    return { ok: true, queued: jobs.length, rejected };
   }
 
   private async pausedCheck(tenantId: string, u: AuthUser) {

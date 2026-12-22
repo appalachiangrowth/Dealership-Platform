@@ -2,6 +2,7 @@ import { Controller, Get, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { Perms, TenantId } from '../common/decorators.js';
 import { cachedDashboard } from './dashboard.cache.js';
+import { POSTED_LISTING } from '../facebook/facebook.service.js';
 
 /**
  * Dealership Portal › Overview: key numbers and the set-up checklist.
@@ -46,7 +47,7 @@ export class DashboardController {
   private async compute(tenantId: string) {
     const since7 = new Date(Date.now() - 7 * 86400_000);
     const since30 = new Date(Date.now() - 30 * 86400_000);
-    const [t, s, byStatus, value, leads, posts, contentCount, latestLeads, recentVehicles] = await Promise.all([
+    const [t, s, byStatus, value, leads, posts, contentCount, latestLeads, recentVehicles, facebookRefreshable] = await Promise.all([
       this.prisma.tenant.findUnique({
         where: { id: tenantId },
         select: { themeId: true, onboarding: true, domains: { select: { domain: true }, orderBy: { isPrimary: 'desc' } } },
@@ -73,6 +74,10 @@ export class DashboardController {
         take: 5,
         select: { id: true, year: true, make: true, model: true, trim: true, price: true, status: true, images: true },
       }),
+      // Facebook offers a refresh on these listings (found by the background check, read from the database)
+      this.prisma.fbListing.count({
+        where: { tenantId, refreshEligible: true, status: { in: POSTED_LISTING }, postStatus: { not: 'DELETED' }, vehicle: { status: { not: 'SOLD' } } },
+      }),
     ]);
     if (!t) throw new NotFoundException('Dealership not found');
     const counts = Object.fromEntries(byStatus.map((b) => [b.status, b._count])) as Record<string, number>;
@@ -92,6 +97,7 @@ export class DashboardController {
       averagePrice: Math.round(Number(value._avg.price || 0)),
       leads,
       posts,
+      facebookRefreshable,
       checklist,
       progress: Math.round((checklist.filter((c) => c.done).length / checklist.length) * 100),
       latestLeads,

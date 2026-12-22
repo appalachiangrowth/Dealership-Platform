@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { ArrowRight, Car, Check, ChevronDown, ExternalLink, CircleHelp, ImageIcon, Info, Mail, Newspaper, Phone, Plus, Send } from 'lucide-react';
+import { ArrowRight, Car, Check, ChevronDown, ExternalLink, CircleHelp, ImageIcon, Info, Mail, Newspaper, Phone, Plus, RefreshCw, Send } from 'lucide-react';
 import { useApi } from '@/lib/useApi';
 import { useSession } from '@/lib/session';
 import { useTenant } from '@/components/DealerShell';
@@ -117,6 +117,9 @@ export default function DealerOverview() {
       href: '/dealer/facebook',
       action: 'Open FB Poster',
     });
+
+  // listings Facebook offers a refresh for (0 = the note is not shown)
+  const refreshable: number = canInv && features.facebook !== false ? data.facebookRefreshable || 0 : 0;
 
   const support = me?.support || { email: '', phone: '' };
 
@@ -263,6 +266,20 @@ export default function DealerOverview() {
       <div className="flex flex-wrap items-start gap-6">
         {/* Left */}
         <div className="flex min-w-0 flex-[999_1_520px] flex-col gap-6">
+          {refreshable > 0 && (
+            <section role="status" className="flex flex-wrap items-center gap-4 rounded-[14px] border border-[#BFD4FE] bg-[#EAF1FF] px-5 py-4">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-[#2563EB] text-white">
+                <RefreshCw className="h-5 w-5" aria-hidden />
+              </span>
+              <span className="min-w-[220px] flex-1 text-[15px] font-semibold text-[#0F172A]">
+                {refreshable} vehicle listing{refreshable === 1 ? ' is' : 's are'} now available to refresh on Facebook Marketplace
+              </span>
+              <Link href="/dealer/facebook/marketplace" className={btnP}>
+                Refresh listings
+              </Link>
+            </section>
+          )}
+
           {nextSteps.length > 0 && (
             <section aria-labelledby="next-h" className={card}>
               <div className="flex items-start gap-3 border-b border-[#E5E9F0] px-5 pb-3.5 pt-[18px]">

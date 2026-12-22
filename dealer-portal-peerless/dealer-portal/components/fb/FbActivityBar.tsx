@@ -89,9 +89,9 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
           if (before && before !== it.status && ITEM_ENDED.includes(it.status)) {
             const next = b.items.find((x) => x.status === 'running' || x.status === 'queued');
             const nextText = next && !b.finishedAt ? ` Next: ${nameOf(next)}${next.status === 'running' ? ' is starting' : ''}.` : '';
-            if (it.status === 'done') setFlash({ text: `✓ ${nameOf(it)} ${it.action === 'publish' ? (it.outcome === 'in_review' ? 'was submitted (Facebook is reviewing it, usually 5–15 minutes)' : 'is live on Marketplace') : 'done'}.${nextText}`, tone: 'ok', at: Date.now() });
+            if (it.status === 'done') setFlash({ text: `✓ ${nameOf(it)} ${it.action === 'publish' ? (it.outcome === 'in_review' ? 'was submitted (Facebook is reviewing it, usually 5–15 minutes)' : 'is live on Marketplace') : it.action === 'refresh' ? 'was refreshed' : 'done'}.${nextText}`, tone: 'ok', at: Date.now() });
             else if (it.status === 'attention') setFlash({ text: `${nameOf(it)} was created but needs attention on Facebook.${nextText}`, tone: 'warn', at: Date.now() });
-            else if (it.status === 'failed') setFlash({ text: `${nameOf(it)} was not posted: ${(it.error || 'see the list').replace(/[.\s]+$/, '')}.${nextText}`, tone: 'bad', at: Date.now() });
+            else if (it.status === 'failed') setFlash({ text: `${nameOf(it)} was not ${it.action === 'publish' ? 'posted' : it.action === 'refresh' ? 'refreshed' : 'updated'}: ${(it.error || 'see the list').replace(/[.\s]+$/, '')}.${nextText}`, tone: 'bad', at: Date.now() });
           }
           lastStatus.current[key] = it.status;
         }
@@ -213,9 +213,9 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
     headline =
       batch.total === 1
         ? batch.done
-          ? `${nameOf(items[0])} posted on Marketplace`
-          : `${nameOf(items[0])}: ${items[0].status === 'attention' ? 'needs attention on Facebook' : items[0].status === 'cancelled' ? 'stopped' : 'not posted'}`
-        : `Marketplace batch finished · ${batch.done} of ${batch.total} posted`;
+          ? `${nameOf(items[0])} ${items[0].action === 'publish' ? 'posted on' : items[0].action === 'refresh' ? 'refreshed on' : 'updated on'} Marketplace`
+          : `${nameOf(items[0])}: ${items[0].status === 'attention' ? 'needs attention on Facebook' : items[0].status === 'cancelled' ? 'stopped' : items[0].action === 'publish' ? 'not posted' : items[0].action === 'refresh' ? 'not refreshed' : 'not updated'}`
+        : `Marketplace batch finished · ${batch.done} of ${batch.total} ${items.every((x) => x.action === 'publish') ? 'posted' : items.every((x) => x.action === 'refresh') ? 'refreshed' : 'done'}`;
   } else headline = live.mp.active ? `Marketplace: ${live.mp.active.action === 'publish' ? 'listing a vehicle' : 'updating a listing'}…` : 'Marketplace: starting…';
 
   return (
@@ -409,7 +409,7 @@ function itemText(it: MpBatchItem, startsIn: number): string {
     case 'queued':
       return startsIn > 0 ? `Next — starts in ${startsIn}s` : 'Waiting in line';
     case 'done':
-      return it.action === 'publish' ? 'Live on Marketplace' : 'Done';
+      return it.action === 'publish' ? 'Live on Marketplace' : it.action === 'refresh' ? 'Refreshed' : 'Done';
     case 'attention':
       return it.error || 'Created, but Facebook needs your attention';
     case 'cancelled':
