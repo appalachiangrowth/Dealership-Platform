@@ -277,6 +277,7 @@ export default function DealerInspector() {
               ))}
             </div>
           </Card>
+          <FbProxy tenantId={id} />
           <FbCopyStyle tenantId={id} />
           <Card title="Danger zone">
             <p className="mb-3 text-sm text-slate-600">Deleting removes the dealership and all its data (vehicles, inquiries, logins) from the database. This cannot be undone.</p>
@@ -364,6 +365,87 @@ export default function DealerInspector() {
   );
 }
 
+
+type FbProxyInfo = { state: 'none' | 'ok' | 'unreadable' | 'mixed'; proxy: string; withLogin: boolean; logins: number; required: boolean };
+
+/** The proxy all Facebook logins of this dealership go through. The saved password is never shown again. */
+function FbProxy({ tenantId }: { tenantId: string }) {
+  const toast = useToast();
+  const { data, setData, error, reload } = useApi<FbProxyInfo>(`/platform/tenants/${tenantId}/fb-proxy`);
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState('');
+  const [failed, setFailed] = useState('');
+
+  const save = async (what: 'save' | 'remove', proxy: string) => {
+    setBusy(what);
+    setFailed('');
+    try {
+      setData(await api<FbProxyInfo>(`/platform/tenants/${tenantId}/fb-proxy`, { method: 'PUT', body: { proxy } }));
+      setValue('');
+      toast.ok(proxy ? 'Facebook proxy saved for this dealership.' : 'Facebook proxy removed.');
+    } catch (e) {
+      setFailed((e as Error).message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <Card
+      title="Facebook proxy"
+      actions={
+        <Button size="sm" loading={busy === 'save'} disabled={!data || !!busy || !value.trim()} onClick={() => save('save', value.trim())}>
+          Save
+        </Button>
+      }
+    >
+      {error ? (
+        <ErrorBox error={error} retry={reload} />
+      ) : !data ? (
+        <Loading />
+      ) : (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            {data.state === 'none' ? (
+              <Badge color={data.required ? 'red' : 'amber'}>{data.required ? 'No proxy: Facebook is blocked' : "No proxy: uses the server's address"}</Badge>
+            ) : (
+              <>
+                <Badge color={data.state === 'ok' ? 'green' : 'red'}>{{ ok: 'Assigned', unreadable: 'Cannot be read: enter it again', mixed: 'Not the same for every login: save it again' }[data.state]}</Badge>
+                {data.proxy && <span className="break-all font-mono text-xs">{data.proxy}</span>}
+                {data.withLogin && <span className="text-xs text-slate-500">with login</span>}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  loading={busy === 'remove'}
+                  disabled={!!busy}
+                  onClick={() => confirm('Remove the Facebook proxy of this dealership?') && save('remove', '')}
+                >
+                  Remove
+                </Button>
+              </>
+            )}
+          </div>
+          <Field label={data.state === 'none' ? 'Proxy address' : 'New proxy address'} hint="Used by every Facebook login of this dealership, including ones added later. One proxy per dealership.">
+            <Input
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder="http://user:password@host:port"
+              maxLength={300}
+              autoComplete="off"
+              spellCheck={false}
+              className="font-mono"
+            />
+          </Field>
+          {failed && (
+            <p role="alert" className="text-sm text-red-600">
+              {failed}
+            </p>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 type FbTemplate = { id: string; name: string; style: string; sample: string };
 

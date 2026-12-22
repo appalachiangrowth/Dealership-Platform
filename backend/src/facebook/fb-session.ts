@@ -163,8 +163,10 @@ export function parseProxy(raw) {
   if (!s) return null;
   try {
     const u = new URL(/^[a-z0-9]+:\/\//i.test(s) ? s : 'http://' + s);
-    if (!['http:', 'https:', 'socks4:', 'socks5:'].includes(u.protocol) || !u.hostname || !u.port) return null;
-    return { server: `${u.protocol}//${u.hostname}:${u.port}`, username: decodeURIComponent(u.username || ''), password: decodeURIComponent(u.password || '') };
+    // URL drops a default port that was typed (http …:80, https …:443)
+    const port = u.port || (s.match(/:(80|443)\/?$/) || [])[1];
+    if (!['http:', 'https:', 'socks4:', 'socks5:'].includes(u.protocol) || !u.hostname || !port) return null;
+    return { server: `${u.protocol}//${u.hostname}:${port}`, username: decodeURIComponent(u.username || ''), password: decodeURIComponent(u.password || '') };
   } catch (e) { return null; }
 }
 
@@ -443,7 +445,10 @@ export function createFbSession(opts) {
     // (page.emulateTimezone + Accept-Language from the proxy's region) — intentionally not hard-coded here.
     // browser-wide backstop of the Facebook lock (also service workers and tabs a link opens before their lock is set):
     // other host names do not resolve. (With a proxy the proxy resolves names; the per-tab lock still applies.)
-    args.push(`--host-resolver-rules=${HOST_RULES}`);
+    // The proxy's own host is excluded: Chrome applies these rules to it as well (an IP address too), so without this
+    // it could never connect to any proxy.
+    const proxyHost = proxy ? new URL(proxy.server.replace(/^[a-z0-9]+:/i, 'http:')).hostname.replace(/^\[|\]$/g, '') : '';
+    args.push(`--host-resolver-rules=${HOST_RULES}${proxyHost ? ` , EXCLUDE ${proxyHost}` : ''}`);
     const o = {
       headless: process.env.FB_HEADLESS !== 'false',
       protocolTimeout: 120000, // a hung Chrome fails a call after 2 minutes instead of blocking the dealer forever
@@ -475,11 +480,14 @@ export function createFbSession(opts) {
    * addresses never). A blocked page load is reported in the activity log. Fails closed: if the lock cannot be set up the
    * tab is closed. The proxy login (if any) is set on the same tab, so both work together.
    */
-  const guarded = new WeakSet();
+  const guarded = new WeakMap(); // tab → its lock being set up (every caller waits for the same one)
   let lastBlockLog = 0;
-  async function guardPage(p, proxy) {
-    if (!p || guarded.has(p)) return;
-    guarded.add(p);
+  function guardPage(p, proxy) {
+    if (!p) return Promise.resolve();
+    if (!guarded.has(p)) guarded.set(p, lockPage(p, proxy));
+    return guarded.get(p);
+  }
+  async function lockPage(p, proxy) {
     try {
       if (proxy && proxy.username) await p.authenticate({ username: proxy.username, password: proxy.password });
       await p.setRequestInterception(true);
@@ -541,8 +549,13 @@ export function createFbSession(opts) {
           p.on('framenavigated', (f) => { if (f === p.mainFrame()) check(); });
         }).catch(() => {});
       });
-      page = (await browser.pages())[0] || (await browser.newPage());
+      // Work in a tab opened here, not in the one Chrome starts with: the browser plugins (loadPuppeteer) are only
+      // applied to tabs opened after the start, so the first tab kept Chrome's server-mode identity.
+      const startTabs = await browser.pages();
+      page = await browser.newPage();
       await guardPage(page, proxy);
+      if (page.isClosed()) throw new Error('The Facebook browser could not be locked to Facebook. Try again.');
+      for (const p of startTabs) await p.close().catch(() => {});
       hardenProfile(profileDir);
       // The automation reads Facebook's English labels ("Year", "Post", "Join group" ...)
       await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' }).catch(() => {});

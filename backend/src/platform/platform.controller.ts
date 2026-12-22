@@ -84,6 +84,22 @@ export class PlatformController {
     return out;
   }
 
+  /** the dealership's Facebook proxy (host:port only, never its login) */
+  @RequirePlatformPermission('facebook_admin', 'tenants_manage')
+  @DealerScope(BY_ID)
+  @Get('tenants/:id/fb-proxy')
+  fbProxy(@Param('id') id: string) {
+    return this.fb.dealerProxy(id);
+  }
+
+  /** { proxy: "http://user:password@host:port" } — for every Facebook login of the dealership; "" removes it */
+  @RequirePlatformPermission('facebook_admin', 'tenants_manage')
+  @DealerScope(BY_ID)
+  @Put('tenants/:id/fb-proxy')
+  setFbProxy(@Param('id') id: string, @Body() b: { proxy?: string }, @CurrentUser() u: AuthUser) {
+    return this.fb.setDealerProxy(id, String(b.proxy ?? ''), u.login);
+  }
+
   @RequirePlatformPermission('tenants_manage')
   @DealerScope(BY_ID)
   @Delete('tenants/:id')

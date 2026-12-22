@@ -115,7 +115,7 @@ type JobRow = {
 };
 type JobRef = Pick<JobRow, 'id' | 'tenantId' | 'vehicleId' | 'action'>;
 /** the worker's view of one Facebook login: its next waiting job (no opts) + the login's pause and spacing */
-type HeadRow = SafetyAccount & { id: string; tenantId: string; userKey: string; action: string; createdAt: Date; proxy: string; flaggedStreak: number; warmupPosts: number };
+type HeadRow = SafetyAccount & { id: string; tenantId: string; userKey: string; action: string; createdAt: Date; proxy: string; flaggedStreak: number; warmupPosts: number; fbUserId: string };
 /** the Marketplace queue of one Facebook login, from the database (what the portal's progress bar shows) */
 type QueueView = Awaited<ReturnType<FacebookService['queueView']>>;
 /**
@@ -143,6 +143,8 @@ const DEBUG_KEEP_MS = 7 * 86400_000;
 
 /** post refresh: a post is due this many days after its last check (else its post date) */
 export const REFRESH_DAYS = 4;
+/** nothing is queued for a login that never connected Facebook: the engine would take it for a lost login (24 h pause) */
+const NOT_CONNECTED_TEXT = 'Facebook is not connected. Open FB Poster, press "Connect Facebook" and log in, then try again.';
 /** listing statuses that mean "on Marketplace now" */
 const LIVE_LISTING = ['published', 'in_review'];
 /** a new post of a car (or a new link) starts without the previous post's report / delete marks */
@@ -604,7 +606,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       (await this.prisma.fbAccount.findUnique({ where: { tenantId_userKey: { tenantId, userKey: uk } } })) ??
       (await this.prisma.fbAccount.upsert({
         where: { tenantId_userKey: { tenantId, userKey: uk } },
-        create: { tenantId, userKey: uk },
+        // a new team member's login starts with the dealership's proxy (Platform Admin › dealership › Settings)
+        create: { tenantId, userKey: uk, proxy: await this.tenantProxy(tenantId) },
         update: {},
       }));
     await this.loadProxy(tenantId, uk, account.proxy);
@@ -679,6 +682,10 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** new posts are refused while the account is paused — before Chrome is even started */
+  private assertConnected(a: { fbUserId: string }) {
+    if (!a.fbUserId) throw new BadRequestException(NOT_CONNECTED_TEXT);
+  }
+
   private assertNotPaused(a: SafetyAccount, s?: Session | null) {
     const sv = s?.safetyView();
     const until = pausedUntil(a) || (sv?.cooldownUntil ? new Date(sv.cooldownUntil) : null);
@@ -797,7 +804,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         SELECT DISTINCT ON (j."tenantId", j."userKey")
                j."id", j."tenantId", j."userKey", j."action", j."createdAt",
                a."cooldownUntil", a."cooldownReason", a."consecutiveErrors", a."nextSlotAt", a."proxy",
-               a."flaggedStreak", a."warmupPosts"
+               a."flaggedStreak", a."warmupPosts", a."fbUserId"
           FROM "FbQueueJob" j
           JOIN "FbAccount" a ON a."tenantId" = j."tenantId" AND a."userKey" = j."userKey"
          WHERE j."status" = 'PENDING'
@@ -819,6 +826,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         // FB Poster switched off for the dealership (Platform Admin): its waiting jobs stop here
         if (!(await this.facebookOn(head.tenantId))) {
           await this.pauseJobs(head.tenantId, head.userKey, 'FB Poster was switched off for this dealership by the platform. Post it again once it is back on.');
+          continue;
+        }
+        // not connected (never, disconnected, or switching accounts): its waiting jobs are cancelled, not failed as a
+        // lost login — that would start the 24 h pause
+        if (!head.fbUserId) {
+          await this.cancelJobs(head.tenantId, head.userKey, NOT_CONNECTED_TEXT);
           continue;
         }
         const s = this.sessions.get(k);
@@ -1373,17 +1386,73 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
+  /** the stored (encrypted) proxy of a dealership's logins, '' = none */
+  private async tenantProxy(tenantId: string): Promise<string> {
+    const row = (await this.prisma.fbAccount.findFirst({ where: { tenantId, proxy: { not: '' } }, orderBy: { updatedAt: 'desc' }, select: { proxy: true } })) as { proxy: string } | null;
+    return row?.proxy || '';
+  }
+
+  /** a proxy as typed → trimmed and checked ('' = no proxy) */
+  private async checkedProxy(tenantId: string, raw: string): Promise<string> {
+    const v = String(raw || '').trim();
+    if (!v) return '';
+    const p = parseProxy(v);
+    if (!p) throw new BadRequestException('Use the form host:port or http://user:password@host:port');
+    if (/^socks/i.test(p.server) && p.username) throw new BadRequestException('Chrome cannot log in to a SOCKS proxy. Use the HTTP address of this proxy: http://user:password@host:port');
+    // H1: one proxy (host:port) belongs to one dealership — two dealerships on the same address get linked by Facebook
+    const owners = (await this.proxyOwners(true)).get(proxyHostKey(v));
+    if (owners && [...owners].some((t) => t !== tenantId)) {
+      throw new BadRequestException('This proxy (host:port) is already used by another dealership on the platform. Each dealership needs its own proxy.');
+    }
+    return v;
+  }
+
+  /** Platform Admin: the proxy of a dealership, without its login. state: none | ok | unreadable | mixed */
+  async dealerProxy(tenantId: string) {
+    const rows = (await this.prisma.fbAccount.findMany({ where: { tenantId }, select: { proxy: true } })) as { proxy: string }[];
+    const plain = rows.map((r) => ({ saved: !!r.proxy, value: decryptSecret(r.proxy) }));
+    const parsed = parseProxy(plain.find((p) => p.value)?.value || '');
+    const state = !plain.some((p) => p.saved)
+      ? 'none'
+      : plain.some((p) => p.saved && !parseProxy(p.value))
+        ? 'unreadable'
+        : new Set(plain.map((p) => p.value)).size > 1
+          ? 'mixed'
+          : 'ok';
+    return { state, proxy: parsed ? parsed.server.replace(/^\w+:\/\//, '') : '', withLogin: !!parsed?.username, logins: rows.length, required: REQUIRE_PROXY };
+  }
+
+  /**
+   * Platform Admin: one proxy for the whole dealership — every login it has now, and (ctx / tenantProxy) every login
+   * added later. '' removes it. Refused while one of its browsers is working: that browser would go on with the old one.
+   */
+  async setDealerProxy(tenantId: string, raw: string, actor: string) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { id: true } });
+    if (!tenant) throw new NotFoundException('Dealership not found');
+    const v = await this.checkedProxy(tenantId, raw);
+    const mine = [...this.sessions.values()].filter((s) => s.tenantId === tenantId);
+    const running = await this.prisma.fbQueueJob.findFirst({ where: { tenantId, status: 'PROCESSING' }, select: { id: true } });
+    if (running || mine.some((s) => s.isOpen() && !s.idle())) throw new ConflictException('This dealership is posting to Facebook right now. Change the proxy when it has finished.');
+
+    const proxy = encryptSecret(v);
+    const users = (await this.prisma.dealerUser.findMany({ where: { tenantId }, select: { id: true } })) as { id: string }[];
+    await this.prisma.$transaction([
+      this.prisma.fbAccount.updateMany({ where: { tenantId }, data: { proxy } }),
+      this.prisma.fbAccount.createMany({ data: users.map((x) => ({ tenantId, userKey: x.id, proxy })), skipDuplicates: true }),
+    ]);
+    this.proxyIndex.at = 0; // rebuilt on the next check
+    for (const s of mine) {
+      await this.loadProxy(tenantId, s.userKey, proxy);
+      if (s.isOpen()) await s.close().catch(() => undefined); // the next start uses the new proxy
+    }
+    const out = await this.dealerProxy(tenantId);
+    await this.audit.record('facebook.proxy_set', { tenantId, actor, detail: { proxy: out.proxy || 'removed', logins: out.logins } });
+    return out;
+  }
+
   async setProxy(tenantId: string, u: AuthUser, raw: string) {
     const { uk, account } = await this.ctx(tenantId, u);
-    const v = String(raw || '').trim();
-    if (v && !parseProxy(v)) throw new BadRequestException('Use the form host:port or http://user:password@host:port');
-    // H1: one proxy (host:port) belongs to one dealership — two dealerships on the same address get linked by Facebook
-    if (v) {
-      const owners = (await this.proxyOwners(true)).get(proxyHostKey(v));
-      if (owners && [...owners].some((t) => t !== tenantId)) {
-        throw new BadRequestException('This proxy (host:port) is already used by another dealership on the platform. Each dealership needs its own proxy.');
-      }
-    }
+    const v = await this.checkedProxy(tenantId, raw);
     // stored encrypted (it can hold a proxy password); older plain-text values are still read
     await this.prisma.fbAccount.update({ where: { id: account.id }, data: { proxy: encryptSecret(v) } });
     this.proxyIndex.at = 0; // rebuilt on the next check
@@ -1603,6 +1672,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       const pre = await this.ctx(tenantId, u);
       const known = this.sessions.get(this.key(tenantId, pre.uk));
       this.assertNotPaused(pre.account, known);
+      this.assertConnected(pre.account);
       const { uk, account } = pre;
       const parse = <T>(v: string | undefined, d: T): T => {
         try {
@@ -2072,6 +2142,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const pre = await this.ctx(tenantId, u);
     const known = this.sessions.get(this.key(tenantId, pre.uk));
     this.assertNotPaused(pre.account, known);
+    this.assertConnected(pre.account);
     const uk = pre.uk;
     // H1: never queue cars for a login whose Chrome may not start (proxy unreadable / invalid / shared / missing)
     const proxyError = this.proxyErrors.get(this.key(tenantId, uk));
@@ -2487,6 +2558,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   private async pausedCheck(tenantId: string, u: AuthUser) {
     const { uk, account } = await this.ctx(tenantId, u);
     this.assertNotPaused(account, this.sessions.get(this.key(tenantId, uk)));
+    this.assertConnected(account);
   }
 
   async mpStop(tenantId: string, u: AuthUser) {
