@@ -904,6 +904,13 @@ model FbListing {
   cleanTitle  Boolean   @default(true)
   /// [{ at, note }] newest first, last 30
   history     Json      @default("[]")
+  // ── 4-day post refresh. `status` above stays Facebook's side (it drives the queue and the publish guards); this is
+  // the dealer's side. Age = checkedAt (last checked), else publishedAt (posted), else createdAt.
+  /// ACTIVE | REPORTED | DELETED (a new post of the car starts as ACTIVE again)
+  postStatus   String    @default("ACTIVE")
+  deletedAt    DateTime?
+  reportedAt   DateTime?
+  reportReason String?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
@@ -913,6 +920,8 @@ model FbListing {
   @@index([tenantId, status])
   /// Facebook-flagged cars still locked (retryAfter in the future), read on every Marketplace publish
   @@index([tenantId, retryAfter])
+  /// posts due for a refresh
+  @@index([tenantId, postStatus, publishedAt])
 }
 
 /**

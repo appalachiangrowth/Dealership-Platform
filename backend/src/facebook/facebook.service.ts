@@ -141,6 +141,13 @@ const WARMUP_GAP_SECONDS = 15 * 60;
 /** L4: problem screenshots older than this are deleted by the hourly sweep */
 const DEBUG_KEEP_MS = 7 * 86400_000;
 
+/** post refresh: a post is due this many days after its last check (else its post date) */
+export const REFRESH_DAYS = 4;
+/** listing statuses that mean "on Marketplace now" */
+const LIVE_LISTING = ['published', 'in_review'];
+/** a new post of a car (or a new link) starts without the previous post's report / delete marks */
+const FRESH_POST = { postStatus: 'ACTIVE', deletedAt: null, reportedAt: null, reportReason: null };
+
 const pausedUntil = (a: SafetyAccount) => (a.cooldownUntil && a.cooldownUntil.getTime() > Date.now() ? a.cooldownUntil : null);
 /** "Post to my profile": your own timeline */
 const PROFILE_URL = 'https://www.facebook.com/me';
@@ -154,6 +161,15 @@ type Listing = {
   status: string; url: string; fbId: string; postedPrice: number | null; error: string;
   publishedAt: string | null; checkedAt: string | null; retryAfter: string | null; postedBy: string; history: { at: string; note: string }[];
 };
+
+type VehicleName = { year: number | null; make: string; model: string; trim: string };
+type RefreshRow = {
+  id: string; vehicleId: string; title: string; url: string; fbId: string; postedPrice: Prisma.Decimal | null; postedBy: string;
+  publishedAt: Date | null; checkedAt: Date | null; createdAt: Date; postStatus: string; reportedAt: Date | null; reportReason: string | null;
+  vehicle: VehicleName & { title: string; stockNumber: string; vin: string; images: string[] };
+};
+type LivePost = { id: string; vehicleId: string; status: string; url: string; postedBy: string; history: Listing['history'] | null; vehicle: VehicleName };
+const vehicleName = (v: VehicleName) => [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
 
 const safe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
 /** H3: one advisory lock per Facebook account (c_user) once it is known, else per portal login */
@@ -2227,7 +2243,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
           // a car posted again by hand replaces its job paused by a cooldown (never two jobs for one car)
           await tx.fbQueueJob.updateMany({ where: { tenantId, userKey: uk, status: 'PAUSED', vehicleId: { in: takeIds } }, data: { status: 'CANCELLED', error: 'Replaced by a new post of this car.' } });
           for (const c of take) {
-            await tx.fbListing.upsert({ where: { vehicleId: c.id }, create: { tenantId, vehicleId: c.id, status: 'queued', error: '', postedBy: uk }, update: { status: 'queued', error: '', postedBy: uk } });
+            await tx.fbListing.upsert({ where: { vehicleId: c.id }, create: { tenantId, vehicleId: c.id, status: 'queued', error: '', postedBy: uk }, update: { status: 'queued', error: '', postedBy: uk, ...FRESH_POST } });
           }
           await tx.fbQueueJob.createMany({ data: take.map((c) => ({ tenantId, userKey: uk, vehicleId: c.id, action: 'publish', name: c.name.slice(0, 160), opts: {} })) });
           return take;
@@ -2341,6 +2357,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         status: 'published', url: `https://www.facebook.com/marketplace/item/${m[1]}/`, fbId: m[1],
         postedPrice: l?.postedPrice ?? (v.price === null ? null : Number(v.price)), error: '',
         publishedAt: l?.publishedAt || new Date(), postedBy: l?.postedBy || uk, history: hist('Listing link entered by you'),
+        ...(l?.fbId !== m[1] || l?.postStatus === 'DELETED' ? FRESH_POST : {}),
       });
       if (l?.status !== 'published' && v.vin) await this.logVin(tenantId, id, v.vin, 'published');
     } else if (b.action === 'mark_removed') {
@@ -2351,9 +2368,120 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       if (['queued', 'publishing', 'awaiting_publish'].includes(l?.status || '') || (await this.jobOpen(tenantId, id))) throw new BadRequestException('This vehicle is being posted right now. Press Stop first.');
       await this.upsertListing(tenantId, id, {
         status: 'none', url: '', fbId: '', postedPrice: null, error: '', publishedAt: null, checkedAt: null, postedBy: '', history: hist('Listing record cleared by you'),
+        ...FRESH_POST,
       });
     } else throw new BadRequestException('Unknown action.');
     return { ok: true };
+  }
+
+  // ───────────────────────── 4-day post refresh ─────────────────────────
+
+  /** posts on Marketplace last checked (else posted, else created) `days` or more ago, oldest first */
+  async refreshCandidates(tenantId: string, u: AuthUser, days = REFRESH_DAYS) {
+    const { uk } = await this.ctx(tenantId, u);
+    const now = Date.now();
+    const old = { lte: new Date(now - days * 86400_000) };
+    const rows = (await this.prisma.fbListing.findMany({
+      where: {
+        tenantId,
+        status: { in: LIVE_LISTING },
+        postStatus: { not: 'DELETED' },
+        // COALESCE(checkedAt, publishedAt, createdAt) <= cutoff
+        OR: [{ checkedAt: old }, { checkedAt: null, publishedAt: old }, { checkedAt: null, publishedAt: null, createdAt: old }],
+      },
+      select: {
+        id: true, vehicleId: true, title: true, url: true, fbId: true, postedPrice: true, postedBy: true, publishedAt: true, checkedAt: true, createdAt: true,
+        postStatus: true, reportedAt: true, reportReason: true,
+        vehicle: { select: { title: true, year: true, make: true, model: true, trim: true, stockNumber: true, vin: true, images: true } },
+      },
+    })) as unknown as RefreshRow[];
+    const items = rows
+      .map((l) => ({ l, since: (l.checkedAt ?? l.publishedAt ?? l.createdAt).getTime() }))
+      .sort((a, b) => a.since - b.since)
+      .map(({ l, since }) => ({
+        id: l.id,
+        vehicleId: l.vehicleId,
+        title: vehicleName(l.vehicle) || l.vehicle.title || l.title,
+        stock: l.vehicle.stockNumber,
+        vin: l.vehicle.vin,
+        photo: l.vehicle.images[0] || '',
+        price: l.postedPrice === null ? null : Number(l.postedPrice),
+        url: l.url,
+        fbPostId: l.fbId,
+        postedAt: l.publishedAt ?? l.createdAt,
+        lastCheckedAt: l.checkedAt,
+        ageDays: Math.floor((now - since) / 86400_000),
+        status: l.postStatus,
+        reportedAt: l.reportedAt,
+        reportReason: l.reportReason,
+        /** false: posted with another team member's Facebook login, which is the only one that can delete it there */
+        mine: !l.postedBy || l.postedBy === uk,
+        isRefreshDue: true,
+      }));
+    return { days, count: items.length, items };
+  }
+
+  /** a post of this dealership that is on Marketplace now and not deleted here */
+  private async livePost(tenantId: string, id: string) {
+    const l = (await this.prisma.fbListing.findFirst({
+      where: { id, tenantId, postStatus: { not: 'DELETED' } },
+      select: { id: true, vehicleId: true, status: true, url: true, postedBy: true, history: true, vehicle: { select: { year: true, make: true, model: true, trim: true } } },
+    })) as unknown as LivePost | null;
+    if (!l) throw new NotFoundException('This post was not found, or it was already deleted.');
+    if (!LIVE_LISTING.includes(l.status)) throw new BadRequestException('This vehicle is not on Marketplace right now.');
+    return l;
+  }
+
+  /**
+   * Delete from the refresh list: the record is soft-deleted, then the normal "delete" job goes into this login's queue
+   * (one job at a time per login, spacing and cooldown as for every other job). `status` stays "published" until that
+   * job has seen the listing gone: the publish guard must not allow a second copy while the first is still online.
+   * No job is queued when it could not work (or would trip the lost-login pause) — the answer says why.
+   */
+  async deleteListing(tenantId: string, u: AuthUser, id: string) {
+    const { uk, account } = await this.ctx(tenantId, u);
+    const l = await this.livePost(tenantId, id);
+    if (await this.jobOpen(tenantId, l.vehicleId)) throw new ConflictException('This vehicle is waiting or being worked on in the Facebook queue. Try again when it is finished.');
+
+    const now = new Date();
+    const history = [{ at: now.toISOString(), note: 'Post deleted by you (post refresh)' }, ...(l.history || [])].slice(0, 30);
+    const done = await this.prisma.fbListing.updateMany({
+      where: { id, tenantId, postStatus: { not: 'DELETED' } },
+      data: { postStatus: 'DELETED', deletedAt: now, history: history as Prisma.InputJsonValue },
+    });
+    if (!done.count) throw new NotFoundException('This post was not found, or it was already deleted.');
+
+    let reason = '';
+    if (!l.url) reason = 'no Facebook link is saved for it';
+    else if (l.postedBy && l.postedBy !== uk) reason = 'it was posted with another team member\'s Facebook login';
+    else if (!account.fbUserId) reason = 'Facebook is not connected';
+    else reason = this.proxyErrors.get(this.key(tenantId, uk)) || '';
+    if (!reason) {
+      try {
+        this.assertNotPaused(account, this.sessions.get(this.key(tenantId, uk)));
+        await this.enqueue(tenantId, uk, [{ vehicleId: l.vehicleId, action: 'delete', name: vehicleName(l.vehicle) }]);
+      } catch (e) {
+        reason = (e as Error).message;
+      }
+    }
+    await this.audit.record('facebook.listing_deleted', { tenantId, actor: u.login, detail: { userId: u.id, listingId: id, vehicleId: l.vehicleId, facebookQueued: !reason, reason } });
+    return { ok: true, id, status: 'DELETED', deletedAt: now, facebook: { queued: !reason, reason } };
+  }
+
+  /** flags a post for the dealership (reason optional); the post, its history and the account's safety state stay as they are */
+  async reportListing(tenantId: string, u: AuthUser, id: string, reasonRaw?: string) {
+    await this.ctx(tenantId, u);
+    const l = await this.livePost(tenantId, id);
+    const now = new Date();
+    const reason = String(reasonRaw || '').trim() || null;
+    const history = [{ at: now.toISOString(), note: `Reported by you${reason ? `: ${reason}` : ''}` }, ...(l.history || [])].slice(0, 30);
+    const done = await this.prisma.fbListing.updateMany({
+      where: { id, tenantId, postStatus: { not: 'DELETED' } },
+      data: { postStatus: 'REPORTED', reportedAt: now, reportReason: reason, history: history as Prisma.InputJsonValue },
+    });
+    if (!done.count) throw new NotFoundException('This post was not found, or it was already deleted.');
+    await this.audit.record('facebook.listing_reported', { tenantId, actor: u.login, detail: { userId: u.id, listingId: id, vehicleId: l.vehicleId, reason } });
+    return { ok: true, id, status: 'REPORTED', reportedAt: now, reportReason: reason };
   }
 
   private async pausedCheck(tenantId: string, u: AuthUser) {

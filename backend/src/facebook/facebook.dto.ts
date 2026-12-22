@@ -138,6 +138,13 @@ export class UpdateListingDto {
   @IsOptional() @Transform(optString) @IsString() @Matches(/^\$?\s*\d{1,3}(,?\d{3})*(\.\d{1,2})?$|^\d{1,9}(\.\d{1,2})?$/, { message: 'Enter a price.' }) price?: string;
 }
 
+/** GET listings/refresh-candidates?days=4 */
+export class RefreshQueryDto {
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(90) days?: number;
+}
+export class ReportListingDto {
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
 export class RemoveListingDto {
   @IsOptional() @IsIn(['sold', 'delete']) mode?: 'sold' | 'delete';
 }

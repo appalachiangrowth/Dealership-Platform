@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Param, Post, Put, Query, Res, StreamableFile, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Put, Query, Res, StreamableFile, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
 import { AnyFilesInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
@@ -8,7 +8,7 @@ import type { AuthUser } from '../common/auth.types.js';
 import { FbRateLimit, FbRateLimitGuard } from './fb-rate-limit.js';
 import {
   FrameQueryDto, GenerateBulkDto, GenerateDto, ManualListingDto, MpSettingsDto, PostDto, ProxyDto, PublishDto, QuickConfigDto,
-  RemoveListingDto, SaveCopyDto, StateQueryDto, TargetsDto, UpdateListingDto, ViewInputDto, ViewNavDto,
+  RefreshQueryDto, RemoveListingDto, ReportListingDto, SaveCopyDto, StateQueryDto, TargetsDto, UpdateListingDto, ViewInputDto, ViewNavDto,
 } from './facebook.dto.js';
 
 type Upload = { path: string; originalname: string; fieldname: string; mimetype: string };
@@ -264,6 +264,28 @@ export class FacebookController {
   @Post('mp/vehicles/:id/listing')
   mpManual(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: ManualListingDto) {
     return this.fb.manualListing(t, u, id, b);
+  }
+
+  // ───────── 4-day post refresh (:id = the listing's own id, not the vehicle's) ─────────
+
+  /** posts still on Marketplace whose last check (else post date) is `days` or more ago, oldest first */
+  @Get('listings/refresh-candidates')
+  refreshCandidates(@TenantId() t: string, @CurrentUser() u: AuthUser, @Query() q: RefreshQueryDto) {
+    return this.fb.refreshCandidates(t, u, q.days);
+  }
+
+  /** soft delete + (when this login can do it) the queued "delete on Facebook" job */
+  @Delete('listings/:id')
+  @FbRateLimit(30, 60)
+  deleteListing(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string) {
+    return this.fb.deleteListing(t, u, id);
+  }
+
+  /** { reason? } — flags the post for the dealership; nothing is sent to Facebook and the post stays up */
+  @Post('listings/:id/report')
+  @FbRateLimit(30, 60)
+  reportListing(@TenantId() t: string, @CurrentUser() u: AuthUser, @Param('id') id: string, @Body() b: ReportListingDto) {
+    return this.fb.reportListing(t, u, id, b.reason);
   }
 
   @Post('mp/stop')

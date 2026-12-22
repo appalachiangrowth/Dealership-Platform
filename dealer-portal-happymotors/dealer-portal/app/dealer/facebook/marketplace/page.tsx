@@ -9,6 +9,7 @@ import { fb, fbLeft, useFb, type FbSafety } from '@/lib/facebook';
 import { Badge, Button, Card, Drawer, Empty, Field, Input, Modal, Select, Textarea, Toggle, cx, ErrorBox, Loading } from '@/components/ui';
 import { useToast } from '@/components/toast';
 import { FbActivity } from '@/components/fb/FbChrome';
+import { FbRefresh } from '@/components/fb/FbRefresh';
 import { CrossDealerVinModal, MpListingStatus, crossDealerOf, fbBlockReason, publishErrors, safeHttps, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type Listing = {
@@ -193,6 +194,7 @@ export default function MarketplacePage() {
               <Square className="h-3.5 w-3.5" /> Stop
             </Button>
           )}
+          <FbRefresh onChanged={reload} />
           <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
             <Settings2 className="h-4 w-4" /> Settings
           </Button>
