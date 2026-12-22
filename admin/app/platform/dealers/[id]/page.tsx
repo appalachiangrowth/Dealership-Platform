@@ -441,9 +441,92 @@ function FbProxy({ tenantId }: { tenantId: string }) {
               {failed}
             </p>
           )}
+          <FbRefreshCheck tenantId={tenantId} />
         </div>
       )}
     </Card>
+  );
+}
+
+type FbRefreshLogin = { login: string; name: string; fbName: string; scanning: boolean; lastScanAt: string | null; scanError: string; nextManualScanAt: string | null; pausedUntil: string | null };
+type FbRefreshInfo = { serverTime: string; logins: FbRefreshLogin[] };
+
+/** Marketplace refresh check of each connected Facebook login: when it last ran, and "Check now" (once per 45 minutes). */
+function FbRefreshCheck({ tenantId }: { tenantId: string }) {
+  const toast = useToast();
+  const path = `/platform/tenants/${tenantId}/fb-refresh`;
+  const { data, setData, error, reload } = useApi<FbRefreshInfo>(path);
+  const [busy, setBusy] = useState('');
+  const [failed, setFailed] = useState('');
+
+  // follows a running check closely, and a cooldown once a minute
+  const scanning = !!data?.logins.some((l) => l.scanning);
+  const waiting = !!data?.logins.some((l) => l.nextManualScanAt || l.pausedUntil);
+  useEffect(() => {
+    if (!scanning && !waiting) return;
+    const t = setInterval(() => {
+      if (document.visibilityState === 'visible') void reload();
+    }, scanning ? 6000 : 60_000);
+    return () => clearInterval(t);
+  }, [scanning, waiting, reload]);
+
+  const check = async (login: string) => {
+    setBusy(login);
+    setFailed('');
+    try {
+      setData(await api<FbRefreshInfo>(`${path}/scan`, { method: 'POST', body: { login } }));
+      toast.ok('Checking the listings on Facebook. This can take a few minutes.');
+    } catch (e) {
+      setFailed((e as Error).message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <div className="border-t border-slate-100 pt-4">
+      <h3 className="text-sm font-semibold text-slate-900">Marketplace refresh check</h3>
+      <p className="mt-0.5 text-xs text-slate-500">Looks for the refresh buttons Facebook offers. Runs by itself every 12 to 24 hours; by hand once per 45 minutes per login.</p>
+      {error && !data ? (
+        <div className="mt-3">
+          <ErrorBox error={error} retry={reload} />
+        </div>
+      ) : !data ? (
+        <Loading />
+      ) : !data.logins.length ? (
+        <p className="mt-3 text-sm text-slate-600">No Facebook login is connected yet. The dealer connects it in FB Poster.</p>
+      ) : (
+        <ul className="mt-2 divide-y divide-slate-100">
+          {data.logins.map((l) => {
+            const minutes = l.nextManualScanAt ? Math.max(1, Math.ceil((new Date(l.nextManualScanAt).getTime() - new Date(data.serverTime).getTime()) / 60_000)) : 0;
+            const note = l.scanning ? '' : l.pausedUntil ? `Safety cooldown until ${dateTime(l.pausedUntil)}` : minutes ? `Can be checked again in ${minutes} min` : '';
+            return (
+              <li key={l.login} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-slate-900">
+                    {l.name}
+                    {l.fbName && <span className="font-normal text-slate-500"> · Facebook: {l.fbName}</span>}
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    {l.scanning ? 'Checking the listings on Facebook…' : l.lastScanAt ? `Last checked ${ago(l.lastScanAt)} (${dateTime(l.lastScanAt)})` : 'Not checked yet'}
+                    {note && ` · ${note}`}
+                  </div>
+                  {l.scanError && !l.scanning && <div className="text-xs text-red-600">Last check did not finish: {l.scanError}</div>}
+                </div>
+                <Button size="sm" variant="secondary" loading={busy === l.login || l.scanning} disabled={!!busy || !!note} onClick={() => check(l.login)}>
+                  Check now
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {failed && (
+        <p role="alert" className="mt-2 text-sm text-red-600">
+          {failed}
+        </p>
+      )}
+    </div>
   );
 }
 

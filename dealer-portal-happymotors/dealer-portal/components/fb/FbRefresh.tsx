@@ -23,7 +23,7 @@ export type RefreshListing = {
   refreshEligible: boolean; refreshActionType: string | null; lastRefreshedAt: string | null; fbIssue: string; fbIssueText: string; refreshError: string;
 };
 export type RefreshVehicle = { id: string; title: string; listing: RefreshListing; queued: boolean; refreshing?: boolean };
-export type RefreshCheck = { scanning: boolean; lastScanAt: string | null; scanError: string; nextManualScanAt: string | null };
+export type RefreshCheck = { scanning: boolean; lastScanAt: string | null; scanError: string };
 export type RefreshApproval = { id: string; action: string };
 
 export const needsApproval = (v: RefreshVehicle) => APPROVE.includes(v.listing.refreshActionType || '');
@@ -87,96 +87,94 @@ export function RefreshIssues({ vehicles }: { vehicles: RefreshVehicle[] }) {
   );
 }
 
-/** when Facebook was last checked for refreshes, and "Check now" */
-export function RefreshCheckLine({ check, paused, busy, onCheck }: { check: RefreshCheck; paused: boolean; busy: boolean; onCheck: () => void }) {
-  const wait = check.nextManualScanAt ? Math.ceil((new Date(check.nextManualScanAt).getTime() - Date.now()) / 60_000) : 0;
+/** when Facebook was last checked for refreshes (a check by hand is started in Platform Admin) */
+export function RefreshCheckLine({ check }: { check: RefreshCheck }) {
   return (
     <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 border-b border-slate-100 px-5 py-2 text-xs text-slate-500">
       {!!check.scanError && !check.scanning && <span className="text-red-600">Last check did not finish: {check.scanError}</span>}
       <span>{check.scanning ? 'Checking your listings on Facebook…' : check.lastScanAt ? `Listings checked ${ago(check.lastScanAt)}` : 'Listings not checked yet'}</span>
-      {!check.scanning && (
-        <button
-          type="button"
-          onClick={onCheck}
-          disabled={busy || paused || wait > 0}
-          title={wait > 0 ? `You can check again in ${wait} minute${wait === 1 ? '' : 's'}` : ''}
-          className="font-semibold text-blue-700 hover:underline disabled:cursor-not-allowed disabled:text-slate-400 disabled:no-underline"
-        >
-          Check now
-        </button>
-      )}
     </div>
   );
 }
 
-/**
- * Approval of Delete & Relist / Relist. One vehicle: approve or cancel. Refresh All: the renewals go anyway, each
- * relist only when its box is ticked (none is ticked at the start).
- */
-export function RefreshApprovalModal({ vehicles, all, busy, onClose, onConfirm }: { vehicles: RefreshVehicle[]; all: boolean; busy: boolean; onClose: () => void; onConfirm: (approved: RefreshApproval[]) => void }) {
-  const relists = vehicles.filter(needsApproval);
-  const renewals = vehicles.length - relists.length;
-  const [ticked, setTicked] = useState<Set<string>>(new Set());
-  const action = (v: RefreshVehicle) => ACTION_NAME[v.listing.refreshActionType || ''] || '';
-  const chosen = all ? relists.filter((v) => ticked.has(v.id)) : relists;
-  const total = renewals + chosen.length;
+/** the approvals the server needs: each Delete & Relist / Relist by vehicle and exactly the action shown to the dealer */
+const approvalsOf = (vehicles: RefreshVehicle[]): RefreshApproval[] =>
+  vehicles.filter(needsApproval).map((v) => ({ id: v.id, action: v.listing.refreshActionType || '' }));
+
+type ConfirmProps = { busy: boolean; onClose: () => void; onConfirm: (approved: RefreshApproval[]) => void };
+
+/** one vehicle: Delete & Relist / Relist runs only after this approval */
+export function RefreshApprovalModal({ vehicle, busy, onClose, onConfirm }: ConfirmProps & { vehicle: RefreshVehicle }) {
+  const action = ACTION_NAME[vehicle.listing.refreshActionType || ''] || '';
   return (
     <Modal
       open
       onClose={onClose}
       size="lg"
-      title={all ? 'Refresh all listings' : `Approve ${action(relists[0])}`}
+      title={`Approve ${action}`}
       footer={
         <>
           <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button loading={busy} disabled={!total} onClick={() => onConfirm(chosen.map((v) => ({ id: v.id, action: v.listing.refreshActionType || '' })))}>
-            {all ? `Refresh ${total} listing${total === 1 ? '' : 's'}` : `Approve ${action(relists[0])}`}
+          <Button loading={busy} onClick={() => onConfirm(approvalsOf([vehicle]))}>
+            Approve {action}
           </Button>
         </>
       }
     >
-      {all ? (
-        <div className="space-y-3">
+      <div className="space-y-2">
+        <p className="font-semibold text-slate-900">{vehicle.title}</p>
+        <p>Facebook offers {action} for this vehicle. Approve to proceed?</p>
+        <p>The old listing is replaced with a new one, so its link changes.</p>
+      </div>
+    </Modal>
+  );
+}
+
+/** Refresh All: one confirmation for every eligible listing; confirming also approves the relists counted here */
+export function RefreshAllModal({ vehicles, warmingUp, busy, onClose, onConfirm }: ConfirmProps & { vehicles: RefreshVehicle[]; warmingUp: boolean }) {
+  const relists = vehicles.filter(needsApproval);
+  const renewals = vehicles.length - relists.length;
+  const relistNames = [...new Set(relists.map((v) => ACTION_NAME[v.listing.refreshActionType || '']))].join(' / ');
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      size="lg"
+      title="Refresh all listings"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button loading={busy} onClick={() => onConfirm(approvalsOf(vehicles))}>
+            Refresh all
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <p className="font-semibold text-slate-900">Are you sure you want to refresh all eligible listings?</p>
+        <ul className="list-disc space-y-1 pl-5">
           {renewals > 0 && (
-            <p>
-              {renewals} listing{renewals === 1 ? ' is' : 's are'} renewed automatically.
-            </p>
+            <li>
+              {renewals} listing{renewals === 1 ? '' : 's'} will be renewed.
+            </li>
           )}
-          <p>
-            For {relists.length === 1 ? 'this vehicle' : `these ${relists.length} vehicles`} Facebook replaces the old listing with a new one. Tick the ones you approve.
-          </p>
-          <ul className="divide-y divide-slate-100 rounded-xl border border-slate-200">
-            {relists.map((v) => (
-              <li key={v.id}>
-                <label className="flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-slate-50">
-                  <input
-                    type="checkbox"
-                    checked={ticked.has(v.id)}
-                    onChange={() =>
-                      setTicked((x) => {
-                        const n = new Set(x);
-                        if (!n.delete(v.id)) n.add(v.id);
-                        return n;
-                      })
-                    }
-                    className="h-4 w-4 accent-blue-700"
-                  />
-                  <span className="min-w-0 flex-1 truncate font-semibold text-slate-900">{v.title}</span>
-                  <Badge color="amber">{action(v)}</Badge>
-                </label>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          <p className="font-semibold text-slate-900">{relists[0].title}</p>
-          <p>Facebook offers {action(relists[0])} for this vehicle. Approve to proceed?</p>
-          <p>The old listing is replaced with a new one, so its link changes.</p>
-        </div>
-      )}
+          {relists.length > 0 && (
+            <li>
+              {relists.length} listing{relists.length === 1 ? '' : 's'} will be replaced with {relists.length === 1 ? 'a new one' : 'new ones'} ({relistNames}), so {relists.length === 1 ? 'its link changes' : 'their links change'}.
+            </li>
+          )}
+        </ul>
+        <p>
+          {warmingUp
+            ? 'There is a gap of about 15 minutes between cars right now, because posting was resumed early. Normally it is 2 minutes.'
+            : 'There is a 2-minute gap between cars.'}
+        </p>
+        <p>Refreshes run automatically in the background. You can leave this page.</p>
+      </div>
     </Modal>
   );
 }

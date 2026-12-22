@@ -41,6 +41,8 @@ export type FbSafety = {
   consecutiveErrors: number;
   nextRunAt: string | null;
   gapSeconds: number;
+  /** after an early "Resume posting": about 15 minutes between posts and refreshes */
+  warmingUp?: boolean;
   queuePosition: number;
   totalQueued: number;
   marketplaceUsedToday: number;

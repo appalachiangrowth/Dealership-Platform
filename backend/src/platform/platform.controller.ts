@@ -100,6 +100,22 @@ export class PlatformController {
     return this.fb.setDealerProxy(id, String(b.proxy ?? ''), u.login);
   }
 
+  /** the dealership's Facebook logins: last refresh check of "Your listings", and when the next one may be started */
+  @RequirePlatformPermission('facebook_admin', 'tenants_manage')
+  @DealerScope(BY_ID)
+  @Get('tenants/:id/fb-refresh')
+  fbRefresh(@Param('id') id: string) {
+    return this.fb.adminRefreshChecks(id);
+  }
+
+  /** { login } — "Check now" for one Facebook login (once per 45 minutes; dealers cannot start it themselves) */
+  @RequirePlatformPermission('facebook_admin', 'tenants_manage')
+  @DealerScope(BY_ID)
+  @Post('tenants/:id/fb-refresh/scan')
+  fbRefreshScan(@Param('id') id: string, @Body() b: { login?: string }, @CurrentUser() u: AuthUser) {
+    return this.fb.adminRefreshScan(id, String(b.login ?? ''), u.login);
+  }
+
   @RequirePlatformPermission('tenants_manage')
   @DealerScope(BY_ID)
   @Delete('tenants/:id')

@@ -10,7 +10,7 @@ import { Badge, Button, Card, Drawer, Empty, Field, Input, Modal, Select, Textar
 import { useToast } from '@/components/toast';
 import { FbActivity } from '@/components/fb/FbChrome';
 import {
-  ON_FACEBOOK, RefreshAllButton, RefreshApprovalModal, RefreshButton, RefreshCheckLine, RefreshIssues, listingIssue, needsApproval, refreshOff,
+  ON_FACEBOOK, RefreshAllButton, RefreshAllModal, RefreshApprovalModal, RefreshButton, RefreshCheckLine, RefreshIssues, listingIssue, needsApproval, refreshOff,
   type RefreshApproval, type RefreshCheck,
 } from '@/components/fb/FbRefresh';
 import { CrossDealerVinModal, MpListingStatus, crossDealerOf, fbBlockReason, publishErrors, safeHttps, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
@@ -72,7 +72,7 @@ export default function MarketplacePage() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // VIN active at another dealership: hard block, the dealer can only close the notice
   const [cross, setCross] = useState<CrossDealerVin[] | null>(null);
-  // Delete & Relist / Relist waiting for the dealer's approval (one row, or Refresh All)
+  // waiting for the dealer's confirmation: Refresh All, or one Delete & Relist / Relist
   const [approve, setApprove] = useState<{ vehicles: V[]; all: boolean } | null>(null);
 
   // keep the list fresh while something is happening — without re-reading the whole inventory every few seconds:
@@ -174,7 +174,7 @@ export default function MarketplacePage() {
     act(what, async () => {
       const ids = vehicles.filter((v) => !needsApproval(v) || approved.some((a) => a.id === v.id)).map((v) => v.id);
       const r = await fb.post<{ queued: number; rejected: { id: string; error: string }[] }>('mp/refresh', { ids, approved });
-      if (r.queued) toast.ok(`${r.queued} listing${r.queued === 1 ? '' : 's'} queued for refresh${r.queued > 1 ? ', 2 minutes apart' : ''}.`);
+      if (r.queued) toast.ok(`${r.queued} listing${r.queued === 1 ? '' : 's'} queued for refresh.`);
       for (const x of r.rejected.slice(0, 4)) toast.error(x.error);
       setApprove(null);
     });
@@ -235,7 +235,7 @@ export default function MarketplacePage() {
             count={canRefresh.length}
             paused={paused}
             busy={busy === 'refresh-all'}
-            onClick={() => (canRefresh.some(needsApproval) ? setApprove({ vehicles: canRefresh, all: true }) : void refresh('refresh-all', canRefresh))}
+            onClick={() => setApprove({ vehicles: canRefresh, all: true })}
           />
           <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
             <Settings2 className="h-4 w-4" /> Settings
@@ -264,14 +264,7 @@ export default function MarketplacePage() {
           </div>
         )}
 
-        {hasPosted && data?.refresh && (
-          <RefreshCheckLine
-            check={data.refresh}
-            paused={paused}
-            busy={busy === 'scan'}
-            onCheck={() => void act('scan', () => fb.post('mp/refresh/scan'), 'Checking your listings on Facebook. This can take a few minutes.')}
-          />
-        )}
+        {hasPosted && data?.refresh && <RefreshCheckLine check={data.refresh} />}
 
         {loading && !data ? (
           <Loading />
@@ -462,7 +455,7 @@ export default function MarketplacePage() {
             </p>
             <p>
               Once or twice a day your listings are checked for the refresh buttons Facebook offers. Refresh turns blue when one is available. Refreshes run 2 minutes apart and do not
-              count toward the 5 vehicles per day. Delete &amp; Relist and Relist only run after you approve them.
+              count toward the 5 vehicles per day. Delete &amp; Relist and Relist only run after you confirm them.
             </p>
           </div>
         </details>
@@ -473,13 +466,21 @@ export default function MarketplacePage() {
       {edit && <EditCopy v={edit} onClose={() => setEdit(null)} onSaved={reload} />}
       {settingsOpen && <SettingsDrawer onClose={() => setSettingsOpen(false)} onSaved={reload} />}
 
-      {approve && (
-        <RefreshApprovalModal
+      {approve?.all && (
+        <RefreshAllModal
           vehicles={approve.vehicles}
-          all={approve.all}
+          warmingUp={!!safety?.warmingUp}
+          busy={busy === 'refresh-all'}
+          onClose={() => setApprove(null)}
+          onConfirm={(ok) => void refresh('refresh-all', approve.vehicles, ok)}
+        />
+      )}
+      {approve && !approve.all && (
+        <RefreshApprovalModal
+          vehicle={approve.vehicles[0]}
           busy={busy.startsWith('refresh')}
           onClose={() => setApprove(null)}
-          onConfirm={(ok) => void refresh(approve.all ? 'refresh-all' : 'refresh' + approve.vehicles[0].id, approve.vehicles, ok)}
+          onConfirm={(ok) => void refresh('refresh' + approve.vehicles[0].id, approve.vehicles, ok)}
         />
       )}
       <CrossDealerVinModal items={cross} onClose={() => setCross(null)} />

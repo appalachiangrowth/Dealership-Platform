@@ -268,17 +268,10 @@ export class FacebookController {
 
   // ───────── refresh through Facebook's own buttons (Renew / Renew Again / Delete & Relist / Relist) ─────────
 
-  /** is a check of "Your listings" running, when was the last one, when may the next one be started by hand */
+  /** is a check of "Your listings" running, and when was the last one (started by hand in Platform Admin only) */
   @Get('mp/refresh')
   refreshStatus(@TenantId() t: string, @CurrentUser() u: AuthUser) {
     return this.fb.refreshStatus(t, u);
-  }
-
-  /** "Check now" (once per 45 minutes) */
-  @Post('mp/refresh/scan')
-  @FbRateLimit(10, 60)
-  refreshScan(@TenantId() t: string, @CurrentUser() u: AuthUser) {
-    return this.fb.refreshScanNow(t, u);
   }
 
   /** { ids, approved?: [{ id, action }] } — queues the refresh Facebook offers; Delete & Relist / Relist only when approved */

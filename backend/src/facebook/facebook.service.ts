@@ -107,7 +107,7 @@ const PAGE_JOB = 'page_post';
 type PagePostOpts = { runId: string; targets: string[]; names: Record<string, string>; caption: string; media: string[]; label: string };
 type SafetyAccount = {
   cooldownUntil: Date | null; cooldownReason: string; consecutiveErrors: number;
-  nextSlotAt?: Date | null;
+  nextSlotAt?: Date | null; warmupPosts?: number;
 };
 /** one row of the database queue (FbQueueJob) */
 type JobRow = {
@@ -758,6 +758,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       consecutiveErrors: Math.max(a.consecutiveErrors, sv?.consecutiveErrors || 0),
       nextRunAt: until ? null : sv?.nextRunAt || dbNext,
       gapSeconds: sv?.gapSeconds || SAFETY.GAP_SECONDS,
+      /** after an early "Resume posting": about 15 minutes between posts and refreshes */
+      warmingUp: (a.warmupPosts || 0) > 0,
       queuePosition: b && !b.finishedAt ? Math.min(b.total, b.total - b.queued - b.running + 1) : 0,
       totalQueued: b && !b.finishedAt ? b.total : 0,
       /** started in the last 24 hours (kept in the database) — the field names stay for the portal */
@@ -1282,7 +1284,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     await this.endCooldown(tenantId, uk, account.cooldownUntil);
     setTimeout(() => void this.tick(), 300);
     const [q, used] = await Promise.all([this.queueView(tenantId, uk, s, account.nextSlotAt), this.usage(tenantId, uk, account.fbUserId)]);
-    return { ok: true, warmup: early, safety: this.safetyOf({ ...account, cooldownUntil: null, cooldownReason: '', consecutiveErrors: 0 }, s, q, used) };
+    return { ok: true, warmup: early, safety: this.safetyOf({ ...account, cooldownUntil: null, cooldownReason: '', consecutiveErrors: 0, ...(early ? { warmupPosts: WARMUP_POSTS } : {}) }, s, q, used) };
   }
 
   /** a session whose browser may be started (respects the browser limit) */
@@ -2669,40 +2671,70 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     return this.refreshView(tenantId, uk, account);
   }
 
-  private async refreshView(tenantId: string, uk: string, a: { lastRefreshScanAt: Date | null; manualRefreshScanAt: Date | null }) {
+  private async refreshView(tenantId: string, uk: string, a: { lastRefreshScanAt: Date | null }) {
     const last = (await this.prisma.fbQueueJob.findFirst({
       where: { tenantId, userKey: uk, action: SCAN_JOB },
       orderBy: { createdAt: 'desc' },
       select: { status: true, error: true },
     })) as { status: string; error: string } | null;
-    const manualAt = a.manualRefreshScanAt ? a.manualRefreshScanAt.getTime() + MANUAL_SCAN_COOLDOWN_MS : 0;
     return {
       scanning: !!last && ['PENDING', 'PROCESSING'].includes(last.status),
       lastScanAt: a.lastRefreshScanAt,
       /** why the last check did not finish ('' = fine) */
       scanError: last?.status === 'FAILED' ? last.error : '',
-      nextManualScanAt: manualAt > Date.now() ? new Date(manualAt) : null,
     };
   }
 
-  /** POST mp/refresh/scan — "Check now": once per 45 minutes per login, and never while something is being posted */
-  async refreshScanNow(tenantId: string, u: AuthUser) {
-    const { uk, account } = await this.ctx(tenantId, u);
-    this.assertConnected(account);
+  /** Platform Admin › dealership › Facebook proxy: the refresh check of every connected Facebook login */
+  async adminRefreshChecks(tenantId: string) {
+    const rows = await this.prisma.fbAccount.findMany({
+      where: { tenantId, fbUserId: { not: '' } },
+      orderBy: { createdAt: 'asc' },
+      select: { userKey: true, fbName: true, cooldownUntil: true, lastRefreshScanAt: true, manualRefreshScanAt: true },
+    });
+    const users = await this.prisma.dealerUser.findMany({ where: { tenantId, id: { in: rows.map((r) => r.userKey) } }, select: { id: true, name: true, login: true } });
+    const logins = await Promise.all(
+      rows.map(async (r) => {
+        const user = users.find((x) => x.id === r.userKey);
+        const manualAt = r.manualRefreshScanAt ? r.manualRefreshScanAt.getTime() + MANUAL_SCAN_COOLDOWN_MS : 0;
+        return {
+          login: r.userKey,
+          name: user ? user.name || user.login : 'Platform support',
+          fbName: r.fbName,
+          ...(await this.refreshView(tenantId, r.userKey, r)),
+          /** 45 minutes after the last check by hand (null = may be started now) */
+          nextManualScanAt: manualAt > Date.now() ? new Date(manualAt) : null,
+          /** the 24 h safety pause of this login */
+          pausedUntil: r.cooldownUntil && r.cooldownUntil.getTime() > Date.now() ? r.cooldownUntil : null,
+        };
+      }),
+    );
+    return { serverTime: new Date(), logins };
+  }
+
+  /** "Check now" in Platform Admin: once per 45 minutes per login, and never while something is being posted */
+  async adminRefreshScan(tenantId: string, uk: string, actor: string) {
+    const account = await this.prisma.fbAccount.findUnique({ where: { tenantId_userKey: { tenantId, userKey: uk } } });
+    if (!account) throw new NotFoundException('This Facebook login was not found.');
+    if (!(await this.facebookOn(tenantId))) throw new ForbiddenException('FB Poster is switched off for this dealership.');
+    if (!account.fbUserId) throw new BadRequestException('Facebook is not connected on this login. The dealer connects it in FB Poster.');
     this.assertNotPaused(account, this.sessions.get(this.key(tenantId, uk)));
-    if (await this.queueBusy(tenantId, uk)) throw new ConflictException('Facebook is busy with your queue right now. Check again when it is finished.');
-    if (!(await this.prisma.fbListing.count({ where: this.refreshable(tenantId, uk) }))) throw new BadRequestException('None of your vehicles is listed on Marketplace with a saved link yet.');
+    const proxyError = await this.loadProxy(tenantId, uk, account.proxy);
+    if (proxyError) throw new ConflictException(proxyError);
+    if (await this.queueBusy(tenantId, uk)) throw new ConflictException('This login is busy with its Facebook queue right now. Check again when it is finished.');
+    if (!(await this.prisma.fbListing.count({ where: this.refreshable(tenantId, uk) }))) throw new BadRequestException('No vehicle of this login is listed on Marketplace with a saved link yet.');
     const now = new Date();
     const free = await this.prisma.fbAccount.updateMany({
       where: { id: account.id, OR: [{ manualRefreshScanAt: null }, { manualRefreshScanAt: { lte: new Date(now.getTime() - MANUAL_SCAN_COOLDOWN_MS) } }] },
       data: { manualRefreshScanAt: now, nextRefreshScanAt: nextScanAt() },
     });
     if (!free.count) {
-      const at = new Date((account.manualRefreshScanAt ?? now).getTime() + MANUAL_SCAN_COOLDOWN_MS);
-      throw new ConflictException(`Your listings were checked a short time ago. You can check again in ${Math.max(1, Math.ceil((at.getTime() - now.getTime()) / 60_000))} minutes.`);
+      const at = (account.manualRefreshScanAt ?? now).getTime() + MANUAL_SCAN_COOLDOWN_MS;
+      throw new ConflictException(`This login was checked a short time ago. It can be checked again in ${Math.max(1, Math.ceil((at - now.getTime()) / 60_000))} minutes.`);
     }
     await this.enqueueScan(tenantId, uk);
-    return { ok: true, ...(await this.refreshView(tenantId, uk, { ...account, manualRefreshScanAt: now })) };
+    await this.audit.record('facebook.refresh_check', { tenantId, actor, detail: { login: uk } });
+    return this.adminRefreshChecks(tenantId);
   }
 
   /** what a check found, matched by Facebook listing id only */
