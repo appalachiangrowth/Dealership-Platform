@@ -8,6 +8,7 @@ import { AuditService } from '../audit/audit.service.js';
 import { ffmpegMissing, probe, type Probe } from '../ai/ai.walkaround.media.js';
 import { stopBackgroundVideo } from '../common/background-video.js';
 import { loadSharp } from '../media/jpeg.js';
+import { WalkaroundMusicService } from '../walkaround-music/walkaround-music.service.js';
 import type { AuthedRequest, AuthUser } from '../common/auth.types.js';
 import { frameCountFor, framePng, isHdr, lookOf, outsideRound, planSeconds, scanMoments, SPIN360_MIN_FRAMES, spinMoments, webVideo, type Look, type SpinPlan, type Turn, type WalkSeen } from './spin360.media.js';
 
@@ -102,6 +103,7 @@ export class Spin360Service implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly music: WalkaroundMusicService,
   ) {}
 
   /* ---------- start and stop of the server ---------- */
@@ -348,6 +350,12 @@ export class Spin360Service implements OnModuleInit, OnModuleDestroy {
     for (const id of ids) if (SAFE_ID.test(id)) for (const k of kinds) await rm(join(UPLOADS, tenantId, k, id), { recursive: true, force: true }).catch(() => undefined);
   }
 
+  /** a dealership was deleted: all its 360° frames and website videos, and videos that wait for a save */
+  async deleteDealer(tenantId: string) {
+    if (!SAFE_ID.test(tenantId)) return;
+    for (const dir of [join(UPLOADS, tenantId, 'spin360'), join(UPLOADS, tenantId, 'walkvideo'), join(HOLD, tenantId)]) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
   /* ---------- the work, one video at a time ---------- */
 
   private enqueue(name: string, job: Job) {
@@ -470,7 +478,14 @@ export class Spin360Service implements OnModuleInit, OnModuleDestroy {
     let dir = join(home, `.${version}`);
     try {
       await mkdir(dir, { recursive: true });
-      await webVideo(file, join(dir, 'video.mp4'), s.p, s.turn, s.look);
+      // the dealership's background music, as it is set now (Platform Admin > Walkaround music)
+      const music = await this.music.forDealer(tenantId);
+      const out = join(dir, 'video.mp4');
+      await webVideo(file, out, s.p, s.turn, s.look, music).catch((e: Error) => {
+        if (!music || this.stopping) throw e;
+        this.log.warn(`vehicle ${vehicleId}: made without music: ${e.message}`);
+        return webVideo(file, out, s.p, s.turn, s.look);
+      });
       const made = await probe(join(dir, 'video.mp4'));
       if (!(made.dur > 1)) throw new Error('the website video came out empty');
       const at = Math.min(s.p.dur - 0.2, (s.plan?.ranges[0]?.[0] ?? 0) + 0.5);

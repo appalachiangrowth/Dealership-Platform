@@ -31,6 +31,7 @@ const ROUTES: [prefix: string, perms: PlatformPerm[]][] = [
   ['/platform/support-messages', ['support_messages']],
   ['/platform/design-requests', ['themes_feeds_integrations']],
   ['/platform/cargurus', ['themes_feeds_integrations']],
+  ['/platform/walkaround-music', ['themes_feeds_integrations']],
   ['/platform/themes', ['themes_feeds_integrations', 'billing_manage']],
   ['/platform/pages', ['pages_content']],
   ['/platform/seo', ['seo_urls']],
@@ -42,7 +43,7 @@ const ROUTES: [prefix: string, perms: PlatformPerm[]][] = [
 const OVERVIEW: PlatformPerm[] = ['tenants_manage'];
 
 /** pages for every dealership at once: a login limited to some dealerships cannot open them */
-const ALL_DEALERS_ONLY = ['/platform/dealers/new', '/platform/state-forms'];
+const ALL_DEALERS_ONLY = ['/platform/dealers/new', '/platform/state-forms', '/platform/walkaround-music'];
 
 /** the dealership a page is about, from its address (/platform/dealers/<id>, /platform/cargurus/<id>/…) */
 function dealerOf(path: string): string | null {

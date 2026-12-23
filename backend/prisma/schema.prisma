@@ -237,6 +237,10 @@ model Tenant {
   notes       String         @default("")
   /// Facebook listing text style, set by the platform owner: auto_rotate | template_1 … template_10 (fb-copy.ts)
   fbCopyTemplate String       @default("auto_rotate")
+  /// background music of new walkaround videos (Platform Admin): default = the global default track | custom | none
+  walkaroundMusicMode    String  @default("default")
+  /// the track of mode "custom"
+  walkaroundMusicTrackId String?
   /// set-up checklist flags (old data/onboarding.json)
   onboarding  Json           @default("{}")
   /// optional custom lead form definition (old inventory.json → leadForm)
@@ -244,6 +248,7 @@ model Tenant {
   createdAt   DateTime       @default(now())
   updatedAt   DateTime       @updatedAt
 
+  walkaroundMusicTrack WalkaroundMusicTrack? @relation(fields: [walkaroundMusicTrackId], references: [id], onDelete: SetNull)
   domains            TenantDomain[]
   settings           TenantSettings?
   users              DealerUser[]
@@ -282,6 +287,20 @@ model Tenant {
   visitorActivities  VisitorActivity[]
 
   @@index([status])
+}
+
+/// Music library for walkaround videos (Platform Admin > Walkaround music)
+model WalkaroundMusicTrack {
+  id        String   @id @default(uuid())
+  name      String
+  /// relative to backend/: "assets/walkaround-music/…" (bundled) or "storage/walkaround-music/…" (uploaded)
+  filePath  String
+  seconds   Int      @default(0)
+  /// the track of every dealership in mode "default"; at most one
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  tenants Tenant[]
 }
 
 model TenantDomain {

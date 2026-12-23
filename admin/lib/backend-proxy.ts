@@ -27,6 +27,7 @@ const LONG = [
   /^\/dealer\/vehicles\/(import|bulk)$/,
   /^\/dealer\/feeds\//,
   /^\/platform\/cargurus\//,
+  /^\/platform\/walkaround-music(\/[^/]+\/audio)?$/,
   /^\/api\/cargurus\//,
   /^\/dealer\/facebook\/(connect|switch-account|forget|post|pages\/load|warm|view\/(start|stop|nav|input)|mp\/)/,
   /^\/platform\/themes\/(install|custom|activate-tenant|rollback-tenant)$/,

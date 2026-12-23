@@ -277,6 +277,7 @@ export default function DealerInspector() {
               ))}
             </div>
           </Card>
+          <WalkaroundMusic tenantId={id} hasVideos={t.themeId === 'apex-drift'} />
           <FbProxy tenantId={id} />
           <FbCopyStyle tenantId={id} />
           <Card title="Danger zone">
@@ -365,6 +366,71 @@ export default function DealerInspector() {
   );
 }
 
+
+type MusicInfo = { mode: 'default' | 'custom' | 'none'; trackId: string; tracks: { id: string; name: string; seconds: number; isDefault: boolean }[] };
+
+/** The background music of this dealership's walkaround videos. The tracks are managed under Walkaround music. */
+function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos: boolean }) {
+  const toast = useToast();
+  const path = `/platform/tenants/${tenantId}/walkaround-music`;
+  const { data, setData, error, reload } = useApi<MusicInfo>(path);
+  // "default" | "none" | "track:<id>"
+  const [picked, setPicked] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const current = !data ? '' : data.mode === 'custom' ? `track:${data.trackId}` : data.mode;
+  const value = picked ?? current;
+  const standard = data?.tracks.find((x) => x.isDefault);
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const custom = value.startsWith('track:');
+      setData(await api<MusicInfo>(path, { method: 'PUT', body: { mode: custom ? 'custom' : value, trackId: custom ? value.slice(6) : '' } }));
+      setPicked(null);
+      toast.ok('Saved. New walkaround videos use this setting.');
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card
+      title="Walkaround video music"
+      actions={
+        <Button size="sm" loading={saving} disabled={!data || value === current} onClick={save}>
+          Save
+        </Button>
+      }
+    >
+      {error && !data ? (
+        <ErrorBox error={error} retry={reload} />
+      ) : !data ? (
+        <Loading />
+      ) : (
+        <div className="space-y-3">
+          <Field label="Background music" hint="Used for videos uploaded from now on. Videos already on the website stay as they are.">
+            <Select value={value} onChange={(e) => setPicked(e.target.value)}>
+              <option value="default">Use default{standard ? ` (${standard.name})` : ' (no default track set)'}</option>
+              <option value="none">No music</option>
+              {data.tracks.length > 0 && (
+                <optgroup label="Specific track">
+                  {data.tracks.map((x) => (
+                    <option key={x.id} value={`track:${x.id}`}>
+                      {x.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </Select>
+          </Field>
+          {!hasVideos && <p className="text-xs text-slate-500">Walkaround videos are available with the Apex Drift theme only. This dealership uses another theme.</p>}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 type FbProxyInfo = { state: 'none' | 'ok' | 'unreadable' | 'mixed'; proxy: string; withLogin: boolean; logins: number; required: boolean };
 

@@ -49,7 +49,7 @@ export const PLATFORM_PERMISSIONS = {
   themes_feeds_integrations: {
     label: 'Themes, Feeds & Integrations',
     desc: 'Themes and releases, design requests, the media library, CarGurus / XML feeds, feature flags, mail server and API keys.',
-    pages: ['Themes & releases', 'Design requests', 'CarGurus audit', 'Feature flags', 'Platform settings › Mail server, Feeds, Integrations'],
+    pages: ['Themes & releases', 'Design requests', 'CarGurus audit', 'Walkaround music', 'Feature flags', 'Platform settings › Mail server, Feeds, Integrations'],
   },
   facebook_admin: {
     label: 'Facebook & Proxies',

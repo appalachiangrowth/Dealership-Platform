@@ -129,11 +129,34 @@ export async function framePng(file: string, t: number, turn: Turn, l: Look): Pr
   return ffmpeg(['-ss', t.toFixed(3), '-i', file, '-frames:v', '1', '-an', '-vf', vf, '-f', 'image2', '-c:v', 'png', '-compression_level', '1', '-'], 90_000);
 }
 
+/** background music: every track is brought to the same loudness first, then this share of it is heard */
+const MUSIC_LEVEL = 0.2;
+const FADE_IN = 0.8;
+const FADE_OUT = 1.5;
+const VOICE = 'highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo';
+
+/**
+ * The sound with music under it, for exactly `dur` seconds: [0:a] = the video's own sound (if any), [1:a] = the looped
+ * track. While somebody speaks the music steps back a little (sidechain); the limiter keeps the sum from clipping.
+ */
+export function musicMix(dur: number, hasAudio: boolean): string {
+  const d = dur.toFixed(3);
+  const music = `[1:a:0]atrim=0:${d},asetpts=PTS-STARTPTS,loudnorm=I=-12:TP=-1:LRA=11,aresample=48000,aformat=channel_layouts=stereo,volume=${MUSIC_LEVEL},afade=t=in:d=${FADE_IN},afade=t=out:st=${Math.max(0, dur - FADE_OUT).toFixed(3)}:d=${FADE_OUT}`;
+  if (!hasAudio) return `${music}[a]`;
+  return [
+    // a sound that ends before the picture goes on as silence, so the music does not stop with it
+    `[0:a:0]${VOICE},apad=whole_dur=${d},atrim=0:${d},asplit=2[voice][key]`,
+    `${music}[music]`,
+    '[music][key]sidechaincompress=threshold=0.03:ratio=5:attack=20:release=700[under]',
+    '[voice][under]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.89:level=0[a]',
+  ].join(';');
+}
+
 /**
  * The website video: H.264 MP4 that starts playing at once (faststart), at most 1080p and 30 pictures a second, light
- * clean-up, sound evened out. Location and phone details (metadata) are left out.
+ * clean-up, sound evened out, with background music when a track is given (musicMix). Location and phone details (metadata) are left out.
  */
-export async function webVideo(file: string, out: string, p: Probe, turn: Turn, l: Look): Promise<void> {
+export async function webVideo(file: string, out: string, p: Probe, turn: Turn, l: Look, music?: string | null): Promise<void> {
   const [w, h] = turn % 180 === 90 ? [p.h, p.w] : [p.w, p.h];
   const s = Math.min(1, 1920 / Math.max(w, h, 1), 1080 / Math.max(1, Math.min(w, h)));
   const even = (n: number) => Math.max(2, Math.round((n * s) / 2) * 2);
@@ -149,9 +172,9 @@ export async function webVideo(file: string, out: string, p: Probe, turn: Turn, 
   ]);
   // prettier-ignore
   await ffmpeg([
-    '-y', '-i', file, '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
+    '-y', '-i', file, ...(music ? ['-stream_loop', '-1', '-i', music, '-filter_complex', musicMix(p.dur, p.hasAudio)] : []), '-map', '0:v:0', '-map', music ? '[a]' : '0:a:0?', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     '-vf', vf, '-c:v', 'libx264', '-preset', p.dur > 150 ? 'veryfast' : 'fast', '-crf', '23', '-maxrate', '6M', '-bufsize', '12M', '-profile:v', 'high', '-g', '60', '-threads', VIDEO_THREADS,
-    '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000', '-af', 'highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11',
+    '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000', ...(music ? ['-shortest'] : ['-af', 'highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11']),
     '-movflags', '+faststart', '-f', 'mp4', out,
   ], 60 * 60_000);
 }

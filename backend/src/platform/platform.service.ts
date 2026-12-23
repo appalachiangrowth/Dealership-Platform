@@ -9,6 +9,7 @@ import type { AuthUser } from '../common/auth.types.js';
 import { forgetAuthCache } from '../common/auth.guard.js';
 import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 import { COPY_TEMPLATE_IDS } from '../facebook/fb-copy.js';
+import { Spin360Service } from '../vehicles/spin360.service.js';
 
 const page = (p?: string, size = 50) => {
   const n = Math.max(1, parseInt(p || '1', 10) || 1);
@@ -21,6 +22,7 @@ export class PlatformService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly tenants: TenantsService,
+    private readonly spin360: Spin360Service,
   ) {}
 
   // ───────── Overview ─────────
@@ -243,6 +245,7 @@ export class PlatformService {
     const t = await this.tenants.get(id);
     if (confirm !== t.id) throw new BadRequestException(`Type the dealership id "${t.id}" to confirm`);
     await this.prisma.tenant.delete({ where: { id } });
+    await this.spin360.deleteDealer(id);
     await this.audit.record('tenant.delete', { actor: user.login, detail: { id, name: t.name } });
     return { ok: true };
   }

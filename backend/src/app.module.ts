@@ -31,6 +31,7 @@ import { ActivityModule } from './activity/activity.module.js';
 import { SupportModule } from './support/support.module.js';
 import { PlatformTeamModule } from './platform-team/platform-team.module.js';
 import { PaymentsModule } from './payments/payments.module.js';
+import { WalkaroundMusicModule } from './walkaround-music/walkaround-music.module.js';
 import { AuthGuard } from './common/auth.guard.js';
 
 @Module({
@@ -66,6 +67,7 @@ import { AuthGuard } from './common/auth.guard.js';
     ActivityModule,
     SupportModule,
     PlatformTeamModule,
+    WalkaroundMusicModule,
     // Stripe Checkout for paid themes only
     PaymentsModule,
   ],
