@@ -15,6 +15,7 @@ export const stockInUse = (stock: string, v: { year?: unknown; make?: unknown; m
 };
 import { CargurusService } from '../cargurus/cargurus.service.js';
 import { PhotoJobsService } from './photo-jobs.service.js';
+import { Spin360Service } from './spin360.service.js';
 import type { PhotoJob } from './photo-jobs.service.js';
 import type { Prisma, Vehicle, VehicleStatus } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
@@ -103,6 +104,7 @@ export class VehiclesService {
     private readonly tenants: TenantsService,
     private readonly cargurus: CargurusService,
     private readonly photoJobs: PhotoJobsService,
+    private readonly spin360: Spin360Service,
   ) {}
 
   /**
@@ -370,6 +372,7 @@ export class VehiclesService {
   async remove(tenantId: string, id: string, user: AuthUser) {
     const v = await this.get(tenantId, id);
     await this.prisma.vehicle.delete({ where: { id } });
+    await this.spin360.deleteFrames(tenantId, [v.id]);
     await this.audit.record('vehicle.delete', { tenantId, actor: user.login, detail: { id, name: vehicleName(v) } });
     await this.changed(tenantId, user);
     return { ok: true };
@@ -407,9 +410,13 @@ export class VehiclesService {
       case 'unfeature':
         count = (await this.prisma.vehicle.updateMany({ where, data: { featured: false } })).count;
         break;
-      case 'delete':
+      case 'delete': {
+        // ids from the database (this dealership's own vehicles), never the ones from the request
+        const own = await this.prisma.vehicle.findMany({ where, select: { id: true } });
         count = (await this.prisma.vehicle.deleteMany({ where })).count;
+        await this.spin360.deleteFrames(tenantId, own.map((v) => v.id));
         break;
+      }
       default:
         throw new BadRequestException('Unknown action');
     }

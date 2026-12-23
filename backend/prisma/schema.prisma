@@ -462,6 +462,15 @@ model Vehicle {
   syndicateCargurus Boolean     @default(true)
   syndicateFacebook Boolean     @default(true)
   soldAt          DateTime?
+  /// 360° exterior viewer (vehicles/spin360.service.ts, Apex Drift dealers): none | queued | processing | ready | failed
+  spin360Status     String    @default("none")
+  /// frames of the live version (0 = none). A new video that is still processing or failed leaves them as they are
+  spin360FrameCount Int       @default(0)
+  /// folder of the live frames: "/uploads/<tenant>/spin360/<vehicle>/<version>" (01.webp, 02.webp …)
+  spin360Path       String    @default("")
+  /// why the last video did not work ("" = fine)
+  spin360Error      String    @default("")
+  spin360UpdatedAt  DateTime?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
@@ -977,7 +986,7 @@ model FbQueueJob {
   userKey    String
   vehicleId  String
   /// publish | update | sold | delete | verify | page_post (a Page / profile post: opts holds the post) |
-  /// refresh (opts: { actionType, approved }) | refresh_scan (vehicleId is "scan:<userKey>")
+  /// refresh (opts: { actionType, approved, fbUserId }; status HELD = waits for a later day's refresh limit) | refresh_scan (vehicleId is "scan:<userKey>")
   action     String    @default("publish")
   /// { price } for update
   opts       Json      @default("{}")
@@ -1008,7 +1017,7 @@ model FbPostAttempt {
   id        String   @id @default(uuid())
   tenantId  String
   userKey   String
-  /// mp | page
+  /// mp | page | refresh (a refresh / relist pressed on Facebook: FB_DAILY_REFRESH_LIMIT per 24 h)
   kind      String
   /// the queue job (mp) or post run (page) it belongs to
   ref       String   @default("")

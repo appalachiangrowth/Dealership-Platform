@@ -105,7 +105,7 @@ export const PAUSED_NOTE = 'Waiting for the cooldown to end — it is posted by 
 /** the car that was being posted when the cooldown started: it may or may not be on Facebook, so never re-sent by itself */
 export const PAUSED_RUNNING_NOTE = 'This car was being posted when the cooldown started. Check Facebook, then post it again if it is not there.';
 /** failures that say nothing about the account (the dealer stopped it, a manual step timed out, a Page setting) */
-const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|^Refresh skipped:|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not|already connected to another FB Poster login|proxy|photos could not be prepared/i;
+const NOT_ACCOUNT_ERRORS = /Stopped by you|^Skipped:|^Refresh (skipped|held):|within (10|15) minutes|could not be loaded|no saved Facebook listing|No Facebook link|daily safety limit|safety pause|safety check could not|already connected to another FB Poster login|proxy|photos could not be prepared/i;
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.3gp', '.wmv', '.mpg', '.mpeg', '.flv', '.ogv']);
 const isVideoFile = (f) => VIDEO_EXT.has(path.extname(f).toLowerCase());
 const clamp = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
@@ -2861,6 +2861,8 @@ export function createFbSession(opts) {
           }
           return out;
         };
+        /** already marked as sold on Facebook: never refreshed (a "Relist" there would bring a sold car back) */
+        const soldOn = (box) => String(box.innerText || '').split('\n').some((x) => /^(marked as )?sold$/i.test(x.trim()));
         const issueOf = (box) => {
           const RULES = [
             ['duplicate', /duplicate|similar listing|similar to (a|an|another|one of)/i],
@@ -2881,7 +2883,8 @@ export function createFbSession(opts) {
             if (!all.has(id)) continue;
             const box = boxOf(id);
             if (!box) continue;
-            cards.push({ id, action: pick(buttons(box)).action, menu: menus(box).length > 0, text: String(box.innerText || '').slice(0, 600), ...issueOf(box) });
+            const sold = soldOn(box);
+            cards.push({ id, sold, action: sold ? null : pick(buttons(box)).action, menu: !sold && menus(box).length > 0, text: String(box.innerText || '').slice(0, 600), ...issueOf(box) });
           }
           return { total: all.size, cards };
         }
@@ -3051,26 +3054,35 @@ export function createFbSession(opts) {
 
       const NATIVE_TEXT = { renew: 'Renew', renew_again: 'Renew Again', delete_and_relist: 'Delete & Relist', relist: 'Relist' };
       const REFRESH_OFF = { refreshEligible: false, refreshActionType: null };
+      /** the car is no longer there to refresh (sold, gone, not offered, not approved): cancelled, not a failure */
+      const refreshSkip = (text) => { const e = new Error('Refresh skipped: ' + text); e.refreshSkip = true; return e; };
 
       /**
        * One refresh through Facebook's own button. What Facebook offers is read again right before the click; an
        * action that needs approval is clicked only when the dealer approved exactly that action.
        * "Refresh skipped: …" = nothing was clicked (not an account problem).
        */
-      async function refreshListing(v, opts) {
+      async function refreshListing(v, opts, claim) {
         const id = String((v.listing && v.listing.fbId) || '');
         if (!id) throw new Error('Refresh skipped: this vehicle has no saved Facebook listing. Paste the listing link first.');
         mpActive = { vehicleId: v.id, action: 'refresh' }; emit({ type: 'mp', active: mpActive });
         mpStep('Finding the listing on Facebook');
         await openSelling();
         const card = await findCard(id);
-        if (!card) throw new Error('Refresh skipped: the listing was not found in "Your listings" on Facebook. Use "Check listing on Facebook".');
+        if (!card) {
+          setListing(v, REFRESH_OFF);
+          throw refreshSkip('the listing was not found in "Your listings" on Facebook. Use "Check listing on Facebook".');
+        }
+        if (card.sold) {
+          setListing(v, { ...REFRESH_OFF, lastRefreshCheckedAt: now() });
+          throw refreshSkip('this vehicle is marked as sold on Facebook.');
+        }
         const offer = await offeredOn(card, true);
         if (!offer.known) throw new Error('Refresh skipped: the options of this listing did not open on Facebook. Try again later.');
         const action = offer.action;
         if (!action) {
           setListing(v, { ...REFRESH_OFF, lastRefreshCheckedAt: now() });
-          throw new Error('Refresh skipped: Facebook does not offer a refresh for this listing right now.');
+          throw refreshSkip('Facebook does not offer a refresh for this listing right now.');
         }
         const label = NATIVE_TEXT[action];
         const destructive = action === 'delete_and_relist' || action === 'relist';
@@ -3078,7 +3090,7 @@ export function createFbSession(opts) {
           if (!opts || opts.approved !== action) {
             await closeMenu();
             setListing(v, { refreshEligible: true, refreshActionType: action, lastRefreshCheckedAt: now() });
-            throw new Error(`Refresh skipped: Facebook now offers "${label}" for this vehicle, which needs your approval. Press Refresh again to approve it.`);
+            throw refreshSkip(`Facebook now offers "${label}" for this vehicle, which needs your approval. Press Refresh again to approve it.`);
           }
           // second identity check before something is deleted: the card must show this car
           const t = card.text.toLowerCase();
@@ -3093,6 +3105,12 @@ export function createFbSession(opts) {
         const h = await domEl(offer.from === 'menu' ? 'menuAction' : 'cardAction', id, action);
         // read the button once more: exactly this action, not paid, not disabled
         if (!h || (await h.evaluate(nativeDomActionCheck)) !== true) throw new Error(`Refresh skipped: the "${label}" button could not be found again. Try again later.`);
+        // the daily refresh limit is counted here, right before the click (a skipped car uses nothing); no answer = no click
+        const allowed = await Promise.resolve(claim ? claim() : false).catch(() => null);
+        if (allowed !== true) {
+          await closeMenu();
+          throw new Error(allowed === null ? 'Refresh skipped: the daily limit could not be checked (database). Nothing was changed; try again later.' : 'Refresh held: the daily refresh limit is used.');
+        }
         mpStep(`Pressing ${label}`);
         try { await submitClick(page(), h, label); } catch (e) { throw new Error(`Refresh skipped: Facebook's "${label}" button could not be clicked safely.`); }
         if (destructive) v.refreshClicked = true;
@@ -3290,7 +3308,7 @@ export function createFbSession(opts) {
             else if (task.action === 'update') await MP.updateListing(v, task.opts || {});
             else if (task.action === 'sold' || task.action === 'delete') await MP.removeListing(v, task.action);
             else if (task.action === 'verify') await MP.verifyListing(v);
-            else if (task.action === 'refresh') await MP.refreshListing(v, task.opts || {});
+            else if (task.action === 'refresh') await MP.refreshListing(v, task.opts || {}, () => (hooks.refreshAttempt ? hooks.refreshAttempt(task.jobId, fbId) : false));
             else if (task.action === 'refresh_scan') await MP.scanRefresh(v);
           } finally {
             busy = false; busyWhat = ''; mpActive = null;
@@ -3317,11 +3335,12 @@ export function createFbSession(opts) {
             if (task.action === 'publish') hooks.setListing(v.id, { status: 'paused', error: PAUSED_RUNNING_NOTE }, 'Paused: the cooldown started while this car was being posted');
             else if (task.action === 'refresh' && v.refreshClicked) hooks.setListing(v.id, { refreshEligible: false, refreshActionType: null, refreshError: 'The cooldown started during the relist. Check this listing on Facebook.' }, 'Refresh stopped by the cooldown');
           } else {
-            finishItem(it, /Stopped by you/.test(e.message) ? 'cancelled' : 'failed', e.message);
+            finishItem(it, /Stopped by you/.test(e.message) || e.refreshSkip ? 'cancelled' : 'failed', e.message);
             if (task.action === 'publish') hooks.setListing(v.id, { status: /Daily safety limit/.test(e.message) ? 'none' : 'failed', error: e.message }, 'Failed: ' + e.message);
+            else if (task.action === 'refresh' && e.refreshSkip) hooks.setListing(v.id, { refreshError: '' }, e.message);
             else if (task.action === 'refresh') {
               // after an approved relist was pressed it is never offered again without a new check
-              if (!/Stopped by you/.test(e.message) || v.refreshClicked) hooks.setListing(v.id, { refreshError: e.message.replace(/^Refresh skipped: /, ''), ...(v.refreshClicked ? { refreshEligible: false, refreshActionType: null } : {}) }, `Refresh failed: ${e.message.replace(/^Refresh skipped: /, '')}`);
+              if (!/Stopped by you|^Refresh held:/.test(e.message) || v.refreshClicked) hooks.setListing(v.id, { refreshError: e.message.replace(/^Refresh skipped: /, ''), ...(v.refreshClicked ? { refreshEligible: false, refreshActionType: null } : {}) }, `Refresh failed: ${e.message.replace(/^Refresh skipped: /, '')}`);
             } else if (task.action !== 'refresh_scan') hooks.setListing(v.id, { error: e.message }, `${task.action} failed: ${e.message}`);
             if (task.action !== 'refresh_scan') noteOutcome(false, e);
             if (/Stopped by you|login|Not logged in/i.test(e.message)) dropQueue(/Stopped by you/.test(e.message) ? '' : 'Facebook asked for login again. Connect Facebook, then retry.');

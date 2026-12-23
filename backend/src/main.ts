@@ -84,6 +84,8 @@ async function bootstrap() {
   app.enableShutdownHooks();
 
   const port = process.env.PORT || 4000;
+  // big video uploads from a phone may take longer than Node's 5 minutes per request (headers keep their own 60 s limit)
+  app.getHttpServer().requestTimeout = 30 * 60_000;
   await app.listen(port, process.env.HOST || '0.0.0.0'); // HOST=127.0.0.1 on a VPS behind Nginx
 
   // FB Poster live view: pictures + clicks/typing over one WebSocket (/dealer/facebook/view/ws); the HTTP

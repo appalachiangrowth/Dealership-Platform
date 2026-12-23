@@ -7,6 +7,7 @@ import { clean } from '../common/util.js';
 import { isRichHtml, richHtmlToText } from '../posts/rich-html.js';
 import { mediaMetaFor } from '../media/media-meta.js';
 import type { BlogPost, Prisma, Tenant, Vehicle } from '../generated/prisma/client.js';
+import { SPIN360_THEME, spin360Feed } from '../vehicles/spin360.service.js';
 import { publishedNavFor, publishedPagesFor } from '../site-pages/site-pages.service.js';
 
 /** Vehicle categories used by the category pages (/used-sedans …). */
@@ -240,7 +241,7 @@ export class PublicService {
     const vehicles = [...latest, ...featured.filter((v) => !seen.has(v.id))].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     const updated = [...vehicles, ...posts].reduce((a, x) => (x.updatedAt > a ? x.updatedAt : a), new Date(0));
     return {
-      vehicles: vehicles.map(feedVehicle),
+      vehicles: vehicles.map((v) => feedVehicle(v, t.themeId)),
       posts: posts.map(feedPost),
       /** total published vehicles; `truncated` = this list is capped (see INVENTORY_JSON_MAX) */
       total,
@@ -269,7 +270,7 @@ export class PublicService {
       const id = clean(q.id, 120);
       const v = await this.prisma.vehicle.findFirst({ where: { ...base, OR: [{ slug: id }, { id }, { legacyId: id }] } });
       if (!v) throw new NotFoundException('This vehicle is no longer available');
-      return { vehicle: feedVehicle(v), mediaMeta: await mediaMetaFor(this.prisma, t.id) };
+      return { vehicle: feedVehicle(v, t.themeId), mediaMeta: await mediaMetaFor(this.prisma, t.id) };
     }
 
     if (q.posts) {
@@ -310,7 +311,7 @@ export class PublicService {
       const more = featured.length < limit
         ? await this.prisma.vehicle.findMany({ where: { ...base, featured: false }, orderBy: { createdAt: 'desc' }, take: limit - featured.length })
         : [];
-      const vehicles = [...featured, ...more].map(feedVehicle);
+      const vehicles = [...featured, ...more].map((v) => feedVehicle(v, t.themeId));
       return { vehicles, total: vehicles.length };
     }
 
@@ -353,7 +354,7 @@ export class PublicService {
     const pages = Math.max(1, Math.ceil(total / limit));
     const cur = Math.min(page, pages);
     const items = await this.prisma.vehicle.findMany({ where, orderBy: feedSort(q.sort), skip: (cur - 1) * limit, take: limit });
-    return { vehicles: items.map(feedVehicle), total, page: cur, pages, limit };
+    return { vehicles: items.map((v) => feedVehicle(v, t.themeId)), total, page: cur, pages, limit };
   }
 
   /** URLs for sitemap.xml */
@@ -471,8 +472,10 @@ export function feedPost(p: BlogPost) {
 }
 
 /** one vehicle in the /inventory.json format (the original theme scripts read these exact field names) */
-export function feedVehicle(v: Vehicle) {
+export function feedVehicle(v: Vehicle, themeId = '') {
   const images = (v.images || []).map(relUrl);
+  // 360° view: one nested object, only for the design that has the viewer (other designs list unknown fields as specs)
+  const spin360 = themeId === SPIN360_THEME ? spin360Feed(v) : undefined;
   return {
     id: v.legacyId || v.id,
     slug: v.slug,
@@ -514,5 +517,6 @@ export function feedVehicle(v: Vehicle) {
     images,
     /** ~600 px card photo (full-size photos stay in `images` for the vehicle page) */
     thumb: images[0] ? thumbUrl(images[0]) : '',
+    ...(spin360 ? { spin360 } : {}),
   };
 }

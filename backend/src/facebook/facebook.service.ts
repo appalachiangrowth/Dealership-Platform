@@ -92,6 +92,11 @@ const FB_URL = /^https:\/\/(www\.|m\.|web\.)?facebook\.com\/.+/i;
  */
 export const MP_DAILY_MAX = 5;
 export const PAGE_DAILY_MAX = 5;
+/** refreshes / relists of existing listings per Facebook account in any 24 hours (FB_DAILY_REFRESH_LIMIT, default 5) */
+export const REFRESH_DAILY_MAX = (() => {
+  const n = Math.floor(Number(process.env.FB_DAILY_REFRESH_LIMIT));
+  return Number.isFinite(n) && n >= 1 ? n : 5;
+})();
 const WINDOW_MS = 24 * 3600_000;
 /** a job still running after this is failed by the watchdog (Page posts: + 7 minutes per extra Page, they are spaced) */
 const JOB_TIMEOUT_MS = 20 * 60_000;
@@ -265,6 +270,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   /** the dealership's "facebook" feature, cached for a few seconds (live view and the queue worker ask often) */
   private featureCache = new Map<string, { at: number; on: boolean }>();
   private lastSweep = 0;
+  private lastRelease = 0;
   /** database queue worker: timer, running flag, and when each Facebook login last had a turn (round robin) */
   private queueTimer?: NodeJS.Timeout;
   private ticking = false;
@@ -516,6 +522,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         // safety: rolling 24 h budget (true = allowed and counted; throws when the check fails → nothing is posted),
         // the 24 h pause, the error streak — all in the database
         attempt: (kind: 'mp' | 'page', ref?: string, fbId?: string) => this.useBudget(tenantId, uk, kind, ref || '', fbId || ''),
+        // the daily refresh limit, counted right before Facebook's button is pressed (its own count, not the 5 new listings)
+        refreshAttempt: (ref?: string, fbId?: string) => this.useBudget(tenantId, uk, 'refresh', ref || '', fbId || ''),
         // a Marketplace listing starts: its VIN is locked for 48 h right now (kept if the post is cut off)
         onTaskStart: (task: { jobId?: string; id: string; action: string }) => {
           if (task.action === 'publish') void this.lockVinOnStart(tenantId, task.id).catch(() => undefined);
@@ -666,8 +674,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
    * (two requests, two workers, two servers) can never both take the last slot. A database error is NOT swallowed:
    * it reaches the engine, which then posts nothing (fail closed).
    */
-  private async useBudget(tenantId: string, uk: string, kind: 'mp' | 'page', ref = '', fbId = ''): Promise<boolean> {
-    const limit = kind === 'mp' ? MP_DAILY_MAX : PAGE_DAILY_MAX;
+  private async useBudget(tenantId: string, uk: string, kind: 'mp' | 'page' | 'refresh', ref = '', fbId = ''): Promise<boolean> {
+    const limit = kind === 'mp' ? MP_DAILY_MAX : kind === 'refresh' ? REFRESH_DAILY_MAX : PAGE_DAILY_MAX;
     const since = new Date(Date.now() - WINDOW_MS);
     return this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${budgetLock(tenantId, uk, fbId)}))`;
@@ -840,6 +848,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         select: { tenantId: true, userKey: true, cooldownUntil: true },
       })) as { tenantId: string; userKey: string; cooldownUntil: Date | null }[];
       for (const a of ended) await this.endCooldown(a.tenantId, a.userKey, a.cooldownUntil);
+      await this.releaseAllHeld();
 
       const heads = await this.prisma.$queryRaw<HeadRow[]>`
         SELECT DISTINCT ON (j."tenantId", j."userKey")
@@ -874,6 +883,15 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         if (!head.fbUserId) {
           await this.cancelJobs(head.tenantId, head.userKey, NOT_CONNECTED_TEXT);
           continue;
+        }
+        // a refresh may have waited for hours or days: sold / removed / not offered any more → cancelled before Chrome starts
+        if (head.action === REFRESH_JOB) {
+          const j = (await this.prisma.fbQueueJob.findUnique({ where: { id: head.id }, select: { id: true, tenantId: true, vehicleId: true, opts: true } })) as { id: string; tenantId: string; vehicleId: string; opts: unknown } | null;
+          const why = j ? await this.refreshOutdated(j, head.userKey, head.fbUserId) : '';
+          if (j && why) {
+            await this.cancelRefresh(j, why, 'PENDING');
+            continue;
+          }
         }
         const s = this.sessions.get(k);
         if (pausedUntil(head) || s?.safetyView().cooldownUntil) {
@@ -1056,6 +1074,12 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   /** the engine finished a job: its result goes to the database, and the next job can be started */
   private async finishJob(tenantId: string, uk: string, task: { jobId?: string; id: string; action: string }, r: { status: string; outcome: string; error: string; paused?: boolean }) {
     if (!task.jobId) return;
+    // the daily refresh limit was reached before the click: nothing was pressed, the job waits for the next free place
+    if (task.action === REFRESH_JOB && /^Refresh held:/.test(r.error || '') && !r.paused) {
+      await this.prisma.fbQueueJob.update({ where: { id: task.jobId }, data: { status: 'HELD', error: '', startedAt: null, deadlineAt: null } }).catch(() => undefined);
+      setTimeout(() => void this.tick(), 300);
+      return;
+    }
     // M2: Facebook ended the login (Category A: the 24 h pause is already saved) · H3: account connected elsewhere —
     // this job failed before reaching Facebook, and the rest of the queue is cleared (not paused for later)
     const ended = LOGIN_LOST_RE.test(r.error || '') || IDENTITY_CLASH_RE.test(r.error || '');
@@ -1136,9 +1160,10 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
    * Stop / logout: waiting jobs of this login are taken out of the queue — Marketplace jobs (mpStop), Page posts
    * (stopPosting, also the paused ones), or all (logged out).
    */
-  private async cancelJobs(tenantId: string, uk: string, reason = 'Removed from the queue (stopped).', which: 'all' | 'mp' | 'page' = 'all') {
-    const action = which === 'mp' ? { not: PAGE_JOB } : which === 'page' ? PAGE_JOB : undefined;
-    const statuses = which === 'page' ? ['PENDING', 'PAUSED'] : ['PENDING'];
+  private async cancelJobs(tenantId: string, uk: string, reason = 'Removed from the queue (stopped).', which: 'all' | 'mp' | 'page' | 'refresh' = 'all') {
+    const action = which === 'mp' ? { not: PAGE_JOB } : which === 'page' ? PAGE_JOB : which === 'refresh' ? REFRESH_JOB : undefined;
+    // (HELD: refreshes waiting for a later day)
+    const statuses = which === 'page' ? ['PENDING', 'PAUSED'] : which === 'refresh' ? ['PENDING', 'PAUSED', 'HELD'] : ['PENDING', 'HELD'];
     const jobs = (await this.prisma.fbQueueJob.findMany({
       where: { tenantId, userKey: uk, status: { in: statuses }, ...(action ? { action } : {}) },
       select: { id: true, vehicleId: true, action: true, opts: true },
@@ -1163,7 +1188,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const now = Date.now();
     // the Marketplace jobs (Page posts are listed apart below); no opts JSON — the portal does not need it
     const jobs = (await this.prisma.fbQueueJob.findMany({
-      where: { tenantId, userKey: uk, action: { notIn: [PAGE_JOB, SCAN_JOB] }, createdAt: { gte: new Date(now - 24 * 3600_000) } },
+      where: { tenantId, userKey: uk, action: { notIn: [PAGE_JOB, SCAN_JOB] }, status: { not: 'HELD' }, createdAt: { gte: new Date(now - 24 * 3600_000) } },
       orderBy: { createdAt: 'asc' },
       take: 300,
       select: { id: true, tenantId: true, userKey: true, vehicleId: true, action: true, name: true, status: true, error: true, createdAt: true, startedAt: true, finishedAt: true },
@@ -1990,6 +2015,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
     const queued = new Set([...q.queue.map((x) => x.id), ...(q.batch?.items.filter((x) => x.status === 'running').map((x) => x.id) || [])]);
     const queuePos = q.positions;
     const refreshing = new Set([...q.queue, ...(q.batch?.items.filter((x) => x.status === 'running') || [])].filter((x) => x.action === REFRESH_JOB).map((x) => x.id));
+    // refreshes waiting for a later day's limit
+    const held = new Set(((await this.prisma.fbQueueJob.findMany({ where: { tenantId, action: REFRESH_JOB, status: 'HELD' }, select: { vehicleId: true } })) as { vehicleId: string }[]).map((j) => j.vehicleId));
     const vinUntil = await this.vinLocks(tenantId);
     const vehicles = rows.map((r) => {
       const l = r.fbListing as unknown as ReturnType<FacebookService['emptyListing']> | null;
@@ -2014,6 +2041,8 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
         queued: queued.has(r.id),
         /** the job in the queue is a refresh of the listing, not a new post */
         refreshing: refreshing.has(r.id),
+        /** its refresh waits for a later day (daily refresh limit) */
+        refreshHeld: held.has(r.id),
         queuePosition: queuePos.get(r.id) || 0,
         /** 48 h VIN guard: this dealership posted this VIN recently (only shown while the car is not on Facebook) */
         vinLockedUntil: (() => {
@@ -2036,7 +2065,7 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       active: st?.mp.active || null,
       queue: q.queue,
       report: st?.mp.report || null,
-      refresh: await this.refreshView(tenantId, uk, account),
+      refresh: { ...(await this.refreshView(tenantId, uk, account)), ...(await this.refreshPace(tenantId, uk, account.fbUserId)) },
     };
   }
 
@@ -2621,6 +2650,103 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
 
   // ───────────────────────── refresh through Facebook's own buttons ─────────────────────────
 
+// ───────────────────────── the daily refresh limit ─────────────────────────
+
+  /**
+   * Refreshes still free for this Facebook account in the rolling 24 hours: pressed ones (counted by the engine right
+   * before the click) + the ones already released to the queue. `resetAt` = when the next one becomes free.
+   */
+  private async refreshBudget(tenantId: string, uk: string, fbId: string) {
+    const since = new Date(Date.now() - WINDOW_MS);
+    const mine = { kind: 'refresh', createdAt: { gt: since }, OR: whoPosted(tenantId, uk, fbId) };
+    const [pressed, open] = await Promise.all([
+      this.prisma.fbPostAttempt.findMany({ where: mine, orderBy: { createdAt: 'asc' }, select: { ref: true, createdAt: true } }) as Promise<{ ref: string; createdAt: Date }[]>,
+      this.prisma.fbQueueJob.findMany({ where: { tenantId, userKey: uk, action: REFRESH_JOB, status: { in: ['PENDING', 'PROCESSING'] } }, select: { id: true } }) as Promise<{ id: string }[]>,
+    ]);
+    const counted = new Set(pressed.map((a) => a.ref));
+    const left = Math.max(0, REFRESH_DAILY_MAX - pressed.length - open.filter((j) => !counted.has(j.id)).length);
+    const next = pressed[pressed.length - REFRESH_DAILY_MAX];
+    return { left, resetAt: next ? new Date(next.createdAt.getTime() + WINDOW_MS) : null };
+  }
+
+  /** '' = this waiting refresh may still run; otherwise why it is cancelled (sold, removed, not offered any more …) */
+  private async refreshOutdated(j: { tenantId: string; vehicleId: string; opts: unknown }, uk: string, fbId: string): Promise<string> {
+    const o = (j.opts || {}) as { approved?: string; fbUserId?: string };
+    if (o.fbUserId && o.fbUserId !== fbId) return 'another Facebook account is connected now.';
+    const l = (await this.prisma.fbListing.findFirst({
+      where: { tenantId: j.tenantId, vehicleId: j.vehicleId },
+      select: { status: true, postStatus: true, fbId: true, postedBy: true, retryAfter: true, refreshEligible: true, refreshActionType: true, vehicle: { select: { status: true, syndicateFacebook: true } } },
+    })) as unknown as (Omit<RefreshRowNow, 'vehicleId' | 'vehicle'> & { vehicle: { status: string; syndicateFacebook: boolean } }) | null;
+    if (!l?.vehicle) return 'the vehicle was deleted.';
+    if (l.vehicle.status === 'SOLD') return 'the vehicle is sold.';
+    if (l.vehicle.syndicateFacebook === false) return 'Facebook is switched off for this vehicle.';
+    if (!l.fbId || !POSTED_LISTING.includes(l.status) || l.postStatus === 'DELETED') return 'the listing is no longer on Marketplace.';
+    if (l.postedBy && l.postedBy !== uk) return 'it was posted with another Facebook login.';
+    if (!l.refreshEligible || !isNativeAction(l.refreshActionType)) return 'Facebook no longer offers a refresh for this listing.';
+    if (NEEDS_APPROVAL.includes(l.refreshActionType)) {
+      if (o.approved !== l.refreshActionType) return 'Facebook now offers a relist, which needs your approval. Press Refresh again to approve it.';
+      if (l.retryAfter && l.retryAfter.getTime() > Date.now()) return 'Facebook flagged this car (48-hour wait).';
+    }
+    return '';
+  }
+
+  /**
+   * Moves waiting refreshes (HELD) of one login into the normal queue, oldest first, as many as the 24-hour limit
+   * allows. HELD jobs are outside the queue on purpose: they never block posts, price updates, "sold" or the checks.
+   */
+  private async releaseHeld(tenantId: string, uk: string) {
+    const a = await this.prisma.fbAccount.findFirst({ where: { tenantId, userKey: uk, tenant: { status: 'ACTIVE' } }, select: { fbUserId: true, cooldownUntil: true } });
+    if (!a || (a.cooldownUntil && a.cooldownUntil.getTime() > Date.now())) return;
+    if (!a.fbUserId) return this.cancelJobs(tenantId, uk, NOT_CONNECTED_TEXT, 'refresh');
+    if (!(await this.facebookOn(tenantId))) return;
+    let { left } = await this.refreshBudget(tenantId, uk, a.fbUserId);
+    if (left <= 0) return;
+    const held = (await this.prisma.fbQueueJob.findMany({
+      where: { tenantId, userKey: uk, action: REFRESH_JOB, status: 'HELD' },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, tenantId: true, vehicleId: true, opts: true },
+    })) as { id: string; tenantId: string; vehicleId: string; opts: unknown }[];
+    const now = Date.now();
+    let n = 0;
+    for (const j of held) {
+      if (left <= 0) break;
+      const why = await this.refreshOutdated(j, uk, a.fbUserId);
+      if (why) {
+        await this.cancelRefresh(j, why, 'HELD');
+        continue;
+      }
+      // it joins the end of today's queue. The unique index refuses a car with another open job: it waits for the next round
+      const ok = await this.prisma.fbQueueJob.updateMany({ where: { id: j.id, status: 'HELD' }, data: { status: 'PENDING', createdAt: new Date(now + n) } }).catch(() => ({ count: 0 }));
+      if (ok.count) {
+        left--;
+        n++;
+      }
+    }
+  }
+
+  /** a refresh that is no longer wanted: cancelled with the reason in the vehicle's history (not an error) */
+  private async cancelRefresh(j: { id: string; tenantId: string; vehicleId: string }, why: string, from: 'HELD' | 'PENDING') {
+    const r = await this.prisma.fbQueueJob.updateMany({ where: { id: j.id, status: from }, data: { status: 'CANCELLED', error: `Refresh skipped: ${why}`, finishedAt: new Date() } });
+    if (r.count) this.queueListingWrite(j.tenantId, j.vehicleId, {}, `Refresh skipped: ${why}`);
+  }
+
+  /** every 20 s, from the queue worker: the next refreshes of every login whose limit has room again */
+  private async releaseAllHeld() {
+    if (Date.now() - this.lastRelease < 20_000) return;
+    this.lastRelease = Date.now();
+    const logins = (await this.prisma.fbQueueJob.findMany({ where: { status: 'HELD', action: REFRESH_JOB }, distinct: ['tenantId', 'userKey'], select: { tenantId: true, userKey: true } })) as { tenantId: string; userKey: string }[];
+    for (const l of logins) {
+      await this.serial(this.key(l.tenantId, l.userKey), () => this.releaseHeld(l.tenantId, l.userKey)).catch((e: unknown) => console.error('FB: waiting refreshes not released:', (e as Error).message));
+    }
+  }
+
+  /** POST mp/refresh/cancel — takes every refresh that has not started yet out of the queue (today's and later days') */
+  async cancelRefreshes(tenantId: string, u: AuthUser) {
+    const { uk } = await this.ctx(tenantId, u);
+    await this.serial(this.key(tenantId, uk), () => this.cancelJobs(tenantId, uk, 'Refresh canceled by you.', 'refresh'));
+    return { ok: true };
+  }
+
   /** listings of this login the refresh check looks for: on Facebook, with a saved listing id */
   private refreshable(tenantId: string, uk: string) {
     return { tenantId, status: { in: POSTED_LISTING }, postStatus: { not: 'DELETED' }, fbId: { not: '' }, postedBy: { in: ['', uk] }, vehicle: { status: { not: 'SOLD' as const } } };
@@ -2663,6 +2789,16 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
 
   private enqueueScan(tenantId: string, uk: string) {
     return this.enqueue(tenantId, uk, [{ vehicleId: `scan:${uk}`, action: SCAN_JOB, name: 'Refresh check' }]);
+  }
+
+  /** the daily pace for the Marketplace page: limit, places left today, refreshes waiting for later days */
+  private async refreshPace(tenantId: string, uk: string, fbId: string) {
+    const [b, waiting] = await Promise.all([
+      this.refreshBudget(tenantId, uk, fbId),
+      this.prisma.fbQueueJob.count({ where: { tenantId, userKey: uk, action: REFRESH_JOB, status: 'HELD' } }),
+    ]);
+    // waiting ones are first in line for the free places
+    return { dailyLimit: REFRESH_DAILY_MAX, leftToday: Math.max(0, b.left - waiting), waiting, nextAt: waiting && !b.left ? b.resetAt : null };
   }
 
   /** GET mp/refresh — state of the refresh check, for the Marketplace page */
@@ -2765,21 +2901,28 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
    * POST mp/refresh { ids, approved? } — the row's Refresh button and Refresh All. Renew / Renew Again are queued at
    * once; Delete & Relist / Relist only when `approved` names this vehicle with exactly the action Facebook offers.
    * Uses Facebook's own buttons on existing listings, so nothing here counts toward the 5 new listings a day.
+   * Every accepted car is queued. REFRESH_DAILY_MAX of them run per 24 hours; the rest waits (HELD) and runs by itself
+   * on the following days, each one checked again first.
    */
   async refreshListings(tenantId: string, u: AuthUser, ids: string[], approved: { id: string; action: string }[] = []) {
     const { uk, account } = await this.ctx(tenantId, u);
     this.assertConnected(account);
     this.assertNotPaused(account, this.sessions.get(this.key(tenantId, uk)));
+    // one request at a time per login: a double click never queues a car twice
+    return this.serial(this.key(tenantId, uk), () => this.queueRefreshes(tenantId, uk, account.fbUserId, u, ids, approved));
+  }
+
+  private async queueRefreshes(tenantId: string, uk: string, fbUserId: string, u: AuthUser, ids: string[], approved: { id: string; action: string }[]) {
     const want = [...new Set(ids)];
     const rows = (await this.prisma.fbListing.findMany({
       where: { tenantId, vehicleId: { in: want } },
       select: { vehicleId: true, status: true, postStatus: true, fbId: true, postedBy: true, retryAfter: true, refreshEligible: true, refreshActionType: true, vehicle: { select: { year: true, make: true, model: true, trim: true, status: true } } },
     })) as unknown as RefreshRowNow[];
-    const openJobs = (await this.prisma.fbQueueJob.findMany({ where: { tenantId, vehicleId: { in: want }, status: { in: ['PENDING', 'PROCESSING'] } }, select: { vehicleId: true } })) as { vehicleId: string }[];
+    const openJobs = (await this.prisma.fbQueueJob.findMany({ where: { tenantId, vehicleId: { in: want }, status: { in: ['PENDING', 'PROCESSING', 'HELD'] } }, select: { vehicleId: true } })) as { vehicleId: string }[];
     const waiting = new Set(openJobs.map((j) => j.vehicleId));
     const ok = new Map(approved.map((a) => [a.id, a.action]));
     const rejected: { id: string; error: string; needsApproval?: string }[] = [];
-    const jobs: { vehicleId: string; action: string; name: string; opts: { actionType: string; approved: string } }[] = [];
+    const jobs: { vehicleId: string; action: string; name: string; opts: { actionType: string; approved: string; fbUserId: string } }[] = [];
     for (const id of want) {
       const l = rows.find((r) => r.vehicleId === id);
       const name = l ? vehicleName(l.vehicle) : 'Vehicle';
@@ -2792,14 +2935,22 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
       else if (!l.refreshEligible || !isNativeAction(action)) no('Facebook does not offer a refresh for this listing right now.');
       else if (NEEDS_APPROVAL.includes(action) && l.retryAfter && l.retryAfter.getTime() > Date.now()) no('Facebook flagged this car. It can be relisted when the 48-hour wait is over.');
       else if (NEEDS_APPROVAL.includes(action) && ok.get(id) !== action) no('needs your approval first.', action);
-      else jobs.push({ vehicleId: id, action: REFRESH_JOB, name, opts: { actionType: action, approved: NEEDS_APPROVAL.includes(action) ? action : '' } });
+      else jobs.push({ vehicleId: id, action: REFRESH_JOB, name, opts: { actionType: action, approved: NEEDS_APPROVAL.includes(action) ? action : '', fbUserId } });
     }
-    await this.enqueue(tenantId, uk, jobs);
+    if (jobs.length) {
+      const at = Date.now();
+      await this.prisma.fbQueueJob.updateMany({ where: { tenantId, userKey: uk, action: REFRESH_JOB, status: 'PAUSED', vehicleId: { in: jobs.map((j) => j.vehicleId) } }, data: { status: 'CANCELLED', error: 'Replaced by a new refresh of this car.' } });
+      // all of them wait first (same order as asked); today's share is released to the queue right away
+      await this.prisma.fbQueueJob.createMany({ data: jobs.map((j, i) => ({ tenantId, userKey: uk, vehicleId: j.vehicleId, action: j.action, name: j.name.slice(0, 160), status: 'HELD', opts: j.opts as Prisma.InputJsonValue, createdAt: new Date(at + i) })) });
+      await this.releaseHeld(tenantId, uk);
+      setTimeout(() => void this.tick(), 200);
+    }
     const relists = jobs.filter((j) => j.opts.approved);
     if (relists.length) {
       await this.audit.record('facebook.relist_approved', { tenantId, actor: u.login, detail: { userId: u.id, vehicles: relists.map((j) => ({ id: j.vehicleId, action: j.opts.approved })) } });
     }
-    return { ok: true, queued: jobs.length, rejected };
+    const later = jobs.length ? await this.prisma.fbQueueJob.count({ where: { tenantId, userKey: uk, action: REFRESH_JOB, status: 'HELD', vehicleId: { in: jobs.map((j) => j.vehicleId) } } }) : 0;
+    return { ok: true, queued: jobs.length, today: jobs.length - later, later, dailyLimit: REFRESH_DAILY_MAX, rejected };
   }
 
   private async pausedCheck(tenantId: string, u: AuthUser) {

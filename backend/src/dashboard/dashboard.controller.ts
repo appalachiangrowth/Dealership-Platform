@@ -46,6 +46,8 @@ export class DashboardController {
 
   private async compute(tenantId: string) {
     const since7 = new Date(Date.now() - 7 * 86400_000);
+    // cars whose refresh is already queued (today or a later day) are not offered again
+    const queued = await this.prisma.fbQueueJob.findMany({ where: { tenantId, action: 'refresh', status: { in: ['PENDING', 'PROCESSING', 'HELD'] } }, select: { vehicleId: true } });
     const since30 = new Date(Date.now() - 30 * 86400_000);
     const [t, s, byStatus, value, leads, posts, contentCount, latestLeads, recentVehicles, facebookRefreshable] = await Promise.all([
       this.prisma.tenant.findUnique({
@@ -76,7 +78,7 @@ export class DashboardController {
       }),
       // Facebook offers a refresh on these listings (found by the background check, read from the database)
       this.prisma.fbListing.count({
-        where: { tenantId, refreshEligible: true, status: { in: POSTED_LISTING }, postStatus: { not: 'DELETED' }, vehicle: { status: { not: 'SOLD' } } },
+        where: { tenantId, refreshEligible: true, status: { in: POSTED_LISTING }, postStatus: { not: 'DELETED' }, vehicle: { status: { not: 'SOLD' } }, vehicleId: { notIn: queued.map((j) => j.vehicleId) } },
       }),
     ]);
     if (!t) throw new NotFoundException('Dealership not found');

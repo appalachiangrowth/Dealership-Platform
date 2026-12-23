@@ -1,13 +1,19 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { diskStorage } from 'multer';
 import { VehiclesService } from './vehicles.service.js';
 import type { VehicleQuery } from './vehicles.service.js';
+import { SPIN360_MAX_BYTES, SPIN360_TMP, Spin360Service, Spin360UploadGuard, spin360UploadName } from './spin360.service.js';
 import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 @Controller('dealer/vehicles')
 @Perms('inventory')
 export class VehiclesController {
-  constructor(private readonly vehicles: VehiclesService) {}
+  constructor(
+    private readonly vehicles: VehiclesService,
+    private readonly spin360: Spin360Service,
+  ) {}
 
   @Get()
   list(@TenantId() t: string, @Query() q: VehicleQuery) {
@@ -56,6 +62,31 @@ export class VehiclesController {
   @Get('stock-check')
   stockCheck(@TenantId() t: string, @Query('stock') stock = '', @Query('id') id = '') {
     return this.vehicles.stockCheck(t, stock, id || undefined);
+  }
+
+  /** 360° view: does this dealership's design have it, and can this server make it? (before ':id') */
+  @Get('spin360')
+  spin360Config(@TenantId() t: string) {
+    return this.spin360.config(t);
+  }
+
+  /** 360° view of one vehicle: status, progress and the folder of its frames */
+  @Get(':id/spin360')
+  spin360Status(@TenantId() t: string, @Param('id') id: string) {
+    return this.spin360.status(t, id);
+  }
+
+  /** a walkaround video (multipart, field "video", ≤ 500 MB) → 24–36 WebP frames, in the background; Apex Drift dealers only */
+  @Post(':id/spin360')
+  @UseGuards(Spin360UploadGuard)
+  @UseInterceptors(FileInterceptor('video', { storage: diskStorage({ destination: SPIN360_TMP, filename: (_r, _f, cb) => cb(null, spin360UploadName()) }), limits: { fileSize: SPIN360_MAX_BYTES, files: 1 } }))
+  spin360Upload(@TenantId() t: string, @Param('id') id: string, @UploadedFile() file: { path: string; size: number } | undefined, @CurrentUser() u: AuthUser) {
+    return this.spin360.start(t, id, file, u);
+  }
+
+  @Delete(':id/spin360')
+  spin360Remove(@TenantId() t: string, @Param('id') id: string, @CurrentUser() u: AuthUser) {
+    return this.spin360.remove(t, id, u);
   }
 
   @Get(':id')

@@ -22,7 +22,9 @@ export type RefreshListing = {
   status: string; url: string; error: string; mine: boolean; retryAfter: string | null;
   refreshEligible: boolean; refreshActionType: string | null; lastRefreshedAt: string | null; fbIssue: string; fbIssueText: string; refreshError: string;
 };
-export type RefreshVehicle = { id: string; title: string; listing: RefreshListing; queued: boolean; refreshing?: boolean };
+export type RefreshVehicle = { id: string; title: string; listing: RefreshListing; queued: boolean; refreshing?: boolean; refreshHeld?: boolean };
+/** the daily refresh limit: places left now, and refreshes waiting for a later day */
+export type RefreshPace = { dailyLimit: number; leftToday: number; waiting: number; nextAt: string | null };
 export type RefreshCheck = { scanning: boolean; lastScanAt: string | null; scanError: string };
 export type RefreshApproval = { id: string; action: string };
 
@@ -32,6 +34,7 @@ export const needsApproval = (v: RefreshVehicle) => APPROVE.includes(v.listing.r
 export function refreshOff(v: RefreshVehicle): string {
   const l = v.listing;
   if (v.refreshing) return 'Waiting in the queue';
+  if (v.refreshHeld) return 'Queued for a later day';
   if (v.queued) return 'This vehicle is in the Facebook queue';
   if (!l.mine) return "Posted with another team member's Facebook login";
   if (!l.refreshEligible) return 'Facebook does not offer a refresh for this listing yet';
@@ -97,6 +100,34 @@ export function RefreshCheckLine({ check }: { check: RefreshCheck }) {
   );
 }
 
+/** refreshes waiting for a later day, with a way out */
+export function RefreshWaiting({ pace, busy, onCancel }: { pace: RefreshPace; busy: boolean; onCancel: () => void }) {
+  if (!pace.waiting) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-blue-200 bg-blue-50 px-5 py-2.5 text-sm text-blue-900">
+      <span className="min-w-0 flex-1">
+        {pace.waiting} car{pace.waiting === 1 ? ' is' : 's are'} waiting to be refreshed, up to {pace.dailyLimit} per day.
+        {pace.nextAt && ` Next one: ${new Date(pace.nextAt).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}.`}
+      </span>
+      <Button size="sm" variant="secondary" loading={busy} onClick={onCancel}>
+        Cancel refreshes
+      </Button>
+    </div>
+  );
+}
+
+/** "20 cars will be queued: 5 will refresh today (2 minutes apart), and the remaining 15 …" */
+export function paceText(total: number, pace: RefreshPace, warmingUp: boolean): string {
+  const cars = (n: number) => `${n} car${n === 1 ? '' : 's'}`;
+  const gap = warmingUp ? 'about 15 minutes apart, because posting was resumed early' : '2 minutes apart';
+  const today = Math.min(total, pace.leftToday);
+  const later = total - today;
+  if (!later) return `${cars(total)} will be refreshed today${total > 1 ? ` (${gap})` : ''}.`;
+  const batches = later > pace.dailyLimit ? `in batches of ${pace.dailyLimit} per day` : 'on the next day';
+  if (!today) return `${cars(total)} will be queued. Today's refreshes are already used or taken, so ${total === 1 ? 'it' : 'they'} will run automatically ${pace.waiting ? `after the ${cars(pace.waiting)} already waiting, up to ${pace.dailyLimit} per day` : batches}.`;
+  return `${cars(total)} will be queued: ${today} will refresh today${today > 1 ? ` (${gap})` : ''}, and the remaining ${later} will run automatically ${batches}.`;
+}
+
 /** the approvals the server needs: each Delete & Relist / Relist by vehicle and exactly the action shown to the dealer */
 const approvalsOf = (vehicles: RefreshVehicle[]): RefreshApproval[] =>
   vehicles.filter(needsApproval).map((v) => ({ id: v.id, action: v.listing.refreshActionType || '' }));
@@ -133,7 +164,7 @@ export function RefreshApprovalModal({ vehicle, busy, onClose, onConfirm }: Conf
 }
 
 /** Refresh All: one confirmation for every eligible listing; confirming also approves the relists counted here */
-export function RefreshAllModal({ vehicles, warmingUp, busy, onClose, onConfirm }: ConfirmProps & { vehicles: RefreshVehicle[]; warmingUp: boolean }) {
+export function RefreshAllModal({ vehicles, pace, warmingUp, busy, onClose, onConfirm }: ConfirmProps & { vehicles: RefreshVehicle[]; pace: RefreshPace; warmingUp: boolean }) {
   const relists = vehicles.filter(needsApproval);
   const renewals = vehicles.length - relists.length;
   const relistNames = [...new Set(relists.map((v) => ACTION_NAME[v.listing.refreshActionType || '']))].join(' / ');
@@ -156,6 +187,7 @@ export function RefreshAllModal({ vehicles, warmingUp, busy, onClose, onConfirm 
     >
       <div className="space-y-3">
         <p className="font-semibold text-slate-900">Are you sure you want to refresh all eligible listings?</p>
+        <p>{paceText(vehicles.length, pace, warmingUp)}</p>
         <ul className="list-disc space-y-1 pl-5">
           {renewals > 0 && (
             <li>
@@ -168,12 +200,7 @@ export function RefreshAllModal({ vehicles, warmingUp, busy, onClose, onConfirm 
             </li>
           )}
         </ul>
-        <p>
-          {warmingUp
-            ? 'There is a gap of about 15 minutes between cars right now, because posting was resumed early. Normally it is 2 minutes.'
-            : 'There is a 2-minute gap between cars.'}
-        </p>
-        <p>Refreshes run automatically in the background. You can leave this page.</p>
+        <p>Refreshes run automatically in the background. You can leave this page. Each car is checked again first, and sold or removed cars are skipped.</p>
       </div>
     </Modal>
   );

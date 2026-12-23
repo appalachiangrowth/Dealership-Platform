@@ -281,6 +281,13 @@ export class FacebookController {
     return this.fb.refreshListings(t, u, b.ids, b.approved);
   }
 
+  /** cancels every refresh that has not started yet, also the ones waiting for a later day */
+  @Post('mp/refresh/cancel')
+  @FbRateLimit(10, 60)
+  cancelRefreshes(@TenantId() t: string, @CurrentUser() u: AuthUser) {
+    return this.fb.cancelRefreshes(t, u);
+  }
+
   // ───────── 4-day post refresh (:id = the listing's own id, not the vehicle's) ─────────
 
   /** posts still on Marketplace whose last check (else post date) is `days` or more ago, oldest first */
