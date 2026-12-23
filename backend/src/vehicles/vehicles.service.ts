@@ -336,6 +336,7 @@ export class VehiclesService {
     if (v.status === 'PUBLISHED') await this.tenants.setOnboarding(tenantId, 'first_vehicle');
     await this.changed(tenantId, user);
     await this.convertLinks(tenantId, [{ vehicleId: v.id, urls: v.images }], user);
+    if (body.walkaroundId) await this.spin360.attach(tenantId, v.id, body.walkaroundId, user);
     return this.serialize(v);
   }
 
@@ -366,13 +367,14 @@ export class VehiclesService {
     if (v.status === 'PUBLISHED') await this.tenants.setOnboarding(tenantId, 'first_vehicle');
     await this.changed(tenantId, user);
     if ('images' in data) await this.convertLinks(tenantId, [{ vehicleId: v.id, urls: v.images }], user);
+    if (body.walkaroundId) await this.spin360.attach(tenantId, v.id, body.walkaroundId, user);
     return this.serialize(v);
   }
 
   async remove(tenantId: string, id: string, user: AuthUser) {
     const v = await this.get(tenantId, id);
     await this.prisma.vehicle.delete({ where: { id } });
-    await this.spin360.deleteFrames(tenantId, [v.id]);
+    await this.spin360.deleteFiles(tenantId, [v.id]);
     await this.audit.record('vehicle.delete', { tenantId, actor: user.login, detail: { id, name: vehicleName(v) } });
     await this.changed(tenantId, user);
     return { ok: true };
@@ -414,7 +416,7 @@ export class VehiclesService {
         // ids from the database (this dealership's own vehicles), never the ones from the request
         const own = await this.prisma.vehicle.findMany({ where, select: { id: true } });
         count = (await this.prisma.vehicle.deleteMany({ where })).count;
-        await this.spin360.deleteFrames(tenantId, own.map((v) => v.id));
+        await this.spin360.deleteFiles(tenantId, own.map((v) => v.id));
         break;
       }
       default:

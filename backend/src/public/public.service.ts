@@ -7,7 +7,7 @@ import { clean } from '../common/util.js';
 import { isRichHtml, richHtmlToText } from '../posts/rich-html.js';
 import { mediaMetaFor } from '../media/media-meta.js';
 import type { BlogPost, Prisma, Tenant, Vehicle } from '../generated/prisma/client.js';
-import { SPIN360_THEME, spin360Feed } from '../vehicles/spin360.service.js';
+import { SPIN360_THEME, spin360Feed, walkVideoFeed } from '../vehicles/spin360.service.js';
 import { publishedNavFor, publishedPagesFor } from '../site-pages/site-pages.service.js';
 
 /** Vehicle categories used by the category pages (/used-sedans …). */
@@ -474,8 +474,9 @@ export function feedPost(p: BlogPost) {
 /** one vehicle in the /inventory.json format (the original theme scripts read these exact field names) */
 export function feedVehicle(v: Vehicle, themeId = '') {
   const images = (v.images || []).map(relUrl);
-  // 360° view: one nested object, only for the design that has the viewer (other designs list unknown fields as specs)
+  // 360° view and walkaround video: two separate nested objects, only for the design that has the viewer (other designs list unknown fields as specs)
   const spin360 = themeId === SPIN360_THEME ? spin360Feed(v) : undefined;
+  const walkVideo = themeId === SPIN360_THEME ? walkVideoFeed(v) : undefined;
   return {
     id: v.legacyId || v.id,
     slug: v.slug,
@@ -518,5 +519,6 @@ export function feedVehicle(v: Vehicle, themeId = '') {
     /** ~600 px card photo (full-size photos stay in `images` for the vehicle page) */
     thumb: images[0] ? thumbUrl(images[0]) : '',
     ...(spin360 ? { spin360 } : {}),
+    ...(walkVideo ? { walkVideo } : {}),
   };
 }

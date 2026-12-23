@@ -471,6 +471,13 @@ model Vehicle {
   /// why the last video did not work ("" = fine)
   spin360Error      String    @default("")
   spin360UpdatedAt  DateTime?
+  /// the walkaround video for the website, made from the same upload: none | queued | processing | ready | failed
+  walkVideoStatus  String @default("none")
+  /// "/uploads/<tenant>/walkvideo/<vehicle>/<version>/video.mp4" and its still picture ("" = none)
+  walkVideoPath    String @default("")
+  walkVideoPoster  String @default("")
+  walkVideoSeconds Int    @default(0)
+  walkVideoError   String @default("")
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 

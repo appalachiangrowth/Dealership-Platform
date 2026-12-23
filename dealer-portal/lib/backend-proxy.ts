@@ -21,7 +21,7 @@ import { Readable } from 'node:stream';
  *   GET / HEAD                     15 s
  *   POST / PUT / PATCH / DELETE    25 s
  *   AI, imports, uploads, Facebook / CarGurus actions, theme installs, CSV exports   180 s
- *   360° walkaround video upload   30 min (a few hundred MB from a phone)
+ *   walkaround video uploads (360° view, AI)   30 min (a few hundred MB from a phone)
  *   /uploads/*, /themes/* files     20 s
  *
  * Every failure, and every request slower than 2 s, is written to the runtime log, e.g.
@@ -67,7 +67,7 @@ const LONG = [
 ];
 
 function timeoutFor(method: string, path: string) {
-  if (method === 'POST' && /^\/dealer\/vehicles\/[^/]+\/spin360$/.test(path)) return VIDEO_MS;
+  if (method === 'POST' && /^\/dealer\/(vehicles\/[^/]+\/spin360|vehicles\/spin360\/video|ai\/walkaround)$/.test(path)) return VIDEO_MS;
   if (LONG.some((re) => re.test(path))) return LONG_MS;
   return method === 'GET' || method === 'HEAD' ? READ_MS : WRITE_MS;
 }

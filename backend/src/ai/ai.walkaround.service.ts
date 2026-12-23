@@ -7,6 +7,8 @@ import { aiAllowed, aiConfig, AiError, extractJson, oaiCall } from './ai.provide
 import { AiService } from './ai.service.js';
 import { normalize, vinOk } from './ai.vehicle.js';
 import { audioWav, chooseMoments, EDGE_TURN, photoJpeg, skyEdge, snapPhotoJpeg, ffmpegMissing, FFMPEG, frameJpeg, grayStats, imageJpeg, probe, run, scan, type Edge, type Moment } from './ai.walkaround.media.js';
+import { inForeground } from '../common/background-video.js';
+import { Spin360Service } from '../vehicles/spin360.service.js';
 import { outsideGeometry, readBox, type Geometry } from './ai.walkaround.geometry.js';
 import { ORIENT_PROMPT, WALK_KINDS, WALK_RULES, WALK_SHAPE } from './ai.walkaround.prompts.js';
 import { selectWalkaround, SLOT_LABEL, smoothTallies, walkScore, type EdgeTally, type Pick as WalkPick, type WalkAngle, type WalkFrame } from './ai.walkaround.select.js';
@@ -62,7 +64,10 @@ export class WalkaroundService implements OnModuleInit {
   private jobs = new Map<string, Job>();
   private queue: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly ai: AiService) {}
+  constructor(
+    private readonly ai: AiService,
+    private readonly spin360: Spin360Service,
+  ) {}
 
   onModuleInit() {
     mkdirSync(WALK_TMP, { recursive: true });
@@ -86,6 +91,8 @@ export class WalkaroundService implements OnModuleInit {
       h.update(`|${WALK_VERSION}|${c.visionModel}`);
       const id = h.digest('hex');
       const dir = join(ROOT, id);
+      // Apex Drift dealers: the same video also becomes the vehicle's 360° view and website video once it is saved
+      await this.spin360.hold(tenantId, id, video.path, join(dir, 'frames.json'));
       const done = await this.read(id);
       if (done) {
         await cleanup();
@@ -104,7 +111,8 @@ export class WalkaroundService implements OnModuleInit {
       for (let i = 0; i < snaps.length; i++) await rename(snaps[i].path, join(dir, `snap${String(i + 1).padStart(2, '0')}.bin`));
       const job: Job = { status: 'queued', step: 'queued', detail: 'Waiting for the video before it', at: Date.now() };
       this.jobs.set(id, job);
-      this.queue = this.queue.then(() => this.process(tenantId, id, dir, times, job)).catch(() => null);
+      // a dealer waits for this: background video work stands still meanwhile
+      this.queue = inForeground(() => this.queue.then(() => this.process(tenantId, id, dir, times, job))).catch(() => null);
       return { id, status: job.status, step: job.step, detail: job.detail };
     } catch (e) {
       await cleanup();

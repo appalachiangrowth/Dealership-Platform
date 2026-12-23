@@ -8,18 +8,27 @@ import { useToast } from './toast';
 import { Button, Modal } from './ui';
 
 /**
- * 360° exterior view (vehicle editor, below the photos): one walkaround video → the server makes 24–36 frames and
- * deletes the video. Shown only when the dealership's design has the viewer (the server decides: spin360Config).
+ * One walkaround video → two separate things on the dealer's website: the 3D / 360° view and the "See video" player.
+ *   vehicle editor (vehicleId)       upload / replace the video, preview both, remove each one on its own
+ *   Add Manually (onWalkaround)      the vehicle is not saved yet: the video is uploaded now and its id goes with the save
+ * Shown only when the dealership's design has them (the server decides: useSpin360Config).
  */
-type Config = { enabled: boolean; available: boolean; reason: string; maxMb: number; minSeconds: number; maxSeconds: number };
+export type Spin360Config = { enabled: boolean; available: boolean; reason: string; maxMb: number; minSeconds: number; maxSeconds: number };
+type State = 'none' | 'queued' | 'processing' | 'ready' | 'failed';
 type Status = {
-  status: 'none' | 'queued' | 'processing' | 'ready' | 'failed';
+  status: State;
   frameCount: number;
   path: string;
   error: string;
   updatedAt: string | null;
   progress: { done: number; total: number } | null;
+  video: { status: State; path: string; poster: string; seconds: number; error: string };
 };
+
+/** null while loading; { enabled: false } for every design without the viewer */
+export function useSpin360Config() {
+  return useApi<Spin360Config>('/dealer/vehicles/spin360').data;
+}
 
 const frameUrl = (s: Status, n: number) => mediaUrl(`${s.path}/${String(n).padStart(2, '0')}.webp`);
 
@@ -41,12 +50,12 @@ function videoSeconds(file: File): Promise<number | null> {
   });
 }
 
-function sendVideo(vehicleId: string, file: File, onProgress: (pct: number) => void, onStart: (x: XMLHttpRequest) => void): Promise<Status> {
+function sendVideo<T>(path: string, file: File, onProgress: (pct: number) => void, onStart: (x: XMLHttpRequest) => void): Promise<T> {
   return new Promise((resolve, reject) => {
     const form = new FormData();
     form.append('video', file, file.name || 'walkaround.mp4');
     const x = new XMLHttpRequest();
-    x.open('POST', `${API_URL}/dealer/vehicles/${vehicleId}/spin360`);
+    x.open('POST', `${API_URL}${path}`);
     const token = auth.token();
     if (token) x.setRequestHeader('Authorization', `Bearer ${token}`);
     const tenant = auth.supportTenant();
@@ -56,7 +65,7 @@ function sendVideo(vehicleId: string, file: File, onProgress: (pct: number) => v
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     };
     x.onload = () => {
-      let d: (Status & { message?: string | string[] }) | null = null;
+      let d: (T & { message?: string | string[] }) | null = null;
       try {
         d = JSON.parse(x.responseText);
       } catch {
@@ -94,20 +103,24 @@ function Preview({ s }: { s: Status }) {
   );
 }
 
-export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
+const isBusy = (s?: State) => s === 'queued' || s === 'processing';
+
+export function Spin360Uploader({ vehicleId, onWalkaround }: { vehicleId?: string; onWalkaround?: (walkaroundId: string) => void }) {
   const toast = useToast();
-  const { data: config } = useApi<Config>('/dealer/vehicles/spin360');
+  const config = useSpin360Config();
   const on = !!config?.enabled;
   const { data, setData, error: loadError, reload } = useApi<Status>(on && vehicleId ? `/dealer/vehicles/${vehicleId}/spin360` : null);
   const [pct, setPct] = useState<number | null>(null);
   const [error, setError] = useState('');
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState<'' | 'spin360' | 'walk-video'>('');
   const [removing, setRemoving] = useState(false);
+  /** Add Manually: the uploaded video that waits for the save */
+  const [held, setHeld] = useState<{ name: string; seconds: number } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const request = useRef<XMLHttpRequest | null>(null);
 
-  // the server works in the background: look every few seconds until it is finished
-  const working = data?.status === 'queued' || data?.status === 'processing';
+  // the server works in the background: look every few seconds until both are finished
+  const working = isBusy(data?.status) || isBusy(data?.video.status);
   useEffect(() => {
     if (!working) return;
     const t = setInterval(() => void reload(), 4000);
@@ -124,11 +137,11 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [uploading]);
 
-  if (!config || !on) return null;
+  if (!config || !on || (!vehicleId && !onWalkaround)) return null;
 
   const pick = async (file?: File) => {
     if (input.current) input.current.value = '';
-    if (!file || !vehicleId || uploading) return;
+    if (!file || uploading) return;
     setError('');
     if (file.type && !file.type.startsWith('video/')) return setError('Please choose a video file.');
     if (file.size > config.maxMb * 1024 * 1024) return setError(`This video is too big (at most ${config.maxMb} MB).`);
@@ -138,8 +151,15 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
       if (sec !== null && (sec < config.minSeconds || sec > config.maxSeconds)) {
         throw new Error(`This video is ${Math.round(sec)} seconds long. Walk one full circle in 20–40 seconds.`);
       }
-      setData(await sendVideo(vehicleId, file, setPct, (x) => (request.current = x)));
-      toast.ok('Video uploaded. The 360° view is being made.');
+      const start = (x: XMLHttpRequest) => (request.current = x);
+      if (vehicleId) {
+        setData(await sendVideo<Status>(`/dealer/vehicles/${vehicleId}/spin360`, file, setPct, start));
+        toast.ok('Video uploaded. The 360° view and the video are being made.');
+      } else {
+        const d = await sendVideo<{ walkaroundId: string; seconds: number }>('/dealer/vehicles/spin360/video', file, setPct, start);
+        setHeld({ name: file.name || 'Walkaround video', seconds: d.seconds });
+        onWalkaround?.(d.walkaroundId);
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -151,10 +171,10 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
   const remove = async () => {
     setRemoving(true);
     try {
-      setData(await api<Status>(`/dealer/vehicles/${vehicleId}/spin360`, { method: 'DELETE' }));
-      setConfirm(false);
+      setData(await api<Status>(`/dealer/vehicles/${vehicleId}/${confirm}`, { method: 'DELETE' }));
+      toast.ok(confirm === 'spin360' ? '360° view removed.' : 'Video removed.');
+      setConfirm('');
       setError('');
-      toast.ok('360° view removed.');
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -162,25 +182,62 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
     }
   };
 
-  const live = !!data?.path && data.frameCount > 0;
-  const percent = uploading ? pct : data?.progress ? Math.round((data.progress.done / data.progress.total) * 100) : 0;
-  const problem = error || loadError || (data?.status === 'failed' ? data.error : '');
+  const spinLive = !!data?.path && data.frameCount > 0;
+  const video = data?.video;
+  const videoLive = !!video?.path;
+  const percent = uploading ? pct : data?.progress ? Math.round((data.progress.done / data.progress.total) * 100) : null;
+  // the same reason for both (an unreadable video …) is said once
+  const spinError = data?.status === 'failed' ? data.error : '';
+  const videoError = video?.status === 'failed' && video.error !== spinError ? video.error : '';
+  const label = 'text-[13px] font-semibold text-[#334155]';
 
   return (
     <div className="mt-5 border-t border-[#E5E9F0] pt-4">
       <h3 className="m-0 flex items-center gap-2 text-sm font-bold text-[#0F172A]">
         <Rotate3d className="h-[18px] w-[18px] text-[#2563EB]" aria-hidden />
-        360° exterior view <span className="font-medium text-[#64748B]">(optional)</span>
+        3D / 360° view and video <span className="font-medium text-[#64748B]">(optional)</span>
       </h3>
       <p className="mt-1 text-[13px] text-[#526077]">Walk slowly in one steady 20–40 second full circle around the exterior for the best 360° spin.</p>
+      <p className="mt-0.5 text-[13px] text-[#526077]">Visitors can also play this video with its sound.</p>
 
-      {!vehicleId ? (
-        <p className="mt-3 text-[13px] font-medium text-[#334155]">Save the vehicle first, then open it again to add the video.</p>
-      ) : !config.available ? (
+      {!config.available ? (
         <p className="mt-3 text-[13px] text-[#92400E]">Not available on this server yet: {config.reason}</p>
       ) : (
         <div className="mt-3 space-y-3">
-          {live && <Preview key={data.path} s={data} />}
+          {(spinLive || videoLive) && (
+            <div className="grid max-w-[860px] gap-4 md:grid-cols-2">
+              {spinLive && data && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className={label}>3D / 360° view</span>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setConfirm('spin360')}>
+                      <Trash2 className="h-4 w-4" /> Remove
+                    </Button>
+                  </div>
+                  <Preview key={data.path} s={data} />
+                </div>
+              )}
+              {videoLive && video && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className={label}>Video</span>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setConfirm('walk-video')}>
+                      <Trash2 className="h-4 w-4" /> Remove
+                    </Button>
+                  </div>
+                  <video
+                    key={video.path}
+                    src={mediaUrl(video.path)}
+                    poster={mediaUrl(video.poster)}
+                    controls
+                    playsInline
+                    preload="none"
+                    className="block aspect-[4/3] w-full max-w-[420px] rounded-lg border border-[#E5E9F0] bg-[#0F172A] object-contain"
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
           {(uploading || working) && (
             <div role="status" className="max-w-[420px]">
@@ -190,23 +247,42 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
                     ? pct >= 100
                       ? 'Finishing the upload…'
                       : 'Uploading the video. Keep this page open.'
-                    : data?.status === 'queued'
-                      ? 'Waiting for its turn…'
-                      : 'Making the 360° view. You can leave this page.'}
+                    : data?.status === 'processing'
+                      ? 'Making the 360° view. You can leave this page.'
+                      : video?.status === 'processing'
+                        ? 'Preparing the video. You can leave this page.'
+                        : 'Waiting for its turn. You can leave this page.'}
                 </span>
-                <span className="tabular-nums">{percent}%</span>
+                {percent !== null && <span className="tabular-nums">{percent}%</span>}
               </div>
               <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-[#DBEAFE]">
-                <div className="h-full rounded-full bg-[#2563EB] transition-[width] duration-300" style={{ width: `${percent}%` }} />
+                <div className={`h-full rounded-full bg-[#2563EB] transition-[width] duration-300${percent === null ? ' animate-pulse' : ''}`} style={{ width: `${percent ?? 100}%` }} />
               </div>
             </div>
           )}
 
-          {problem && !uploading && !working && (
-            <p role="alert" className="text-[13px] font-medium text-[#B91C1C]">
-              {problem}
-              {live && ' The previous 360° view is still on your website.'}
+          {held && !uploading && (
+            <p role="status" className="text-[13px] font-medium text-[#166534]">
+              ✓ {held.name} ({held.seconds} s) is uploaded. The 360° view and the video are made after you save the vehicle.
             </p>
+          )}
+
+          {!uploading && (error || loadError || spinError || videoError) && (
+            <div role="alert" className="space-y-1 text-[13px] font-medium text-[#B91C1C]">
+              {(error || loadError) && <p>{error || loadError}</p>}
+              {spinError && !error && (
+                <p>
+                  {spinError}
+                  {spinLive && ' The previous 360° view is still on your website.'}
+                </p>
+              )}
+              {videoError && !error && (
+                <p>
+                  Video: {videoError}
+                  {videoLive && ' The previous video is still on your website.'}
+                </p>
+              )}
+            </div>
           )}
 
           <input ref={input} type="file" accept="video/*" className="hidden" onChange={(e) => void pick(e.target.files?.[0])} />
@@ -217,12 +293,20 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
               </Button>
             ) : (
               <>
-                <Button type="button" variant="secondary" size="sm" disabled={working || !data} onClick={() => input.current?.click()}>
-                  <Upload className="h-4 w-4" /> {live ? 'Replace video' : 'Upload walkaround video'}
+                <Button type="button" variant="secondary" size="sm" disabled={working || (!!vehicleId && !data)} onClick={() => input.current?.click()}>
+                  <Upload className="h-4 w-4" /> {spinLive || videoLive || held ? 'Replace Video for 3D View' : 'Upload Video for 3D View'}
                 </Button>
-                {(live || working) && (
-                  <Button type="button" variant="ghost" size="sm" onClick={() => setConfirm(true)}>
-                    <Trash2 className="h-4 w-4" /> Remove 360° view
+                {held && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setHeld(null);
+                      onWalkaround?.('');
+                    }}
+                  >
+                    <Trash2 className="h-4 w-4" /> Remove
                   </Button>
                 )}
               </>
@@ -232,12 +316,12 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
       )}
 
       <Modal
-        open={confirm}
-        onClose={() => setConfirm(false)}
-        title="Remove the 360° view?"
+        open={!!confirm}
+        onClose={() => setConfirm('')}
+        title={confirm === 'walk-video' ? 'Remove the video?' : 'Remove the 360° view?'}
         footer={
           <>
-            <Button type="button" variant="secondary" onClick={() => setConfirm(false)}>
+            <Button type="button" variant="secondary" onClick={() => setConfirm('')}>
               Cancel
             </Button>
             <Button type="button" variant="danger" loading={removing} onClick={() => void remove()}>
@@ -246,7 +330,7 @@ export function Spin360Uploader({ vehicleId }: { vehicleId?: string }) {
           </>
         }
       >
-        <p>It is taken off your website. The photos of this vehicle stay.</p>
+        <p>{confirm === 'walk-video' ? 'It is taken off your website. The 360° view and the photos stay.' : 'It is taken off your website. The video and the photos stay.'}</p>
       </Modal>
     </div>
   );

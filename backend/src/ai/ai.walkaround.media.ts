@@ -148,8 +148,9 @@ export const SCAN_FPS = 5;
 /**
  * Every moment of the video, SCAN_FPS times a second, as small grey pictures (long side 192 px) streamed out of FFmpeg:
  * sharpness, brightness and signature of each. Deterministic: FFmpeg decodes the same frames every time.
+ * `runner` / `before`: the same scan as background work (vehicles/spin360.media.ts).
  */
-export async function scan(file: string, p: Probe): Promise<Moment[]> {
+export async function scan(file: string, p: Probe, runner: typeof run = run, before: string[] = []): Promise<Moment[]> {
   const long = 192;
   const sc = long / Math.max(p.w, p.h, 1);
   const w = Math.max(16, Math.round((p.w * sc) / 2) * 2);
@@ -157,7 +158,7 @@ export async function scan(file: string, p: Probe): Promise<Moment[]> {
   const size = w * h;
   const out: Moment[] = [];
   let buf: Buffer = Buffer.alloc(0);
-  await run(FFMPEG(), ['-v', 'error', '-i', file, '-an', '-vf', `fps=${SCAN_FPS},scale=${w}:${h}:flags=area,format=gray`, '-f', 'rawvideo', '-'], {
+  await runner(FFMPEG(), ['-v', 'error', ...before, '-i', file, '-an', '-vf', `fps=${SCAN_FPS},scale=${w}:${h}:flags=area,format=gray`, '-f', 'rawvideo', '-'], {
     timeoutMs: 600_000,
     onData: (b) => {
       buf = buf.length ? Buffer.concat([buf, b]) : b;

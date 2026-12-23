@@ -50,7 +50,7 @@ const TYPES = ['Car', 'Truck', 'SUV'];
 const BODY = BODY_STYLES;
 const FUEL = ['Gasoline', 'Diesel', 'Biodiesel', 'Hybrid', 'Electric'];
 const STATUS_TXT: Record<string, string> = { PUBLISHED: 'For Sale', DRAFT: 'Draft', SOLD: 'Sold' };
-const SERVER_ONLY = ['id', 'tenantId', 'createdAt', 'updatedAt', 'soldAt', 'legacyId', 'cargurus', 'spin360Status', 'spin360FrameCount', 'spin360Path', 'spin360Error', 'spin360UpdatedAt'];
+const SERVER_ONLY = ['id', 'tenantId', 'createdAt', 'updatedAt', 'soldAt', 'legacyId', 'cargurus', 'spin360Status', 'spin360FrameCount', 'spin360Path', 'spin360Error', 'spin360UpdatedAt', 'walkVideoStatus', 'walkVideoPath', 'walkVideoPoster', 'walkVideoSeconds', 'walkVideoError'];
 
 const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 const withOptions = (list: string[], cur: string) => (cur && !list.includes(cur) ? [cur, ...list] : list);

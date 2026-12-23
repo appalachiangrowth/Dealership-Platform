@@ -70,13 +70,21 @@ export class VehiclesController {
     return this.spin360.config(t);
   }
 
-  /** 360° view of one vehicle: status, progress and the folder of its frames */
+  /** a walkaround video for a vehicle that is not saved yet (Add Manually) → { walkaroundId }, sent with the save */
+  @Post('spin360/video')
+  @UseGuards(Spin360UploadGuard)
+  @UseInterceptors(FileInterceptor('video', { storage: diskStorage({ destination: SPIN360_TMP, filename: (_r, _f, cb) => cb(null, spin360UploadName()) }), limits: { fileSize: SPIN360_MAX_BYTES, files: 1 } }))
+  spin360Hold(@TenantId() t: string, @UploadedFile() file: { path: string; size: number } | undefined) {
+    return this.spin360.holdUpload(t, file);
+  }
+
+  /** 360° view and website video of one vehicle: status, progress and addresses */
   @Get(':id/spin360')
   spin360Status(@TenantId() t: string, @Param('id') id: string) {
     return this.spin360.status(t, id);
   }
 
-  /** a walkaround video (multipart, field "video", ≤ 500 MB) → 24–36 WebP frames, in the background; Apex Drift dealers only */
+  /** a walkaround video (multipart, field "video", ≤ 500 MB) → 360° frames + website video, in the background; Apex Drift dealers only */
   @Post(':id/spin360')
   @UseGuards(Spin360UploadGuard)
   @UseInterceptors(FileInterceptor('video', { storage: diskStorage({ destination: SPIN360_TMP, filename: (_r, _f, cb) => cb(null, spin360UploadName()) }), limits: { fileSize: SPIN360_MAX_BYTES, files: 1 } }))
@@ -84,6 +92,13 @@ export class VehiclesController {
     return this.spin360.start(t, id, file, u);
   }
 
+  /** takes only the website video away (the 360° view stays) */
+  @Delete(':id/walk-video')
+  walkVideoRemove(@TenantId() t: string, @Param('id') id: string, @CurrentUser() u: AuthUser) {
+    return this.spin360.removeVideo(t, id, u);
+  }
+
+  /** takes only the 360° view away (the website video stays) */
   @Delete(':id/spin360')
   spin360Remove(@TenantId() t: string, @Param('id') id: string, @CurrentUser() u: AuthUser) {
     return this.spin360.remove(t, id, u);
