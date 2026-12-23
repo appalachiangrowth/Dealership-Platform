@@ -22,6 +22,8 @@ import { applyFavicon, applyMediaMeta, cleanInventoryPosts, faviconResponse, hid
 import { activityTrackerScript } from '@/lib/activity-tracker';
 import { injectLeadPhotos } from '@/lib/lead-photos';
 import { injectStorefrontUx } from '@/lib/storefront-ux';
+import { fillRelated, markRelated, RELATED_LIMIT, relatedSpaRuntime } from '@/lib/related';
+import { vehicleSearchScript } from '@/lib/vehicle-search';
 import { ssrArticle, ssrVehicle, type SsrPost, type SsrSite } from '@/lib/vdp-ssr';
 import { FIXED_TENANT } from '@/lib/backend';
 import { existsSync, statSync } from 'fs';
@@ -270,7 +272,7 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts);
   // the dealership is the one this site is pinned to (NEXT_PUBLIC_TENANT, lib/backend.ts) / resolved from the host
   const out = rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o));
-  return injectStorefrontUx(injectLeadPhotos(injectHead(out, activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
+  return injectStorefrontUx(injectLeadPhotos(injectHead(out, vehicleSearchScript() + activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
 }
 
 /**
@@ -321,6 +323,8 @@ async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: s
     vehicles = (await seoLinks(host))?.vehicles || {};
   }
   const shell = !!conf && (o.template || '') === 'index.html';
+  // a single-page design can open a vehicle from any view: its related vehicles are drawn in the browser
+  if (shell) out = injectHead(out, relatedSpaRuntime(links.base || 'inventory'));
   return injectHead(
     out,
     headScripts({ base: !!o.path && o.path.includes('/'), vehicleId: o.vehicleId, postId: o.postId }) +
@@ -504,6 +508,11 @@ async function vehiclePage(req: Request, host: string, seo: Extract<SeoResolve, 
     const res = await backend('/public/feed', host, { query: { id: publicId }, signal: AbortSignal.timeout(4000) }).catch(() => null);
     if (res?.ok) data = ((await res.json().catch(() => ({}))) as { vehicle?: Record<string, unknown> }).vehicle;
   }
+  const base = seo.links.base || 'inventory';
+  // the carousel never holds up or breaks the vehicle page: no answer in time = the page without it
+  const related = await backend('/public/feed', host, { query: { related: publicId, limit: String(RELATED_LIMIT) }, signal: AbortSignal.timeout(2500) })
+    .then(async (r) => (r.ok ? ((await r.json()) as { vehicles?: Record<string, unknown>[] }).vehicles || [] : []))
+    .catch(() => []);
   return themeResponse(req, host, ctx, theme, own ? own.template : 'index.html', {
     seo,
     meta,
@@ -512,7 +521,10 @@ async function vehiclePage(req: Request, host: string, seo: Extract<SeoResolve, 
     // single-page designs open their vehicle view (virtual hash, lib/spa.ts)
     init: own ? undefined : { v: publicId },
     track: { vehicleId: seo.vehicle.id },
-  }, data ? (html, site) => ssrVehicle(html, data, site) : undefined);
+  }, (html, site) => {
+    const marked = markRelated(html);
+    return fillRelated(data ? ssrVehicle(marked, data, site) : marked, related, base);
+  });
 }
 
 /** the blog list's address (/blog, or the one set in SEO & URLs) */

@@ -370,34 +370,53 @@ export default function DealerInspector() {
 
 /** the backend's limit (walkaround-music.service.ts) */
 const MUSIC_MAX_MB = 50;
-type MusicInfo = { mode: 'default' | 'custom' | 'none'; trackId: string; tracks: { id: string; name: string; seconds: number; isDefault: boolean }[] };
+const fileTitle = (f: File) => f.name.replace(/\.[^.]+$/, '').replace(/[_\s]+/g, ' ').trim().slice(0, 100) || 'Untitled track';
+type MusicInfo = {
+  mode: 'default' | 'custom' | 'shuffle' | 'none';
+  trackId: string;
+  /** the shuffle selection (kept while another mode is on) and its latest track */
+  trackIds?: string[];
+  lastId?: string;
+  tracks: { id: string; name: string; seconds: number; isDefault: boolean }[];
+};
+const trackLength = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 
 /** The background music of this dealership's walkaround videos. An uploaded track joins the shared library (Walkaround music). */
 function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos: boolean }) {
   const toast = useToast();
   const path = `/platform/tenants/${tenantId}/walkaround-music`;
   const { data, setData, error, reload } = useApi<MusicInfo>(path);
-  // "default" | "none" | "track:<id>"
+  // "default" | "none" | "shuffle" | "track:<id>"
   const [picked, setPicked] = useState<string | null>(null);
+  /** ticked tracks of the shuffle; null = not touched */
+  const [ticked, setTicked] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
   // the library belongs to every dealership: only logins that may open it can add to it
   const { me } = useSession();
   const canUpload = canOpen(me?.user, '/platform/walkaround-music');
   const input = useRef<HTMLInputElement>(null);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [name, setName] = useState('');
   const [uploading, setUploading] = useState(false);
   const [failed, setFailed] = useState('');
   const current = !data ? '' : data.mode === 'custom' ? `track:${data.trackId}` : data.mode;
   const value = picked ?? current;
+  const shuffle = value === 'shuffle';
+  const pool = ticked ?? data?.trackIds ?? [];
+  const poolChanged = !!ticked && (ticked.length !== (data?.trackIds || []).length || ticked.some((x) => !data?.trackIds?.includes(x)));
+  const last = data?.tracks.find((x) => x.id === data.lastId);
   const standard = data?.tracks.find((x) => x.isDefault);
 
+  const put = async (body: { mode: string; trackId?: string; trackIds?: string[] }) => {
+    setData(await api<MusicInfo>(path, { method: 'PUT', body }));
+    setPicked(null);
+    setTicked(null);
+  };
   const save = async () => {
     setSaving(true);
     try {
       const custom = value.startsWith('track:');
-      setData(await api<MusicInfo>(path, { method: 'PUT', body: { mode: custom ? 'custom' : value, trackId: custom ? value.slice(6) : '' } }));
-      setPicked(null);
+      await put({ mode: custom ? 'custom' : value, trackId: custom ? value.slice(6) : '', trackIds: shuffle ? pool : undefined });
       toast.ok('Saved. New walkaround videos use this setting.');
     } catch (e) {
       toast.error((e as Error).message);
@@ -406,48 +425,69 @@ function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos:
     }
   };
 
-  const pick = (f?: File) => {
+  const pick = (list: FileList | null) => {
+    const l = Array.from(list || []);
     if (input.current) input.current.value = '';
-    if (!f) return;
-    if (f.size > MUSIC_MAX_MB * 1024 * 1024) return toast.error(`This file is too big (at most ${MUSIC_MAX_MB} MB).`);
+    if (!l.length) return;
+    const big = l.find((f) => f.size > MUSIC_MAX_MB * 1024 * 1024);
+    if (big) return toast.error(`${big.name} is too big (at most ${MUSIC_MAX_MB} MB).`);
     setFailed('');
-    setFile(f);
-    setName(f.name.replace(/\.[^.]+$/, '').replace(/[_\s]+/g, ' ').slice(0, 100));
+    setFiles(l);
+    setName(fileTitle(l[0]));
   };
 
-  /** adds the track to the library, then uses it for this dealership */
+  /** adds the files to the library, then uses the track for this dealership, or adds it to the shuffle */
   const upload = async () => {
-    if (!file || !data) return;
+    if (!files.length || !data) return;
     setUploading(true);
     setFailed('');
+    const known = new Set(data.tracks.map((x) => x.id));
+    const added: string[] = [];
+    let left = files;
+    let problem = '';
     try {
-      const form = new FormData();
-      form.append('name', name);
-      form.append('file', file);
-      const known = new Set(data.tracks.map((x) => x.id));
-      const lib = await api<{ tracks: { id: string; createdAt: string }[] }>('/platform/walkaround-music', { form });
-      const added = lib.tracks.filter((x) => !known.has(x.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-      setFile(null);
-      try {
-        setData(await api<MusicInfo>(path, { method: 'PUT', body: { mode: 'custom', trackId: added.id } }));
-        setPicked(null);
-        toast.ok('Track added. New walkaround videos of this dealership use it.');
-      } catch {
-        reload();
-        toast.error('The track was added, but not set for this dealership. Choose it in the list and press Save.');
+      while (left.length) {
+        const form = new FormData();
+        form.append('name', files.length === 1 ? name : fileTitle(left[0]));
+        form.append('file', left[0]);
+        const lib = await api<{ tracks: { id: string; createdAt: string }[] }>('/platform/walkaround-music', { form });
+        const t = lib.tracks.filter((x) => !known.has(x.id)).sort((x, y) => y.createdAt.localeCompare(x.createdAt))[0];
+        lib.tracks.forEach((x) => known.add(x.id));
+        if (t) added.push(t.id);
+        left = left.slice(1);
       }
     } catch (e) {
-      setFailed((e as Error).message);
-    } finally {
-      setUploading(false);
+      problem = (e as Error).message;
     }
+    setFiles(left);
+    if (problem && files.length > 1) setName(fileTitle(left[0]));
+    if (problem) setFailed(files.length > 1 ? `${left[0].name}: ${problem}` : problem);
+    if (added.length) {
+      const next = [...pool, ...added];
+      try {
+        if (!shuffle) await put({ mode: 'custom', trackId: added[0] });
+        else if (next.length > 1) await put({ mode: 'shuffle', trackIds: next });
+        else {
+          // one track is no shuffle yet: ticked, and saved together with the next one
+          setPicked('shuffle');
+          setTicked(next);
+          reload();
+        }
+        if (!problem) toast.ok(!shuffle ? 'Track added. New walkaround videos of this dealership use it.' : next.length > 1 ? (added.length === 1 ? 'Track added to the shuffle.' : `${added.length} tracks added to the shuffle.`) : 'Track added. Choose at least one more.');
+      } catch {
+        if (shuffle) setTicked(next);
+        reload();
+        toast.error('The music was added, but not set for this dealership. Choose it and press Save.');
+      }
+    }
+    setUploading(false);
   };
 
   return (
     <Card
       title="Walkaround video music"
       actions={
-        <Button size="sm" loading={saving} disabled={!data || value === current} onClick={save}>
+        <Button size="sm" loading={saving} disabled={!data || uploading || (value === current && !(shuffle && poolChanged)) || (shuffle && pool.length < 2)} onClick={save}>
           Save
         </Button>
       }
@@ -461,6 +501,7 @@ function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos:
           <Field label="Background music" hint="Used for videos uploaded from now on. Videos already on the website stay as they are.">
             <Select value={value} onChange={(e) => setPicked(e.target.value)}>
               <option value="default">Use default{standard ? ` (${standard.name})` : ' (no default track set)'}</option>
+              <option value="shuffle">Shuffle selected tracks</option>
               <option value="none">No music</option>
               {data.tracks.length > 0 && (
                 <optgroup label="Specific track">
@@ -473,37 +514,81 @@ function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos:
               )}
             </Select>
           </Field>
+          {shuffle && (
+            <fieldset>
+              <legend className="sr-only">Tracks to shuffle</legend>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>
+                  {pool.length} of {data.tracks.length} selected
+                </span>
+                <button type="button" className="font-semibold text-blue-700 hover:underline" onClick={() => setTicked(pool.length === data.tracks.length ? [] : data.tracks.map((x) => x.id))}>
+                  {pool.length === data.tracks.length ? 'Clear all' : 'Select all'}
+                </button>
+              </div>
+              <div className="max-h-64 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200">
+                {data.tracks.map((x) => (
+                  <label key={x.id} className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 shrink-0 accent-blue-600"
+                      checked={pool.includes(x.id)}
+                      onChange={(e) => setTicked(e.target.checked ? [...pool, x.id] : pool.filter((id) => id !== x.id))}
+                    />
+                    <span className="min-w-0 flex-1 truncate" title={x.name}>
+                      {x.name}
+                    </span>
+                    <span className="text-xs tabular-nums text-slate-500">{trackLength(x.seconds)}</span>
+                  </label>
+                ))}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-500">
+                {pool.length < 2 ? 'Choose at least 2 tracks.' : 'Each new video gets the next track in random order. A track comes back only after all the others had their turn.'}
+                {last && ` Last used: ${last.name}.`}
+              </p>
+            </fieldset>
+          )}
           {canUpload && (
             <div className="flex flex-wrap items-center gap-3">
-              <input ref={input} type="file" accept=".mp3,.m4a,.wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav" aria-label="Music file" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
+              <input ref={input} type="file" accept=".mp3,.m4a,.wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav" aria-label="Music file" multiple={shuffle} className="hidden" onChange={(e) => pick(e.target.files)} />
               <Button size="sm" variant="secondary" disabled={saving || uploading} onClick={() => input.current?.click()}>
                 <Upload className="h-3.5 w-3.5" /> Upload music
               </Button>
-              <span className="text-xs text-slate-500">MP3, M4A or WAV, up to {MUSIC_MAX_MB} MB</span>
+              <span className="text-xs text-slate-500">MP3, M4A or WAV, up to {MUSIC_MAX_MB} MB{shuffle ? ' each. You can choose several at once.' : ''}</span>
             </div>
           )}
           {!hasVideos && <p className="text-xs text-slate-500">Walkaround videos are available with the Apex Drift theme only. This dealership uses another theme.</p>}
         </div>
       )}
       <Modal
-        open={!!file}
-        onClose={() => !uploading && setFile(null)}
+        open={files.length > 0}
+        onClose={() => !uploading && setFiles([])}
         title="Upload music"
         footer={
           <>
-            <Button variant="secondary" disabled={uploading} onClick={() => setFile(null)}>
+            <Button variant="secondary" disabled={uploading} onClick={() => setFiles([])}>
               Cancel
             </Button>
-            <Button loading={uploading} disabled={!name.trim()} onClick={upload}>
-              Upload and use
+            <Button loading={uploading} disabled={files.length === 1 && !name.trim()} onClick={upload}>
+              {shuffle ? 'Upload and add to shuffle' : 'Upload and use'}
             </Button>
           </>
         }
       >
-        <Field label="Track name" hint={file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB` : ''}>
-          <Input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} />
-        </Field>
-        <p className="mt-3 text-xs text-slate-500">This dealership uses the track right away. It is also added to the Walkaround music library, so other dealerships can use it. Only upload music you are allowed to use on dealer websites.</p>
+        {files.length > 1 ? (
+          <ul className="max-h-60 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200 text-sm">
+            {files.map((f, i) => (
+              <li key={i} className="flex items-center gap-3 px-3 py-2">
+                <span className="min-w-0 flex-1 truncate">{fileTitle(f)}</span>
+                <span className="text-xs tabular-nums text-slate-500">{(f.size / 1024 / 1024).toFixed(1)} MB</span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <Field label="Track name" hint={files[0] ? `${files[0].name} · ${(files[0].size / 1024 / 1024).toFixed(1)} MB` : ''}>
+            <Input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} />
+          </Field>
+        )}
+        <p className="mt-3 text-xs text-slate-500">{shuffle ? 'This dealership shuffles it with the selected tracks right away.' : 'This dealership uses the track right away.'} It is also added to the Walkaround music library, so other dealerships can use it. Only upload music you are allowed to use on dealer websites.</p>
         {failed && (
           <p role="alert" className="mt-3 text-sm text-red-600">
             {failed}

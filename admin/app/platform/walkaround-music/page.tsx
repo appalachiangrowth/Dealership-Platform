@@ -158,7 +158,7 @@ export default function WalkaroundMusicPage() {
             )}
           </Card>
           <p className="mt-3 text-xs text-slate-500">
-            To give one dealership another track or no music, open the dealership and go to Settings.
+            To give one dealership another track, several tracks in turn or no music, open the dealership and go to Settings.
             {data.dealers.none > 0 && ` ${data.dealers.none === 1 ? '1 dealership has' : `${data.dealers.none} dealerships have`} music switched off.`}
           </p>
         </>

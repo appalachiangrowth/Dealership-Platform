@@ -56,10 +56,11 @@ export class DealerWalkaroundMusicController {
     return this.music.dealer(id);
   }
 
-  /** { mode: default | custom | none, trackId } */
+  /** { mode: default | custom | shuffle | none, trackId (custom), trackIds (shuffle) } */
   @Put()
   @DealerScope({ from: 'param', key: 'id' })
-  set(@Param('id') id: string, @Body() b: { mode?: string; trackId?: string }, @CurrentUser() u: AuthUser) {
-    return this.music.setDealer(id, String(b?.mode || ''), String(b?.trackId || ''), u);
+  set(@Param('id') id: string, @Body() b: { mode?: string; trackId?: string; trackIds?: unknown }, @CurrentUser() u: AuthUser) {
+    const pool = Array.isArray(b?.trackIds) ? b.trackIds.filter((x): x is string => typeof x === 'string') : [];
+    return this.music.setDealer(id, String(b?.mode || ''), String(b?.trackId || ''), pool, u);
   }
 }

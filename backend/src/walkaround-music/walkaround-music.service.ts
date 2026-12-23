@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, HttpException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync } from 'node:fs';
 import { readdir, rename, stat, unlink } from 'node:fs/promises';
 import { basename, extname, join } from 'node:path';
@@ -7,14 +7,17 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { FFPROBE, ffmpegMissing, run } from '../ai/ai.walkaround.media.js';
 import type { AuthUser } from '../common/auth.types.js';
+import type { Prisma } from '../generated/prisma/client.js';
 
 /**
  * Background music of walkaround videos. The library is managed in Platform Admin; when a video is encoded
  * (vehicles/spin360.service.ts) forDealer() answers with the sound file of that dealership:
  *   none → no music · custom → its own track · default (or its track is gone) → the global default track
+ *   shuffle → the dealership's chosen tracks take turns: each one once in random order, then a new round, never the same twice in a row
  * Bundled tracks are in backend/assets (in git), uploaded ones in backend/storage (stays on the server).
  */
-const MODES = ['default', 'custom', 'none'];
+const MODES = ['default', 'custom', 'shuffle', 'none'];
+const MIN_POOL = 2;
 const BUNDLED = 'assets/walkaround-music';
 const UPLOADED = 'storage/walkaround-music';
 export const MUSIC_DIR = join(process.cwd(), UPLOADED);
@@ -23,6 +26,15 @@ const MAX_TRACKS = 60;
 const MIN_SEC = 5;
 const MAX_SEC = 20 * 60;
 const TYPES: Record<string, string> = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav' };
+
+function shuffled<T>(list: T[]): T[] {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
 
 export const musicUploadName = () => `${randomUUID()}.upload`;
 
@@ -59,7 +71,8 @@ export class WalkaroundMusicService implements OnModuleInit {
     try {
       const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { walkaroundMusicMode: true, walkaroundMusicTrack: { select: { filePath: true } } } });
       if (!t || t.walkaroundMusicMode === 'none') return null;
-      const own = t.walkaroundMusicMode === 'custom' ? await this.existing(t.walkaroundMusicTrack?.filePath) : null;
+      const own =
+        t.walkaroundMusicMode === 'custom' ? await this.existing(t.walkaroundMusicTrack?.filePath) : t.walkaroundMusicMode === 'shuffle' ? await this.nextOfPool(tenantId) : null;
       if (own) return own;
       const d = await this.prisma.walkaroundMusicTrack.findFirst({ where: { isDefault: true }, select: { filePath: true } });
       const file = await this.existing(d?.filePath);
@@ -71,15 +84,50 @@ export class WalkaroundMusicService implements OnModuleInit {
     }
   }
 
+  /** mode "shuffle": the next track's file, and the turn is written down. null = none of the tracks is usable (→ the default) */
+  private async nextOfPool(tenantId: string): Promise<string | null> {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        // two videos at the same time wait for each other here, so they never take the same turn
+        await tx.$queryRaw`SELECT "id" FROM "Tenant" WHERE "id" = ${tenantId} FOR UPDATE`;
+        const t = await tx.tenant.findUnique({ where: { id: tenantId }, select: { walkaroundMusicPool: true, walkaroundMusicQueue: true, walkaroundMusicLastId: true } });
+        const files = new Map<string, string>();
+        for (const r of await tx.walkaroundMusicTrack.findMany({ where: { id: { in: t?.walkaroundMusicPool ?? [] } }, select: { id: true, filePath: true } })) {
+          const file = await this.existing(r.filePath);
+          if (file) files.set(r.id, file);
+        }
+        if (!t || !files.size) return null;
+        const last = t.walkaroundMusicLastId;
+        let queue = t.walkaroundMusicQueue.filter((id) => files.has(id));
+        let id = queue.find((x) => x !== last);
+        if (!id) {
+          queue = shuffled([...files.keys()]); // a new round
+          id = queue.find((x) => x !== last) ?? queue[0];
+        }
+        await tx.tenant.update({ where: { id: tenantId }, data: { walkaroundMusicQueue: queue.filter((x) => x !== id), walkaroundMusicLastId: id } });
+        return files.get(id)!;
+      });
+    } catch (e) {
+      this.log.warn(`shuffle: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  /** dealerships whose shuffle uses each track */
+  private async shufflers() {
+    return this.prisma.tenant.findMany({ where: { walkaroundMusicMode: 'shuffle' }, select: { id: true, name: true, walkaroundMusicPool: true }, orderBy: { name: 'asc' } });
+  }
+
   /* ---------- library ---------- */
 
   async library() {
-    const [rows, byMode] = await Promise.all([
+    const [rows, byMode, shuffle] = await Promise.all([
       this.prisma.walkaroundMusicTrack.findMany({ orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }], include: { tenants: { where: { walkaroundMusicMode: 'custom' }, select: { id: true, name: true }, orderBy: { name: 'asc' } } } }),
       this.prisma.tenant.groupBy({ by: ['walkaroundMusicMode'], _count: true }),
+      this.shufflers(),
     ]);
     const tracks = await Promise.all(
-      rows.map(async (r) => ({ id: r.id, name: r.name, seconds: r.seconds, isDefault: r.isDefault, createdAt: r.createdAt, missing: !(await this.existing(r.filePath)), dealers: r.tenants })),
+      rows.map(async (r) => ({ id: r.id, name: r.name, seconds: r.seconds, isDefault: r.isDefault, createdAt: r.createdAt, missing: !(await this.existing(r.filePath)), dealers: [...r.tenants, ...shuffle.filter((d) => d.walkaroundMusicPool.includes(r.id)).map((d) => ({ id: d.id, name: d.name }))] })),
     );
     return { tracks, maxMb: MUSIC_MAX_BYTES / 1024 / 1024, dealers: Object.fromEntries(MODES.map((m) => [m, byMode.find((x) => x.walkaroundMusicMode === m)?._count ?? 0])) };
   }
@@ -149,7 +197,8 @@ export class WalkaroundMusicService implements OnModuleInit {
   async remove(id: string, user: AuthUser) {
     const t = await this.track(id);
     if (t.isDefault) throw new ConflictException('This is the global default. Set another track as the default first.');
-    if (t.tenants.length) throw new ConflictException(`Used by ${t.tenants.map((x) => x.name).slice(0, 5).join(', ')}. Change their music first.`);
+    const users = [...t.tenants, ...(await this.shufflers()).filter((d) => d.walkaroundMusicPool.includes(id))];
+    if (users.length) throw new ConflictException(`Used by ${users.map((x) => x.name).slice(0, 5).join(', ')}. Change their music first.`);
     await this.prisma.walkaroundMusicTrack.delete({ where: { id } });
     // a bundled track belongs to the code: only its entry goes
     const file = t.filePath.startsWith(`${UPLOADED}/`) ? this.fileOf(t.filePath) : null;
@@ -162,21 +211,39 @@ export class WalkaroundMusicService implements OnModuleInit {
 
   async dealer(tenantId: string) {
     const [t, tracks] = await Promise.all([
-      this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { walkaroundMusicMode: true, walkaroundMusicTrackId: true } }),
+      this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { walkaroundMusicMode: true, walkaroundMusicTrackId: true, walkaroundMusicPool: true, walkaroundMusicLastId: true } }),
       this.prisma.walkaroundMusicTrack.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, seconds: true, isDefault: true } }),
     ]);
     if (!t) throw new NotFoundException('Dealership not found');
     // a track that is gone plays as the default
     const custom = t.walkaroundMusicMode === 'custom' && !!t.walkaroundMusicTrackId;
-    return { mode: custom ? 'custom' : t.walkaroundMusicMode === 'none' ? 'none' : 'default', trackId: custom ? t.walkaroundMusicTrackId : '', tracks };
+    const mode = custom ? 'custom' : ['none', 'shuffle'].includes(t.walkaroundMusicMode) ? t.walkaroundMusicMode : 'default';
+    const has = new Set(tracks.map((x) => x.id));
+    // trackIds: the shuffle selection, kept while another mode is on · lastId: the shuffle's latest track
+    return { mode, trackId: custom ? t.walkaroundMusicTrackId : '', trackIds: t.walkaroundMusicPool.filter((x) => has.has(x)), lastId: mode === 'shuffle' && has.has(t.walkaroundMusicLastId) ? t.walkaroundMusicLastId : '', tracks };
   }
 
-  async setDealer(tenantId: string, mode: string, trackId: string, user: AuthUser) {
+  async setDealer(tenantId: string, mode: string, trackId: string, trackIds: string[], user: AuthUser) {
     if (!MODES.includes(mode)) throw new BadRequestException('Unknown music setting');
-    await this.dealer(tenantId);
+    const now = await this.dealer(tenantId);
+    const pool = [...new Set(trackIds)];
+    if (mode === 'shuffle') {
+      if (pool.length < MIN_POOL) throw new BadRequestException(`Choose at least ${MIN_POOL} tracks to shuffle.`);
+      if (pool.some((x) => !now.tracks.some((k) => k.id === x))) throw new BadRequestException('One of the tracks is no longer in the library. Reload the page and choose again.');
+    }
     const track = mode === 'custom' ? await this.track(trackId) : null;
-    await this.prisma.tenant.update({ where: { id: tenantId }, data: { walkaroundMusicMode: mode, walkaroundMusicTrackId: track?.id ?? null } });
-    await this.audit.record('tenant.walkaround_music', { tenantId, actor: user.login, detail: { mode, ...(track ? { track: track.name } : {}) } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Tenant" WHERE "id" = ${tenantId} FOR UPDATE`;
+      const data: Prisma.TenantUncheckedUpdateInput = { walkaroundMusicMode: mode, walkaroundMusicTrackId: track?.id ?? null };
+      if (mode === 'shuffle') {
+        // the present round goes on: added tracks join it, removed ones leave it
+        const t = await tx.tenant.findUniqueOrThrow({ where: { id: tenantId }, select: { walkaroundMusicPool: true, walkaroundMusicQueue: true } });
+        data.walkaroundMusicPool = pool;
+        data.walkaroundMusicQueue = shuffled(pool.filter((x) => t.walkaroundMusicQueue.includes(x) || !t.walkaroundMusicPool.includes(x)));
+      }
+      await tx.tenant.update({ where: { id: tenantId }, data });
+    });
+    await this.audit.record('tenant.walkaround_music', { tenantId, actor: user.login, detail: { mode, ...(track ? { track: track.name } : {}), ...(mode === 'shuffle' ? { tracks: pool.length } : {}) } });
     return this.dealer(tenantId);
   }
 }

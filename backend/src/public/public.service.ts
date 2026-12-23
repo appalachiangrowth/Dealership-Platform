@@ -9,6 +9,7 @@ import { mediaMetaFor } from '../media/media-meta.js';
 import type { BlogPost, Prisma, Tenant, Vehicle } from '../generated/prisma/client.js';
 import { SPIN360_THEME, spin360Feed, walkVideoFeed } from '../vehicles/spin360.service.js';
 import { publishedNavFor, publishedPagesFor } from '../site-pages/site-pages.service.js';
+import { bodyKind, makeKey, rankRelated, searchDoc, searchScore, searchTokens, type RelatedFields, type SearchDoc } from './vehicle-search.js';
 
 /** Vehicle categories used by the category pages (/used-sedans …). */
 export const CATEGORIES: Record<string, { label: string; match: string[] }> = {
@@ -102,23 +103,77 @@ export class PublicService {
     }
     if (q.make) and.push({ make: { equals: clean(q.make, 60), mode: 'insensitive' } });
     if (q.model) and.push({ model: { equals: clean(q.model, 80), mode: 'insensitive' } });
-    const term = clean(q.q, 80);
-    if (term) {
-      and.push({
-        OR: [
-          { make: { contains: term, mode: 'insensitive' } },
-          { model: { contains: term, mode: 'insensitive' } },
-          { trim: { contains: term, mode: 'insensitive' } },
-          { bodyStyle: { contains: term, mode: 'insensitive' } },
-        ],
-      });
-    }
     const n = (v?: string) => (v && Number.isFinite(+v) ? +v : undefined);
     if (n(q.minPrice) !== undefined || n(q.maxPrice) !== undefined) and.push({ price: { gte: n(q.minPrice), lte: n(q.maxPrice) } });
     if (n(q.minYear) !== undefined || n(q.maxYear) !== undefined) and.push({ year: { gte: n(q.minYear), lte: n(q.maxYear) } });
     if (n(q.maxMileage) !== undefined) and.push({ mileage: { lte: n(q.maxMileage) } });
     if (q.featured === 'true') and.push({ featured: true });
     return { AND: and };
+  }
+
+  /* ---------- search (public/vehicle-search.ts) ---------- */
+
+  /** the searchable words of each dealership's published vehicles, rebuilt when one of them changes */
+  private readonly searchIndex = new Map<string, { stamp: string; at: number; rows: IndexRow[] }>();
+
+  private async indexOf(tenantId: string): Promise<IndexRow[]> {
+    const where = { tenantId, status: 'PUBLISHED' as const };
+    const a = await this.prisma.vehicle.aggregate({ where, _count: true, _max: { updatedAt: true } });
+    const stamp = `${a._count}:${a._max.updatedAt?.getTime() ?? 0}`;
+    const hit = this.searchIndex.get(tenantId);
+    if (hit && hit.stamp === stamp && Date.now() - hit.at < INDEX_MAX_AGE) return hit.rows;
+    const list = await this.prisma.vehicle.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true, year: true, make: true, model: true, trim: true, title: true, vehicleType: true, bodyStyle: true, condition: true, price: true,
+        stockNumber: true, vin: true, exteriorColor: true, engine: true, drivetrain: true, transmission: true, fuelType: true,
+      },
+    });
+    const rows = list.map((v) => ({ ...relatedFields(v), doc: searchDoc(v) }));
+    this.searchIndex.delete(tenantId);
+    this.searchIndex.set(tenantId, { stamp, at: Date.now(), rows });
+    if (this.searchIndex.size > INDEX_TENANTS) this.searchIndex.delete(this.searchIndex.keys().next().value!);
+    return rows;
+  }
+
+  /** one page of vehicles; with a search, the closest matches come first unless the visitor chose a sort order */
+  private async findVehicles(tenantId: string, where: Prisma.VehicleWhereInput, q: string | undefined, orderBy: Prisma.VehicleOrderByWithRelationInput[], byRelevance: boolean, page: number, limit: number, clampPage = false) {
+    const tokens = searchTokens(clean(q, 120));
+    const at = (total: number) => {
+      const pages = Math.max(1, Math.ceil(total / limit));
+      return { pages, page: clampPage ? Math.min(page, pages) : page };
+    };
+    if (!tokens.length) {
+      const total = await this.prisma.vehicle.count({ where });
+      const p = at(total);
+      return { items: await this.prisma.vehicle.findMany({ where, orderBy, skip: (p.page - 1) * limit, take: limit }), total, ...p };
+    }
+    const scores = new Map<string, number>();
+    for (const r of await this.indexOf(tenantId)) {
+      const s = searchScore(r.doc, tokens);
+      if (s) scores.set(r.id, s);
+    }
+    // the other filters and the order come from the database
+    const ids = scores.size ? (await this.prisma.vehicle.findMany({ where, orderBy, select: { id: true } })).map((v) => v.id).filter((id) => scores.has(id)) : [];
+    if (byRelevance) ids.sort((a, b) => scores.get(b)! - scores.get(a)!);
+    const p = at(ids.length);
+    const shown = ids.slice((p.page - 1) * limit, p.page * limit);
+    const byId = new Map((shown.length ? await this.prisma.vehicle.findMany({ where: { id: { in: shown }, tenantId } }) : []).map((v) => [v.id, v]));
+    return { items: shown.map((id) => byId.get(id)).filter((v): v is Vehicle => !!v), total: ids.length, ...p };
+  }
+
+  /** vehicles for sale that are closest to one vehicle (its id, imported id or web address), for the vehicle page's carousel */
+  private async related(t: Tenant, id: string, limit: number) {
+    const v = await this.prisma.vehicle.findFirst({
+      where: { tenantId: t.id, OR: [{ slug: id }, { id }, { legacyId: id }, { seo: { slug: id } }] },
+      select: { id: true, make: true, bodyStyle: true, vehicleType: true, year: true, price: true },
+    });
+    if (!v) return { vehicles: [], total: 0 };
+    const best = rankRelated(relatedFields(v), await this.indexOf(t.id), limit).map((x) => x.id);
+    const rows = await this.prisma.vehicle.findMany({ where: { id: { in: best }, tenantId: t.id, status: 'PUBLISHED' }, include: { seo: { select: { slug: true } } } });
+    const vehicles = best.map((x) => rows.find((r) => r.id === x)).filter((r): r is (typeof rows)[number] => !!r).map((r) => relatedCard(r, r.seo?.slug || ''));
+    return { vehicles, total: vehicles.length };
   }
 
   async vehicles(host: string, q: PublicVehicleQuery) {
@@ -132,12 +187,8 @@ export class PublicService {
       year_desc: [{ year: { sort: 'desc', nulls: 'last' } }],
       mileage_asc: [{ mileage: { sort: 'asc', nulls: 'last' } }],
     };
-    const where = this.vehicleWhere(t.id, q);
-    const [items, total] = await Promise.all([
-      this.prisma.vehicle.findMany({ where, orderBy: sorts[q.sort || 'newest'] ?? sorts.newest, skip: (page - 1) * pageSize, take: pageSize }),
-      this.prisma.vehicle.count({ where }),
-    ]);
-    return { items, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
+    const r = await this.findVehicles(t.id, this.vehicleWhere(t.id, q), q.q, sorts[q.sort || 'newest'] ?? sorts.newest, !q.sort || q.sort === 'newest', page, pageSize);
+    return { items: r.items, total: r.total, page, pageSize, pages: r.pages };
   }
 
   async vehicle(host: string, slug: string) {
@@ -259,7 +310,8 @@ export class PublicService {
    *   ?featured=1&limit=12                                              featured first, then the newest (≤ 12)
    *   ?facets=1                                                         makes, models, body styles, price range
    *   ?id=<vehicle id or slug>                                          one vehicle with all its photos (VDP)
- *   ?posts=1                                                          the blog posts (no vehicles)
+   *   ?related=<vehicle id or slug>&limit=8                             vehicles closest to that one (≤ 12, card fields only)
+   *   ?posts=1                                                          the blog posts (no vehicles)
    * Vehicles use the same field names as /inventory.json, plus `thumb` (a ~600 px card photo).
    */
   async storefrontFeed(host: string, q: StorefrontFeedQuery) {
@@ -272,6 +324,8 @@ export class PublicService {
       if (!v) throw new NotFoundException('This vehicle is no longer available');
       return { vehicle: feedVehicle(v, t.themeId), mediaMeta: await mediaMetaFor(this.prisma, t.id) };
     }
+
+    if (q.related) return this.related(t, clean(q.related, 200), clampInt(q.limit, 8, 1, 12));
 
     if (q.posts) {
       // blog list / article pages: the posts without the vehicles (newest first, at most 200)
@@ -321,7 +375,6 @@ export class PublicService {
       category: bodyCategory(q.body),
       make: q.make,
       model: q.model,
-      q: q.q,
       minPrice: q.minPrice,
       maxPrice: q.maxPrice,
       minYear: q.minYear,
@@ -350,11 +403,9 @@ export class PublicService {
     if (trans) (where.AND as Prisma.VehicleWhereInput[]).push({ transmission: { contains: trans, mode: 'insensitive' as const } });
     const cond = clean(q.cond, 30);
     if (cond) (where.AND as Prisma.VehicleWhereInput[]).push({ condition: { startsWith: cond, mode: 'insensitive' as const } });
-    const total = await this.prisma.vehicle.count({ where });
-    const pages = Math.max(1, Math.ceil(total / limit));
-    const cur = Math.min(page, pages);
-    const items = await this.prisma.vehicle.findMany({ where, orderBy: feedSort(q.sort), skip: (cur - 1) * limit, take: limit });
-    return { vehicles: items.map((v) => feedVehicle(v, t.themeId)), total, page: cur, pages, limit };
+    const sort = String(q.sort || '').toLowerCase();
+    const r = await this.findVehicles(t.id, where, q.q, feedSort(sort), !sort || sort === 'featured', page, limit, true);
+    return { vehicles: r.items.map((v) => feedVehicle(v, t.themeId)), total: r.total, page: r.page, pages: r.pages, limit };
   }
 
   /** URLs for sitemap.xml */
@@ -381,6 +432,21 @@ function leadFormFor(form: unknown, features: Record<string, boolean>): unknown 
 
 /* ---------------- storefront feed helpers ---------------- */
 
+type IndexRow = RelatedFields & { doc: SearchDoc };
+/** dealerships kept in the search index, and how long an unchanged one is trusted */
+const INDEX_TENANTS = 100;
+const INDEX_MAX_AGE = 5 * 60_000;
+
+function relatedFields(v: Pick<Vehicle, 'id' | 'make' | 'bodyStyle' | 'vehicleType' | 'year' | 'price'>): RelatedFields {
+  return { id: v.id, make: makeKey(v.make), kind: bodyKind(v.bodyStyle, v.vehicleType), year: v.year, price: v.price === null ? null : Number(v.price) };
+}
+
+/** a related vehicle: what its card shows, with the field names of feedVehicle. `path` = its web address after "/inventory/" */
+function relatedCard(v: Vehicle, path: string) {
+  const f = feedVehicle(v);
+  return { id: f.id, path, title: f.title, year: f.year, make: f.make, model: f.model, trim: f.trim, type: f.type, body: f.body, price: f.price, mileage: f.mileage, trans: f.trans, drivetrain: f.drivetrain, fuel: f.fuel, status: f.status, thumb: f.thumb };
+}
+
 export interface StorefrontFeedQuery {
   page?: string;
   limit?: string;
@@ -402,6 +468,7 @@ export interface StorefrontFeedQuery {
   trans?: string;
   cond?: string;
   id?: string;
+  related?: string;
 }
 
 /** at most this many makes / body styles in ?facets=1 (models: 4×) */

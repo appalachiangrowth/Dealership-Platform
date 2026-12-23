@@ -4,7 +4,7 @@ import { cleanInventoryPosts, hideCertified } from '@/lib/site-extras';
 export const dynamic = 'force-dynamic';
 
 /** query parameters of the paged storefront feed (passed to the backend's /public/feed) */
-const FEED_PARAMS = ['page', 'limit', 'make', 'model', 'body', 'minPrice', 'maxPrice', 'minYear', 'maxYear', 'maxMileage', 'fuel', 'drive', 'trans', 'cond', 'q', 'sort', 'featured', 'facets', 'posts', 'id'] as const;
+const FEED_PARAMS = ['page', 'limit', 'make', 'model', 'body', 'minPrice', 'maxPrice', 'minYear', 'maxYear', 'maxMileage', 'fuel', 'drive', 'trans', 'cond', 'q', 'sort', 'featured', 'facets', 'posts', 'id', 'related'] as const;
 
 /**
  * api/feed-public.php
@@ -13,6 +13,7 @@ const FEED_PARAMS = ['page', 'limit', 'make', 'model', 'body', 'minPrice', 'maxP
  *      ?featured=1&limit=12                                              featured / newest vehicles (≤ 12)
  *      ?facets=1                                                         makes, models, body styles, price range
  *      ?id=<vehicle id>                                                  one vehicle with all photos
+ *      ?related=<vehicle id or slug>&limit=8                             vehicles closest to that one (≤ 12, card fields)
  *      ?posts=1                                                          the blog posts (no vehicles)
  *  · Private CSV link for CarGurus, same address as before: ?type=csv&key=FEED_KEY (approved feed only)
  *  · ?type=xml: the inventory XML feed

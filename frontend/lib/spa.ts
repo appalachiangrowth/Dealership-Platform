@@ -11,6 +11,7 @@
  *   · an old address (/index.html#about-page, /#/inventory) is turned into the clean one when the page opens
  * Default clean addresses (when Platform Admin › SEO & URLs has none): / /inventory /about-us /contact /blog /financing.
  */
+import { adaptSearchJs } from './vehicle-search';
 import { rawTemplate, type Theme } from './engine';
 import type { SeoLinks } from './seo';
 import { FIN_TEXT, TRADE_TEXT, featureOfPage, themeFeatures, type Flags } from './features';
@@ -234,22 +235,25 @@ export function rewriteHashLinks(html: string, conf: SpaConf | null): string {
 
 /** The design's JavaScript, reading the virtual hash instead of the address bar. */
 export function virtualizeJs(code: string): string {
-  return code
+  return adaptSearchJs(code)
     .replace(/(?<![\w$.])(?:(?:window|document|self)\.)?location\.href\s*=\s*(["'`])(?:\.\/|\/)?(?:index\.html?)?#/g, 'PA_LOC.hash = $1#')
     .replace(/(?<![\w$.])(?:(?:window|document|self)\.)?location\.hash\b/g, 'PA_LOC.hash')
     .replace(/\[href([\^$*~|]?)=(\\?["'])(#[^"'\]\\]*)\2\]/g, ':is([href$1=$2$3$2],[data-pa-href$1=$2$3$2])')
     .replace(/([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.getAttribute\(\s*(["'])href\2\s*\)/g, 'PA_HREF($1)');
 }
 
+/** part of the scripts' address: raise it when virtualizeJs changes, so browsers drop the copy they keep for a year */
+const ADAPT_VERSION = 2;
+
 /** inline design scripts → virtualized; design script files → served through /pa-spa/ (virtualized there) */
 export function virtualizeHtml(html: string): string {
   return html
     .replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (m, attrs: string, body: string) => {
       if (/\bsrc\s*=/i.test(attrs) || /\bdata-pa\b/i.test(attrs)) return m;
-      if (/\btype\s*=/i.test(attrs) && !/\btype\s*=\s*["']?(?:text\/javascript|module|application\/javascript)\b/i.test(attrs)) return m;
+      if (/\btype\s*=/i.test(attrs) && !/\btype\s*=\s*["']?(?:text\/javascript|module|application\/javascript|text\/x-vf-live)\b/i.test(attrs)) return m; // x-vf-live: VroomFox runs these itself once its vehicles are loaded
       return `<script${attrs}>${virtualizeJs(body)}</script>`;
     })
-    .replace(/(<script\b[^>]*\bsrc=)(["'])(?:\.\/|\/)?(themes\/[a-z0-9][a-z0-9-]*\/\d+\.\d+\.\d+\/assets\/[^"'?#]+\.js)([^"']*)\2/gi, '$1$2/pa-spa/$3$4$2');
+    .replace(/(<script\b[^>]*\bsrc=)(["'])(?:\.\/|\/)?(themes\/[a-z0-9][a-z0-9-]*\/\d+\.\d+\.\d+\/assets\/[^"'?#]+\.js)([^"']*)\2/gi, (_m, a: string, q: string, file: string, rest: string) => `${a}${q}/pa-spa/${file}${rest}${rest.includes('?') ? '&' : '?'}js=${ADAPT_VERSION}${q}`);
 }
 
 const js = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');

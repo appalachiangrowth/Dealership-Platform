@@ -237,10 +237,14 @@ model Tenant {
   notes       String         @default("")
   /// Facebook listing text style, set by the platform owner: auto_rotate | template_1 … template_10 (fb-copy.ts)
   fbCopyTemplate String       @default("auto_rotate")
-  /// background music of new walkaround videos (Platform Admin): default = the global default track | custom | none
+  /// background music of new walkaround videos (Platform Admin): default = the global default track | custom | shuffle | none
   walkaroundMusicMode    String  @default("default")
   /// the track of mode "custom"
   walkaroundMusicTrackId String?
+  /// mode "shuffle": the track ids that take turns, what is left of the present round, and the last one used
+  walkaroundMusicPool    String[] @default([])
+  walkaroundMusicQueue   String[] @default([])
+  walkaroundMusicLastId  String   @default("")
   /// set-up checklist flags (old data/onboarding.json)
   onboarding  Json           @default("{}")
   /// optional custom lead form definition (old inventory.json → leadForm)
