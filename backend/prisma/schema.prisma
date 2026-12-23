@@ -1191,6 +1191,8 @@ model SeoVehicle {
   slugLocked      Boolean  @default(false)
   metaTitle       String   @default("")
   metaDescription String   @default("")
+  /// Vehicle Schema (JSON-LD): JSON object merged over the automatic schema; "" = fully automatic (seo/vehicle-schema.ts)
+  schemaOverride  String   @default("")
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 

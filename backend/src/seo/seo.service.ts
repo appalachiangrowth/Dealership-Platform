@@ -8,7 +8,9 @@ import { AuditService } from '../audit/audit.service.js';
 import { SeoRedirectsService } from './seo-redirects.service.js';
 import { clean, primarySitesDomain } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
-import type { Prisma, SeoPage, Tenant } from '../generated/prisma/client.js';
+import type { Prisma, SeoPage, Tenant, Vehicle } from '../generated/prisma/client.js';
+import { feedVehicle } from '../public/public.service.js';
+import { autoVehicleSchema, checkSchema, cleanOverride, mergeSchema, readOverride, type SchemaDealer, type SchemaStatus } from './vehicle-schema.js';
 import {
   CUSTOM_PREFIX,
   DEFAULT_INVENTORY_BASE,
@@ -57,7 +59,8 @@ export type ResolveResult =
   /** a URL Redirects rule with type 410: the address was removed for good */
   | { type: 'gone'; links: SeoLinks }
   | { type: 'page'; page: { key: string; path: string; meta: SeoMeta }; links: SeoLinks }
-  | { type: 'vehicle'; vehicle: { id: string; publicId: string; slug: string; path: string; meta: SeoMeta }; links: SeoLinks }
+  /** data = the vehicle as in the storefront feed: the website writes it into the page's HTML */
+  | { type: 'vehicle'; vehicle: { id: string; publicId: string; slug: string; path: string; meta: SeoMeta; data: ReturnType<typeof feedVehicle> }; links: SeoLinks }
   | { type: 'none'; links: SeoLinks };
 
 interface TenantCfg {
@@ -68,6 +71,10 @@ interface TenantCfg {
   titleTpl: string;
   descTpl: string;
   dealer: { name: string; city: string; state: string };
+  /** Business details for the Vehicle Schema's seller, and the website address set there ("" = none) */
+  seller: SchemaDealer;
+  siteUrl: string;
+  themeId: string;
   rows: Map<string, SeoPage>;
   /** the design has its own inventory page (single-page designs show inventory inside the home page) */
   inventoryPage: boolean;
@@ -165,7 +172,7 @@ export class SeoService {
     const [settings, rows, ts, t] = await Promise.all([
       this.prisma.seoSettings.findUnique({ where: { tenantId } }),
       this.prisma.seoPage.findMany({ where: { tenantId } }),
-      this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { name: true, city: true, state: true } }),
+      this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { name: true, city: true, state: true, street: true, zip: true, country: true, phone: true, logo: true, siteUrl: true } }),
       this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true, themeId: true, channel: true, themePin: true } }),
     ]);
     let inventoryPage = true;
@@ -189,6 +196,18 @@ export class SeoService {
       titleTpl: settings?.vehicleTitleTemplate || DEFAULT_VEHICLE_TITLE,
       descTpl: settings?.vehicleDescriptionTemplate || DEFAULT_VEHICLE_DESCRIPTION,
       dealer: { name: ts?.name || t?.name || '', city: ts?.city || '', state: ts?.state || '' },
+      seller: {
+        name: ts?.name || t?.name || '',
+        phone: ts?.phone || '',
+        street: ts?.street || '',
+        city: ts?.city || '',
+        state: ts?.state || '',
+        zip: ts?.zip || '',
+        country: ts?.country || '',
+        logo: ts?.logo || '',
+      },
+      siteUrl: (ts?.siteUrl || '').trim().replace(/\/+$/, ''),
+      themeId: t?.themeId || '',
       rows: map,
       inventoryPage,
       pathToKey,
@@ -242,6 +261,14 @@ export class SeoService {
     const title = sv?.metaTitle || v.metaTitle || fillTemplate(cfg.titleTpl, vars);
     const description = sv?.metaDescription || v.metaDescription || fillTemplate(cfg.descTpl, vars);
     return { title, description, ogTitle: title, ogDescription: description, ogImage: v.images[0] || '', canonicalUrl: '', keywords: '', schemaMarkup: '' };
+  }
+
+  /** the Vehicle Schema of one vehicle: automatic, with its override on top */
+  private vehicleSchema(cfg: TenantCfg, v: Vehicle, slug: string, override: string, description: string, site: string) {
+    const auto = autoVehicleSchema(feedVehicle(v), cfg.seller, site, `${site}/${cfg.base}/${slug}`, v.status === 'SOLD', description);
+    const patch = readOverride(override);
+    const final = mergeSchema(auto, patch);
+    return { auto, final, overridden: Object.keys(patch).length > 0, ...checkSchema(final, auto, v.vin.trim()) };
   }
 
   /* ───────────────────────── vehicle slugs ───────────────────────── */
@@ -671,6 +698,86 @@ export class SeoService {
     return { ok: true, slug: row?.slug, slugLocked: row?.slugLocked, path: row ? `/${cfg.base}/${row.slug}` : '' };
   }
 
+  /* ───────────────────────── Vehicle Schema (Platform Admin) ───────────────────────── */
+
+  /** ?q=&status=available|sold|draft&schema=valid|attention|overridden&page=&pageSize= */
+  async schemaList(tenantId: string, q: { q?: string; status?: string; schema?: string; page?: string; pageSize?: string }) {
+    const t = await this.tenantOr404(tenantId);
+    await this.ensureVehicleSlugs(t.id).catch((e) => this.log.warn(`slugs: ${(e as Error).message}`));
+    const cfg = await this.cfg(t.id, true);
+    const site = this.siteBaseOf(t, cfg.siteUrl).url;
+    const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
+    const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '25', 10) || 25));
+    const where: Prisma.VehicleWhereInput = { tenantId: t.id };
+    const status = { available: 'PUBLISHED', sold: 'SOLD', draft: 'DRAFT' }[String(q.status || '')] as Vehicle['status'] | undefined;
+    if (status) where.status = status;
+    // every word must match somewhere: "2009 tacoma", a VIN, a stock number or a pasted address
+    const words = clean(q.q, 200).replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '').split(/[\s/]+/).filter((w) => w && w.toLowerCase() !== cfg.base).slice(0, 8);
+    where.AND = words.map((w) => {
+      const has = { contains: w, mode: 'insensitive' as const };
+      const n = Number(w);
+      return { OR: [{ make: has }, { model: has }, { trim: has }, { title: has }, { vin: has }, { stockNumber: has }, { seo: { is: { slug: { contains: w.toLowerCase() } } } }, ...(Number.isInteger(n) && n > 1900 && n < 2100 ? [{ year: n }] : [])] };
+    });
+    const rows = await this.prisma.vehicle.findMany({ where, include: { seo: true }, orderBy: [{ status: 'asc' }, { createdAt: 'desc' }], take: 5000 });
+    const all = rows.map((v) => {
+      const r = this.vehicleSchema(cfg, v, v.seo?.slug || v.slug, v.seo?.schemaOverride || '', this.vehicleMeta(cfg, v, v.seo).description, site);
+      return {
+        id: v.id,
+        name: String(r.auto.name || 'Vehicle'),
+        status: v.status,
+        vin: v.vin,
+        stockNumber: v.stockNumber,
+        image: v.images[0] || '',
+        path: v.seo ? `/${cfg.base}/${v.seo.slug}` : '',
+        schema: r.status as SchemaStatus,
+        overridden: r.overridden,
+        issues: r.checks.filter((c) => c.level !== 'ok').map((c) => ({ label: c.label, level: c.level })),
+      };
+    });
+    const counts = { all: all.length, valid: 0, attention: 0, overridden: 0 };
+    for (const x of all) {
+      if (x.schema === 'valid') counts.valid++;
+      else counts.attention++;
+      if (x.overridden) counts.overridden++;
+    }
+    const f = String(q.schema || '');
+    const list = all.filter((x) => (f === 'valid' ? x.schema === 'valid' : f === 'attention' ? x.schema !== 'valid' : f === 'overridden' ? x.overridden : true));
+    return { items: list.slice((page - 1) * pageSize, page * pageSize), total: list.length, page, pageSize, counts };
+  }
+
+  /** one vehicle's schema; `draft` = an override that is only tried out, not saved */
+  async schemaOne(tenantId: string, vehicleId: string, draft?: unknown) {
+    const t = await this.tenantOr404(tenantId);
+    const v = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, tenantId: t.id }, include: { seo: true } });
+    if (!v) throw new NotFoundException('Vehicle not found for this dealership');
+    const cfg = await this.cfg(t.id, true);
+    const override = draft === undefined ? v.seo?.schemaOverride || '' : cleanOverride(draft);
+    const r = this.vehicleSchema(cfg, v, v.seo?.slug || v.slug, override, this.vehicleMeta(cfg, v, v.seo).description, this.siteBaseOf(t, cfg.siteUrl).url);
+    return {
+      id: v.id,
+      name: String(r.auto.name || 'Vehicle'),
+      status: v.status,
+      path: v.seo ? `/${cfg.base}/${v.seo.slug}` : '',
+      schema: r.status,
+      checks: r.checks,
+      json: JSON.stringify(r.final, null, 2),
+      override,
+      overridden: r.overridden,
+    };
+  }
+
+  /** { override: "" | JSON text } — "" = automatic again */
+  async saveSchema(tenantId: string, vehicleId: string, b: Record<string, unknown>, u: AuthUser) {
+    const t = await this.tenantOr404(tenantId);
+    const override = cleanOverride(b?.override);
+    const v = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, tenantId: t.id }, select: { id: true, seo: { select: { vehicleId: true } } } });
+    if (!v) throw new NotFoundException('Vehicle not found for this dealership');
+    if (!v.seo) await this.ensureVehicleSlugs(t.id);
+    await this.prisma.seoVehicle.update({ where: { vehicleId: v.id }, data: { schemaOverride: override } });
+    await this.audit.record('seo.vehicle-schema', { tenantId: t.id, actor: u.login, detail: { vehicleId: v.id, fields: Object.keys(readOverride(override)) } });
+    return this.schemaOne(t.id, v.id);
+  }
+
   /* ───────────────────────── public website ───────────────────────── */
 
   /** current address of a redirect target (null = it no longer exists) */
@@ -696,8 +803,13 @@ export class SeoService {
     });
   }
 
+  /** a sold vehicle's address moves to the inventory for good (301); a draft may be published again (302) */
+  private notForSale(cfg: TenantCfg, status: string, links: SeoLinks): ResolveResult {
+    return { type: 'redirect', to: this.inventoryUrl(cfg), status: status === 'SOLD' ? 301 : 302, links };
+  }
+
   private async vehicleRedirect(cfg: TenantCfg, v: { id: string; status: string; seo: { slug: string } | null }, links: SeoLinks): Promise<ResolveResult> {
-    if (v.status !== 'PUBLISHED') return { type: 'redirect', to: this.inventoryUrl(cfg), status: 302, links };
+    if (v.status !== 'PUBLISHED') return this.notForSale(cfg, v.status, links);
     let slug = v.seo?.slug;
     if (!slug) {
       await this.ensureVehicleSlugs(cfg.tenantId);
@@ -709,9 +821,10 @@ export class SeoService {
   /**
    * What the website should do with an address: show a page (with its title / description), show a vehicle,
    * redirect, or nothing special (design's own handling). `id` = the ?id= of vehicle.html links, `search` = the
-   * address's whole query (URL Redirects rules can match on it).
+   * address's whole query (URL Redirects rules can match on it), `origin` = the website's own address, used in the
+   * Vehicle Schema when Business details has no website address.
    */
-  async resolve(tenantId: string, rawPath: string, id?: string, search?: string): Promise<ResolveResult> {
+  async resolve(tenantId: string, rawPath: string, id?: string, search?: string, origin?: string): Promise<ResolveResult> {
     void this.ensureThrottled(tenantId);
     const cfg = await this.cfg(tenantId);
     const links = this.links(cfg);
@@ -749,13 +862,17 @@ export class SeoService {
       const [a, b] = parts;
       const bases = new Set([cfg.base, ...cfg.previousBases, ...LEGACY_BASES]);
       if (bases.has(a)) {
-        const sv = await this.prisma.seoVehicle.findUnique({ where: { tenantId_slug: { tenantId, slug: b } }, select: { slug: true, vehicleId: true, metaTitle: true, metaDescription: true } });
+        const sv = await this.prisma.seoVehicle.findUnique({ where: { tenantId_slug: { tenantId, slug: b } }, select: { slug: true, vehicleId: true, metaTitle: true, metaDescription: true, schemaOverride: true } });
         if (sv) {
-          const v = await this.prisma.vehicle.findUnique({ where: { id: sv.vehicleId }, select: VEHICLE_SELECT });
-          if (!v || v.status !== 'PUBLISHED') return { type: 'redirect', to: this.inventoryUrl(cfg), status: 302, links };
+          const v = await this.prisma.vehicle.findUnique({ where: { id: sv.vehicleId } });
+          if (!v || v.status !== 'PUBLISHED') return this.notForSale(cfg, v?.status || 'SOLD', links);
           if (a !== cfg.base) return { type: 'redirect', to: `/${cfg.base}/${sv.slug}`, status: 301, links };
           const path = `${cfg.base}/${sv.slug}`;
-          return { type: 'vehicle', vehicle: { id: v.id, publicId: v.legacyId || v.id, slug: sv.slug, path, meta: this.vehicleMeta(cfg, v, sv) }, links };
+          const meta = this.vehicleMeta(cfg, v, sv);
+          const site = cfg.siteUrl || (/^https?:\/\/[a-z0-9.-]+$/i.test(origin || '') ? origin! : '');
+          // without the website's address there would be no valid links in it
+          if (site) meta.schemaMarkup = JSON.stringify(this.vehicleSchema(cfg, v, sv.slug, sv.schemaOverride, meta.description, site).final);
+          return { type: 'vehicle', vehicle: { id: v.id, publicId: v.legacyId || v.id, slug: sv.slug, path, meta, data: feedVehicle(v, cfg.themeId) }, links };
         }
         const old = await this.prisma.seoRedirect.findUnique({ where: { tenantId_fromPath: { tenantId, fromPath: `@v/${b}` } } });
         if (old) {

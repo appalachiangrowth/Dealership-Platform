@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine, LifeBuoy } from 'lucide-react';
+import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine, LifeBuoy, Upload } from 'lucide-react';
 import { SupportMessages } from '@/components/SupportMessages';
 import { api, auth, siteUrl, DEALER_PORTAL_URL } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useSession } from '@/lib/session';
+import { canOpen } from '@/lib/platform-access';
 import { useToast } from '@/components/toast';
 import { Badge, Button, Card, ErrorBox, Field, Input, LinkButton, Loading, Modal, PageHeader, Select, Stat, StatusBadge, Table, Tabs, Td, Toggle } from '@/components/ui';
 import { ago, dateTime } from '@/lib/format';
@@ -367,9 +368,11 @@ export default function DealerInspector() {
 }
 
 
+/** the backend's limit (walkaround-music.service.ts) */
+const MUSIC_MAX_MB = 50;
 type MusicInfo = { mode: 'default' | 'custom' | 'none'; trackId: string; tracks: { id: string; name: string; seconds: number; isDefault: boolean }[] };
 
-/** The background music of this dealership's walkaround videos. The tracks are managed under Walkaround music. */
+/** The background music of this dealership's walkaround videos. An uploaded track joins the shared library (Walkaround music). */
 function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos: boolean }) {
   const toast = useToast();
   const path = `/platform/tenants/${tenantId}/walkaround-music`;
@@ -377,6 +380,14 @@ function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos:
   // "default" | "none" | "track:<id>"
   const [picked, setPicked] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // the library belongs to every dealership: only logins that may open it can add to it
+  const { me } = useSession();
+  const canUpload = canOpen(me?.user, '/platform/walkaround-music');
+  const input = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [name, setName] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [failed, setFailed] = useState('');
   const current = !data ? '' : data.mode === 'custom' ? `track:${data.trackId}` : data.mode;
   const value = picked ?? current;
   const standard = data?.tracks.find((x) => x.isDefault);
@@ -392,6 +403,43 @@ function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos:
       toast.error((e as Error).message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const pick = (f?: File) => {
+    if (input.current) input.current.value = '';
+    if (!f) return;
+    if (f.size > MUSIC_MAX_MB * 1024 * 1024) return toast.error(`This file is too big (at most ${MUSIC_MAX_MB} MB).`);
+    setFailed('');
+    setFile(f);
+    setName(f.name.replace(/\.[^.]+$/, '').replace(/[_\s]+/g, ' ').slice(0, 100));
+  };
+
+  /** adds the track to the library, then uses it for this dealership */
+  const upload = async () => {
+    if (!file || !data) return;
+    setUploading(true);
+    setFailed('');
+    try {
+      const form = new FormData();
+      form.append('name', name);
+      form.append('file', file);
+      const known = new Set(data.tracks.map((x) => x.id));
+      const lib = await api<{ tracks: { id: string; createdAt: string }[] }>('/platform/walkaround-music', { form });
+      const added = lib.tracks.filter((x) => !known.has(x.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+      setFile(null);
+      try {
+        setData(await api<MusicInfo>(path, { method: 'PUT', body: { mode: 'custom', trackId: added.id } }));
+        setPicked(null);
+        toast.ok('Track added. New walkaround videos of this dealership use it.');
+      } catch {
+        reload();
+        toast.error('The track was added, but not set for this dealership. Choose it in the list and press Save.');
+      }
+    } catch (e) {
+      setFailed((e as Error).message);
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -425,9 +473,43 @@ function WalkaroundMusic({ tenantId, hasVideos }: { tenantId: string; hasVideos:
               )}
             </Select>
           </Field>
+          {canUpload && (
+            <div className="flex flex-wrap items-center gap-3">
+              <input ref={input} type="file" accept=".mp3,.m4a,.wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav" aria-label="Music file" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
+              <Button size="sm" variant="secondary" disabled={saving || uploading} onClick={() => input.current?.click()}>
+                <Upload className="h-3.5 w-3.5" /> Upload music
+              </Button>
+              <span className="text-xs text-slate-500">MP3, M4A or WAV, up to {MUSIC_MAX_MB} MB</span>
+            </div>
+          )}
           {!hasVideos && <p className="text-xs text-slate-500">Walkaround videos are available with the Apex Drift theme only. This dealership uses another theme.</p>}
         </div>
       )}
+      <Modal
+        open={!!file}
+        onClose={() => !uploading && setFile(null)}
+        title="Upload music"
+        footer={
+          <>
+            <Button variant="secondary" disabled={uploading} onClick={() => setFile(null)}>
+              Cancel
+            </Button>
+            <Button loading={uploading} disabled={!name.trim()} onClick={upload}>
+              Upload and use
+            </Button>
+          </>
+        }
+      >
+        <Field label="Track name" hint={file ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB` : ''}>
+          <Input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <p className="mt-3 text-xs text-slate-500">This dealership uses the track right away. It is also added to the Walkaround music library, so other dealerships can use it. Only upload music you are allowed to use on dealer websites.</p>
+        {failed && (
+          <p role="alert" className="mt-3 text-sm text-red-600">
+            {failed}
+          </p>
+        )}
+      </Modal>
     </Card>
   );
 }

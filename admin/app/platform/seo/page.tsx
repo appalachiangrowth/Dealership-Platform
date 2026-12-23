@@ -1,9 +1,10 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Car, ExternalLink, FileText, Globe, Image as ImageIcon, Link2, Lock, RefreshCw, Search, Undo2, Wand2 } from 'lucide-react';
+import { ArrowRight, Braces, Car, ExternalLink, FileText, Globe, Image as ImageIcon, Link2, Lock, RefreshCw, Search, Undo2, Wand2 } from 'lucide-react';
 import { UrlRedirects } from '@/components/UrlRedirects';
 import { MediaLibrary } from '@/components/MediaLibrary';
+import { VehicleSchema } from '@/components/VehicleSchema';
 import { api, mediaUrl, siteUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { money, num } from '@/lib/format';
@@ -218,7 +219,7 @@ export default function SeoManager() {
   const toast = useToast();
   const tenants = useApi<Tenant[]>('/platform/tenants');
   const [selected, setSelected] = useState('');
-  const [tab, setTab] = useState<'pages' | 'vehicles' | 'redirects' | 'images'>('pages');
+  const [tab, setTab] = useState<'pages' | 'vehicles' | 'redirects' | 'images' | 'schema'>('pages');
   const [vq, setVq] = useState('');
   const [vqLive, setVqLive] = useState('');
   const [vpage, setVpage] = useState(1);
@@ -227,7 +228,7 @@ export default function SeoManager() {
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     if (q.get('dealer')) setSelected(q.get('dealer')!);
-    if (q.get('tab') === 'vehicles' || q.get('tab') === 'redirects' || q.get('tab') === 'images') setTab(q.get('tab') as 'vehicles' | 'redirects' | 'images');
+    if (['vehicles', 'redirects', 'images', 'schema'].includes(q.get('tab') || '')) setTab(q.get('tab') as 'vehicles' | 'redirects' | 'images' | 'schema');
   }, []);
   useEffect(() => {
     if (!selected && tenants.data?.length) setSelected(tenants.data[0].id);
@@ -312,14 +313,16 @@ export default function SeoManager() {
           { id: 'vehicles', label: <span className="inline-flex items-center gap-1.5"><Car className="h-4 w-4" /> Vehicle URLs & Meta</span> },
           { id: 'redirects', label: <span className="inline-flex items-center gap-1.5"><Link2 className="h-4 w-4" /> URL Redirects</span> },
           { id: 'images', label: <span className="inline-flex items-center gap-1.5"><ImageIcon className="h-4 w-4" /> Images</span> },
+          { id: 'schema', label: <span className="inline-flex items-center gap-1.5"><Braces className="h-4 w-4" /> Vehicle Schema</span> },
         ]}
         value={tab}
-        onChange={(v) => setTab(v === 'vehicles' || v === 'redirects' || v === 'images' ? v : 'pages')}
+        onChange={(v) => setTab(v === 'vehicles' || v === 'redirects' || v === 'images' || v === 'schema' ? v : 'pages')}
       />
 
-      {tab !== 'redirects' && tab !== 'images' && seo.error && <ErrorBox error={seo.error} retry={seo.reload} />}
-      {tab !== 'redirects' && tab !== 'images' && !data && !seo.error && <Loading />}
+      {tab !== 'redirects' && tab !== 'images' && tab !== 'schema' && seo.error && <ErrorBox error={seo.error} retry={seo.reload} />}
+      {tab !== 'redirects' && tab !== 'images' && tab !== 'schema' && !data && !seo.error && <Loading />}
       {tab === 'images' && selected && <MediaLibrary key={selected} dealerId={selected} dealerName={data?.dealer.name || tenant?.name || ''} siteBase={domainUrl} />}
+      {tab === 'schema' && selected && <VehicleSchema key={selected} dealerId={selected} domainUrl={domainUrl} view={view} />}
       {tab === 'redirects' && selected && (
         <UrlRedirects key={selected} dealerId={selected} dealerName={data?.dealer.name || tenant?.name || ''} view={view} />
       )}

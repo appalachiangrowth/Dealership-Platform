@@ -36,7 +36,7 @@ export type SeoResolve =
   /** a URL Redirects rule of type 410: the address was removed for good */
   | { type: 'gone'; links: SeoLinks }
   | { type: 'page'; page: { key: string; path: string; meta: SeoMeta }; links: SeoLinks }
-  | { type: 'vehicle'; vehicle: { id: string; publicId: string; slug: string; path: string; meta: SeoMeta }; links: SeoLinks }
+  | { type: 'vehicle'; vehicle: { id: string; publicId: string; slug: string; path: string; meta: SeoMeta; /** the vehicle in the feed format (missing from an older API) */ data?: Record<string, unknown> }; links: SeoLinks }
   | { type: 'none'; links: SeoLinks };
 
 /** Previews from the portals render exactly as before (no redirects, no rewriting). */
@@ -44,12 +44,16 @@ export function seoSkipped(url: URL): boolean {
   return ['pa_live', 'pa_theme_preview', 'pa_page_preview', 'theme'].some((k) => url.searchParams.has(k));
 }
 
-/** `search` = the address's whole query ("?dealer=1&id=2"): URL Redirects rules can match on it */
-export async function resolveSeo(host: string, path: string, id?: string, search?: string): Promise<SeoResolve | null> {
+/**
+ * `search` = the address's whole query ("?dealer=1&id=2"): URL Redirects rules can match on it; `origin` = this website's
+ * address, for the links in the Vehicle Schema
+ */
+export async function resolveSeo(host: string, path: string, id?: string, search?: string, origin?: string): Promise<SeoResolve | null> {
   try {
     const query: Record<string, string> = { path };
     if (id) query.id = id;
     if (search && search !== '?') query.search = search.slice(0, 2000);
+    if (origin) query.origin = origin;
     const res = await backend('/public/seo/resolve', host, { query, signal: AbortSignal.timeout(4000) });
     if (!res.ok) return null;
     const data = (await res.json()) as SeoResolve;

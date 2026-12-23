@@ -49,6 +49,32 @@ export class SeoAdminController {
     return this.seo.patchVehicle(dealerId, vehicleId, b, u);
   }
 
+  /* ---------------- Vehicle Schema (JSON-LD) ---------------- */
+
+  /** ?q=&status=available|sold|draft&schema=valid|attention|overridden&page=&pageSize= */
+  @Get(':dealerId/vehicle-schema')
+  schemaList(@Param('dealerId') dealerId: string, @Query() q: { q?: string; status?: string; schema?: string; page?: string; pageSize?: string }) {
+    return this.seo.schemaList(dealerId, q);
+  }
+
+  /** the exact JSON-LD of one vehicle, and which fields are filled in */
+  @Get(':dealerId/vehicle-schema/:vehicleId')
+  schemaOne(@Param('dealerId') dealerId: string, @Param('vehicleId') vehicleId: string) {
+    return this.seo.schemaOne(dealerId, vehicleId);
+  }
+
+  /** { override } — the same answer with this override, nothing is saved */
+  @Post(':dealerId/vehicle-schema/:vehicleId/preview')
+  schemaPreview(@Param('dealerId') dealerId: string, @Param('vehicleId') vehicleId: string, @Body() b: { override?: string }) {
+    return this.seo.schemaOne(dealerId, vehicleId, b?.override ?? '');
+  }
+
+  /** { override: JSON text } — "" = automatic again */
+  @Put(':dealerId/vehicle-schema/:vehicleId')
+  schemaSave(@Param('dealerId') dealerId: string, @Param('vehicleId') vehicleId: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
+    return this.seo.saveSchema(dealerId, vehicleId, b, u);
+  }
+
   /* ---------------- URL Redirects (301 / 302 / 307 / 410) ---------------- */
 
   /** ?q=&type=301|302|307|410&status=active|inactive&page=&pageSize= */
@@ -109,9 +135,9 @@ export class SeoPublicController {
    * → page | vehicle | redirect | gone | none, plus the link map
    */
   @Get('resolve')
-  async resolve(@Query('host') host: string, @Headers('x-site-host') h: string, @Query('path') path: string, @Query('id') id?: string, @Query('search') search?: string) {
+  async resolve(@Query('host') host: string, @Headers('x-site-host') h: string, @Query('path') path: string, @Query('id') id?: string, @Query('search') search?: string, @Query('origin') origin?: string) {
     const t = await this.pub.tenantFor(host || h || '');
-    return this.seo.resolve(t.id, path || '', id, typeof search === 'string' ? search.slice(0, 2000) : undefined);
+    return this.seo.resolve(t.id, path || '', id, typeof search === 'string' ? search.slice(0, 2000) : undefined, typeof origin === 'string' ? origin : undefined);
   }
 
   /** link map + every clean address (website link rewriting, sitemap.xml) */

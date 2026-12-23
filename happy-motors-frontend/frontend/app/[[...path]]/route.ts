@@ -22,6 +22,7 @@ import { applyFavicon, applyMediaMeta, cleanInventoryPosts, faviconResponse, hid
 import { activityTrackerScript } from '@/lib/activity-tracker';
 import { injectLeadPhotos } from '@/lib/lead-photos';
 import { injectStorefrontUx } from '@/lib/storefront-ux';
+import { ssrArticle, ssrVehicle, type SsrPost, type SsrSite } from '@/lib/vdp-ssr';
 import { FIXED_TENANT } from '@/lib/backend';
 import { existsSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
@@ -422,12 +423,17 @@ async function removedPage(req: Request, host: string, links: SeoLinks) {
 }
 
 /** a design page rendered for a clean address */
-async function themeResponse(req: Request, host: string, ctx: ThemeContext, theme: Theme, template: string, o: SeoOpts) {
+async function themeResponse(req: Request, host: string, ctx: ThemeContext, theme: Theme, template: string, o: SeoOpts, fill?: (html: string, site: SsrSite) => string) {
   const origin = originOf(req);
   const t = siteTokens(ctx.settings, origin);
   const html = applyMediaMeta(applyFavicon(injectNav(renderPage(ctx, theme, template, origin, false, false), theme, navItems(ctx), '', t, chromeOf(ctx)), ctx.settings?.faviconUrl), ctx.mediaMeta);
   // rich text blog articles: shown formatted in place of the design's plain paragraphs (lib/site-extras.ts)
-  const out = injectHead(await finishHtml(html, ctx, theme, host, origin, { ...o, template }), richPostRuntime());
+  let out = injectHead(await finishHtml(html, ctx, theme, host, origin, { ...o, template }), richPostRuntime());
+  // the vehicle / article itself in the server's HTML, for search engines and a faster first view (lib/vdp-ssr.ts)
+  if (fill) {
+    const pages = cleanLinks(theme, o.seo?.links).pages;
+    out = fill(out, { name: t.name, phone: t.phone, tel: t.tel, inventory: pages['inventory.html'] || '/#/inventory', blog: pages['blog.html'] || '/blog' });
+  }
   return new Response(out, { headers: securityHeaders({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }) });
 }
 
@@ -492,6 +498,12 @@ async function vehiclePage(req: Request, host: string, seo: Extract<SeoResolve, 
   const theme = loadTheme(ctx.theme.id, ctx.theme.version);
   const own = (theme.manifest.pages || []).find((p) => p.id === 'vehicle' || p.template === 'vehicle.html');
   const { publicId, path, meta } = seo.vehicle;
+  let data = seo.vehicle.data;
+  if (!data) {
+    // an API from before the vehicle was part of the answer
+    const res = await backend('/public/feed', host, { query: { id: publicId }, signal: AbortSignal.timeout(4000) }).catch(() => null);
+    if (res?.ok) data = ((await res.json().catch(() => ({}))) as { vehicle?: Record<string, unknown> }).vehicle;
+  }
   return themeResponse(req, host, ctx, theme, own ? own.template : 'index.html', {
     seo,
     meta,
@@ -500,7 +512,7 @@ async function vehiclePage(req: Request, host: string, seo: Extract<SeoResolve, 
     // single-page designs open their vehicle view (virtual hash, lib/spa.ts)
     init: own ? undefined : { v: publicId },
     track: { vehicleId: seo.vehicle.id },
-  });
+  }, data ? (html, site) => ssrVehicle(html, data, site) : undefined);
 }
 
 /** the blog list's address (/blog, or the one set in SEO & URLs) */
@@ -514,7 +526,7 @@ async function blogListPath(host: string, seo: SeoResolve | null): Promise<strin
   return '/blog';
 }
 
-type PublicPost = { slug: string; title: string; excerpt?: string | null; coverImage?: string | null; metaTitle?: string | null; metaDescription?: string | null };
+type PublicPost = SsrPost & { slug: string; metaTitle?: string | null; metaDescription?: string | null };
 
 /**
  * A blog article at its clean address /blog/<slug>: the design's article page (blog-post.html) with the article's
@@ -542,7 +554,7 @@ async function blogPostPage(req: Request, url: URL, host: string, slug: string, 
     ogImage: post.coverImage ? absUrl(post.coverImage, site) : '',
     canonicalUrl: site + blogPostPath(post.slug),
   };
-  return themeResponse(req, host, ctx, theme, own.template, { seo, meta, path, postId: post.slug });
+  return themeResponse(req, host, ctx, theme, own.template, { seo, meta, path, postId: post.slug }, (html, s) => ssrArticle(html, post, s));
 }
 
 /** a custom page: published copy, or the draft with ?pa_page_preview=<token> from Platform Admin */
@@ -640,7 +652,7 @@ async function page(req: Request, { params }: Ctx) {
     if (error) return siteErrorPage(error);
     const t = siteTokens(ctx.settings, originOf(req));
     if (r === 'robots.txt') {
-      return new Response(`User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /api/\nSitemap: ${t.site_url}/sitemap.xml\n`, {
+      return new Response(`User-agent: *\nAllow: /\nAllow: /api/feed-public.php\nDisallow: /admin/\nDisallow: /api/\nSitemap: ${t.site_url}/sitemap.xml\n`, {
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       });
     }
@@ -687,7 +699,13 @@ async function page(req: Request, { params }: Ctx) {
 
   /* ---------------- SEO & URLs: clean addresses, 301s for old ones, titles / descriptions ---------------- */
   // path + whole query: URL Redirects rules (Platform Admin › SEO & URLs) can match "/brochure?dealer=1&id=2"
-  const seo = seoSkipped(url) ? null : await resolveSeo(host, rawPath, r === 'vehicle.html' ? url.searchParams.get('id') || undefined : undefined, url.search);
+  const seo = seoSkipped(url) ? null : await resolveSeo(host, rawPath, r === 'vehicle.html' ? url.searchParams.get('id') || undefined : undefined, url.search, originOf(req));
+  // the API did not answer: "try again later" (503), never a 404 that makes Google drop a vehicle that is still for sale
+  if (!seo && !seoSkipped(url) && /^(inventory|vehicles?)\/[^/]+\/?$/i.test(rawPath)) {
+    const busy = statePage(503, 'One moment, please', 'This vehicle could not be loaded right now. Please try again in a minute.');
+    busy.headers.set('Retry-After', '120');
+    return busy;
+  }
   // URL Redirects come before everything else: their exact status (301 / 302 / 307) to their destination, or 410 Gone
   if (seo?.type === 'gone') return removedPage(req, host, seo.links);
   if (seo?.type === 'redirect' && seo.manual) return ruleRedirect(seo.to, seo.status);
