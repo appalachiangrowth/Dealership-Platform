@@ -61,13 +61,13 @@ export class DesignThreadsService {
     };
   }
 
-  /** what the badges next to "Add Pages" and "Build Your Own Theme" show */
+  /** what the badges next to "Add Pages", "Build Your Own Theme" and "SEO Services" show */
   async unreadForDealer(tenantId: string): Promise<Record<RequestCategory, number>> {
     const rows = await this.prisma.designRequest.findMany({
       where: { tenantId, messages: { some: { sender: 'ADMIN', readAt: null } } },
       select: { requestCategory: true, requestType: true, _count: { select: { messages: { where: { sender: 'ADMIN', readAt: null } } } } },
     });
-    const out: Record<RequestCategory, number> = { ADD_PAGE: 0, CUSTOM_THEME: 0 };
+    const out: Record<RequestCategory, number> = { ADD_PAGE: 0, CUSTOM_THEME: 0, SEO: 0 };
     for (const r of rows) out[categoryOf(r)] += r._count.messages;
     return out;
   }

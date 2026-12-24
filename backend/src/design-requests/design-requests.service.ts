@@ -11,7 +11,7 @@ import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
 import { DesignThreadsService } from './design-threads.service.js';
-import { categoryOf, DESIGN_MAX_IMAGES, ownUploads, REQUEST_CATEGORIES, type RequestCategory } from './design-shared.js';
+import { categoryOf, DESIGN_MAX_IMAGES, ownUploads, REQUEST_CATEGORIES, SEO_SERVICES, type RequestCategory } from './design-shared.js';
 
 export const REQUEST_TYPES = ['EXTRA_PAGE', 'EXTRA_SECTION', 'DESIGN_CHANGE'] as const;
 export const REQUEST_STATUSES = ['NEW', 'IN_REVIEW', 'NEEDS_INFO', 'PAYMENT_ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'DECLINED'] as const;
@@ -156,7 +156,8 @@ export class DesignRequestsService {
    * Add Pages: { requestCategory: 'ADD_PAGE', title, pageSlug?, layoutStyle, requestedSections[], contentNotes, referenceUrl? }
    * Add Custom Design / Theme: { requestCategory: 'CUSTOM_THEME', designAreas[], title, targetPage?, description (brief),
    *   colorPreferences?: { primary, accent, mode, font }, referenceUrl? (one link per line) }
-   * Both: contactPreference, contactEmail, contactPhone. Without requestCategory the older form ({ requestType, … }) still works.
+   * SEO Services: { requestCategory: 'SEO', services[], areas?, description?, voiceNoteUrl? }
+   * All: contactPreference, contactEmail, contactPhone. Without requestCategory the older form ({ requestType, … }) still works.
    */
   async create(tenantId: string, b: Record<string, unknown>, u: AuthUser) {
     const requestCategory = pick<RequestCategory>(b.requestCategory, REQUEST_CATEGORIES);
@@ -167,7 +168,21 @@ export class DesignRequestsService {
     let targetPage = clean(b.targetPage, 120);
     let referenceUrl: string;
 
-    if (requestCategory && b.form === 'simple') {
+    if (requestCategory === 'SEO') {
+      const wanted = textList(b.services, SEO_SERVICES.length);
+      const requestedSections = SEO_SERVICES.filter((s) => wanted.includes(s));
+      if (!requestedSections.length) throw new BadRequestException('Choose at least one service.');
+      const areas = clean(b.areas, 200);
+      const text = cleanMl(b.description, 4000);
+      const voiceNoteUrl = ownUploads(tenantId, b.voiceNoteUrl, 'webm|ogg|m4a|mp3|wav', 1)[0] || '';
+      requestType = 'DESIGN_CHANGE'; // the column is required; the category is what counts
+      title = `SEO: ${requestedSections.length > 2 ? `${requestedSections.length} services` : requestedSections.join(', ')}`;
+      // one text, so the first message of the chat shows everything on both sides
+      description = [`Services: ${requestedSections.join(', ')}`, areas && `Areas: ${areas}`, text && `\n${text}`].filter(Boolean).join('\n');
+      targetPage = '';
+      referenceUrl = '';
+      Object.assign(extra, { requestCategory, subType: 'simple', requestedSections, voiceNoteUrl });
+    } else if (requestCategory && b.form === 'simple') {
       // "Add Pages" / "Build Your Own Theme" (simple form): colors, a description and / or a voice note, images
       const colorText = clean(b.colorText, 200);
       const images = ownUploads(tenantId, b.images, 'jpeg|jpg|png|webp|gif', DESIGN_MAX_IMAGES);
@@ -324,6 +339,7 @@ export class DesignRequestsService {
     const category = pick<RequestCategory>(q.category, REQUEST_CATEGORIES);
     const and: Prisma.DesignRequestWhereInput[] = [];
     if (category === 'ADD_PAGE') and.push({ OR: [{ requestCategory: 'ADD_PAGE' }, { requestCategory: null, requestType: 'EXTRA_PAGE' }] });
+    if (category === 'SEO') and.push({ requestCategory: 'SEO' });
     if (category === 'CUSTOM_THEME') and.push({ OR: [{ requestCategory: 'CUSTOM_THEME' }, { requestCategory: null, requestType: { in: ['EXTRA_SECTION', 'DESIGN_CHANGE'] } }] });
     if (q.dealerId) where.tenantId = clean(q.dealerId, 80);
     else if (scope !== null) where.tenantId = { in: scope }; // a dealership-limited login: only its dealerships
@@ -365,7 +381,7 @@ export class DesignRequestsService {
     const counts: Record<string, number> = Object.fromEntries(REQUEST_STATUSES.map((s) => [s, 0]));
     for (const g of grouped) counts[g.status] = g._count._all;
     const tracks = await this.prisma.designRequest.groupBy({ by: ['requestCategory', 'requestType'], where: trackWhere, _count: { _all: true } });
-    const categories: Record<RequestCategory, number> = { ADD_PAGE: 0, CUSTOM_THEME: 0 };
+    const categories: Record<RequestCategory, number> = { ADD_PAGE: 0, CUSTOM_THEME: 0, SEO: 0 };
     for (const g of tracks) categories[categoryOf(g as { requestCategory: RequestCategory | null; requestType: RequestType })] += g._count._all;
     const all = await this.prisma.designRequest.count();
     const newAll = await this.prisma.designRequest.count({ where: { status: 'NEW' } });

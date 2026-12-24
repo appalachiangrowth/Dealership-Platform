@@ -22,7 +22,7 @@ const NAV: { title: string; items: { href: string; label: string; icon: React.El
       { href: '/platform/leads', label: 'Leads & inquiries', icon: Inbox },
       { href: '/platform/visitors', label: 'Visitor Intelligence', icon: Activity },
       { href: '/platform/support-messages', label: 'Support messages', icon: LifeBuoy, badge: 'supportMessages' },
-      { href: '/platform/design-requests', label: 'Design requests', icon: MessageSquarePlus, badge: 'designRequests' },
+      { href: '/platform/design-requests', label: 'Design & SEO requests', icon: MessageSquarePlus, badge: 'designRequests' },
       { href: '/platform/cargurus', label: 'CarGurus audit', icon: Rss },
     ],
   },

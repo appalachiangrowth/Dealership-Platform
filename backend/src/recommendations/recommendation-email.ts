@@ -4,6 +4,8 @@ export interface RecommendationEmailInput {
   fromName: string;
   fromPhone: string;
   fromEmail: string;
+  /** the vehicle is the receiver's own (the sender found it in the search), not the sender's */
+  own: boolean;
   title: string;
   /** without the trim, for the subject */
   shortTitle: string;
@@ -20,12 +22,13 @@ export interface RecommendationEmailInput {
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 export function buildRecommendationEmail(i: RecommendationEmailInput): { subject: string; text: string; html: string } {
-  const subject = `${i.fromName} recommended a vehicle for you: ${i.shortTitle}`.slice(0, 250);
+  const lead = i.own ? `${i.fromName} sent you a recommendation for one of your vehicles` : `${i.fromName} recommended this vehicle to you`;
+  const subject = (i.own ? `${i.fromName} sent you a recommendation: your ${i.shortTitle}` : `${i.fromName} recommended a vehicle for you: ${i.shortTitle}`).slice(0, 250);
   const rows: [string, string][] = ([['Price', i.price], ['Mileage', i.mileage], ['Stock', i.stock]] as [string, string][]).filter(([, v]) => v);
   const contact = [i.fromPhone, i.fromEmail].filter(Boolean).join(' · ');
 
   const text = [
-    `${i.fromName} recommended this vehicle to you.`,
+    `${lead}.`,
     '',
     i.title,
     ...rows.map(([k, v]) => `${k}: ${v}`),
@@ -35,6 +38,7 @@ export function buildRecommendationEmail(i: RecommendationEmailInput): { subject
     ...(i.listingUrl ? [`Vehicle page: ${i.listingUrl}`] : []),
     ...(contact ? ['', `Contact ${i.fromName}: ${contact}`] : []),
     '',
+    'Sent by Appalachian Growth Solutions',
   ].join('\n');
 
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head>
@@ -42,7 +46,7 @@ export function buildRecommendationEmail(i: RecommendationEmailInput): { subject
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 12px"><tr><td align="center">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e2e8f0">
 <tr><td bgcolor="#374151" style="background-color:#374151;padding:22px 28px">
-<div style="font-size:20px;font-weight:800;color:#ffffff">${esc(i.fromName)} recommended this vehicle to you</div>
+<div style="font-size:20px;font-weight:800;color:#ffffff">${esc(lead)}</div>
 </td></tr>
 ${i.photo ? `<tr><td><a href="${esc(i.portalUrl)}"><img src="${esc(i.photo)}" alt="${esc(i.title)}" width="600" style="display:block;width:100%;height:auto;border:0"></a></td></tr>` : ''}
 <tr><td style="padding:22px 28px 6px">
@@ -54,7 +58,7 @@ ${i.message ? `<div style="margin-top:16px;font-size:13px;color:#64748b">Note fr
 <a href="${esc(i.portalUrl)}" style="display:inline-block;background:#1d4ed8;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;padding:12px 20px;border-radius:8px">View in your portal</a>
 ${i.listingUrl ? `<a href="${esc(i.listingUrl)}" style="display:inline-block;margin-left:14px;color:#1d4ed8;text-decoration:none;font-size:14px;font-weight:600;padding:12px 0">See the vehicle page</a>` : ''}
 </td></tr>
-<tr><td style="padding:14px 28px 24px;font-size:13px;color:#64748b">${contact ? `Contact ${esc(i.fromName)}: ${esc(contact)}` : ''}</td></tr>
+<tr><td style="padding:14px 28px 24px;font-size:13px;color:#64748b">${contact ? `Contact ${esc(i.fromName)}: ${esc(contact)}<br>` : ''}<span style="color:#94a3b8">Sent by Appalachian Growth Solutions</span></td></tr>
 </table></td></tr></table></body></html>`;
   return { subject, text, html };
 }

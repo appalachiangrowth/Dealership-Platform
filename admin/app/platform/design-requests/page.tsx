@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { ExternalLink, FilePlus2, Globe, ImageIcon, Mail, MessageCircle, Mic, Phone, Search, Sparkles } from 'lucide-react';
+import { ExternalLink, FilePlus2, Globe, ImageIcon, Mail, MessageCircle, Mic, Phone, Search, SearchCheck, Sparkles } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
@@ -14,7 +14,7 @@ import { ago, dateTime } from '@/lib/format';
 /* ───────────────── Platform Admin › Design requests ───────────────── */
 
 type Status = RequestStatus;
-type Category = 'ADD_PAGE' | 'CUSTOM_THEME';
+type Category = 'ADD_PAGE' | 'CUSTOM_THEME' | 'SEO';
 type Req = ThreadRequest & {
   dealerId: string;
   requestCategory: Category;
@@ -38,10 +38,11 @@ type Req = ThreadRequest & {
 type List = { items: Req[]; total: number; page: number; pageSize: number; counts: Record<Status, number>; categories: Record<Category, number>; all: number; new: number };
 
 const STATUSES = (Object.keys(STATUS) as Status[]).map((id) => ({ id, ...STATUS[id] }));
-/** Add Pages = blue, Build Your Own Theme = green — everywhere on this page */
+/** Add Pages = blue, Build Your Own Theme = green, SEO Services = amber — everywhere on this page */
 const TRACK: Record<Category, { label: string; badge: string; row: string; border: string; Icon: React.ElementType }> = {
   ADD_PAGE: { label: 'Add Pages', badge: 'bg-blue-100 text-blue-700 ring-blue-200', row: 'bg-blue-50/40 hover:bg-blue-50', border: 'border-l-blue-500', Icon: FilePlus2 },
   CUSTOM_THEME: { label: 'Build Your Own Theme', badge: 'bg-emerald-100 text-emerald-700 ring-emerald-200', row: 'bg-emerald-50/40 hover:bg-emerald-50', border: 'border-l-emerald-500', Icon: Sparkles },
+  SEO: { label: 'SEO Services', badge: 'bg-amber-100 text-amber-900 ring-amber-300', row: 'bg-amber-50/40 hover:bg-amber-50', border: 'border-l-amber-500', Icon: SearchCheck },
 };
 const LAYOUTS: Record<string, string> = { CLEAN_INFO: 'Clean informational', LEAD_FOCUSED: 'Conversion / lead-focused', MEDIA_GALLERY: 'Media & gallery heavy', MATCH_SITE: 'Match existing site style' };
 const AREAS: Record<string, string> = {
@@ -134,15 +135,16 @@ export default function DesignRequestsPage() {
 
   return (
     <>
-      <PageHeader title="Design requests" desc="Add Pages (blue) and Build Your Own Theme (green) requests from dealerships — open one to chat with the dealer, set its stage and assign a payment." />
+      <PageHeader title="Design & SEO requests" desc="Add Pages (blue), Build Your Own Theme (green) and SEO Services (amber) requests from dealerships. Open one to chat with the dealer, set its stage and assign a payment." />
 
       {/* track: All / Add Page (blue) / Custom Theme (green) */}
       <div className="mb-3 flex flex-wrap items-center gap-2">
         {(
           [
-            ['', 'All requests', data ? data.categories.ADD_PAGE + data.categories.CUSTOM_THEME : 0, 'border-slate-900 bg-slate-900 text-white', 'bg-white/20'],
+            ['', 'All requests', data ? Object.values(data.categories).reduce((a, b) => a + b, 0) : 0, 'border-slate-900 bg-slate-900 text-white', 'bg-white/20'],
             ['ADD_PAGE', 'Add Pages', data?.categories.ADD_PAGE ?? 0, 'border-blue-600 bg-blue-600 text-white', 'bg-white/25'],
             ['CUSTOM_THEME', 'Build Your Own Theme', data?.categories.CUSTOM_THEME ?? 0, 'border-emerald-600 bg-emerald-600 text-white', 'bg-white/25'],
+            ['SEO', 'SEO Services', data?.categories.SEO ?? 0, 'border-amber-700 bg-amber-700 text-white', 'bg-white/25'],
           ] as const
         ).map(([id, label, n, onCls, pillOn]) => {
           const on = category === id;
@@ -155,11 +157,12 @@ export default function DesignRequestsPage() {
               }}
               className={cx(
                 'inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-semibold transition',
-                on ? onCls : id === 'ADD_PAGE' ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100' : id === 'CUSTOM_THEME' ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50',
+                on ? onCls : id === 'ADD_PAGE' ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100' : id === 'CUSTOM_THEME' ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100' : id === 'SEO' ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50',
               )}
             >
               {id === 'ADD_PAGE' && <FilePlus2 className="h-4 w-4" />}
               {id === 'CUSTOM_THEME' && <Sparkles className="h-4 w-4" />}
+              {id === 'SEO' && <SearchCheck className="h-4 w-4" />}
               {label}
               <span className={cx('rounded-full px-1.5 text-xs', on ? pillOn : 'bg-white/80 ring-1 ring-inset ring-black/5')}>{n}</span>
             </button>
@@ -217,7 +220,7 @@ export default function DesignRequestsPage() {
           <Loading />
         ) : (
           <>
-            <Table head={['Dealership', 'Request', 'Track', 'Status', 'Submitted']} empty={!data?.items.length && <Empty title="No design requests" desc="Requests dealers send from Design & colors show up here." />}>
+            <Table head={['Dealership', 'Request', 'Track', 'Status', 'Submitted']} empty={!data?.items.length && <Empty title="No design requests" desc="Requests dealers send from Design & colors and SEO Services show up here." />}>
               {data?.items.map((r) => {
                 const t = TRACK[r.requestCategory] || TRACK.CUSTOM_THEME;
                 return (
@@ -241,6 +244,8 @@ export default function DesignRequestsPage() {
                       <div className={cx('max-w-sm truncate text-xs', r.unread ? 'font-semibold text-slate-800' : 'text-slate-500')}>
                         {r.lastMessage
                           ? `${r.lastMessage.kind === 'TEXT' ? `${r.lastMessage.name}: ` : ''}${messageText(r.lastMessage)}`
+                          : r.requestCategory === 'SEO'
+                          ? r.requestedSections.join(' · ')
                           : r.requestCategory === 'ADD_PAGE'
                           ? [r.pageSlug && `/${r.pageSlug}`, r.requestedSections?.length ? `${r.requestedSections.length} sections` : '', LAYOUTS[r.layoutStyle]].filter(Boolean).join(' · ') || r.description
                           : r.designAreas?.length

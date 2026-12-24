@@ -1,6 +1,7 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Patch, Post, Query, StreamableFile } from '@nestjs/common';
 import { RecommendationsService } from './recommendations.service.js';
-import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
+import { NetworkSearchService } from './network-search.service.js';
+import { CurrentUser, Perms, Public, TenantId } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
 /**
@@ -10,12 +11,36 @@ import type { AuthUser } from '../common/auth.types.js';
 @Controller(['recommendations', 'dealer/recommendations'])
 @Perms('inventory')
 export class RecommendationsController {
-  constructor(private readonly recommendations: RecommendationsService) {}
+  constructor(
+    private readonly recommendations: RecommendationsService,
+    private readonly network: NetworkSearchService,
+  ) {}
 
-  /** the other active dealerships ("Select dealer") */
+  /** ?q= — while typing: vehicles for sale at the other dealerships, the same vehicle as one line */
+  @Get('network/suggest')
+  suggest(@TenantId() t: string, @Query('q') q?: string) {
+    return this.network.suggest(t, q);
+  }
+
+  /** ?q=&page= — those vehicles, nearest dealership first, with its place and phone but never its name */
+  @Get('network')
+  search(@TenantId() t: string, @Query('q') q?: string, @Query('page') page?: string) {
+    return this.network.search(t, q, page);
+  }
+
+  /** first photo of a vehicle that is for sale, from an address that does not name the dealership (an <img> has no login) */
+  @Public()
+  @Get('photo/:vehicleId')
+  @Header('Cache-Control', 'public, max-age=86400')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async photo(@Param('vehicleId') id: string): Promise<StreamableFile> {
+    return new StreamableFile(await this.network.photo(id), { type: 'image/jpeg', disposition: 'inline' });
+  }
+
+  /** the other active dealerships ("Select dealer"): place, distance and phone, nearest first */
   @Get('dealers')
   dealers(@TenantId() t: string) {
-    return this.recommendations.dealers(t);
+    return this.network.dealers(t);
   }
 
   /** ?q= name, stock number, VIN or website link — own vehicles for sale, to pick one */
@@ -41,7 +66,7 @@ export class RecommendationsController {
     return this.recommendations.list(t, 'sent', q);
   }
 
-  /** { toDealerId, vehicleId, message? } */
+  /** { vehicleId, message? } about a vehicle found at another dealership, or { vehicleId, toDealerId, message? } with an own one */
   @Post()
   create(@TenantId() t: string, @Body() b: Record<string, unknown>, @CurrentUser() u: AuthUser) {
     return this.recommendations.create(t, b || {}, u);

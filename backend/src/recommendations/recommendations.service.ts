@@ -9,6 +9,8 @@ import { clean, cleanMl, isEmail, rateLimit } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma, RecommendationStatus } from '../generated/prisma/client.js';
 import { buildRecommendationEmail } from './recommendation-email.js';
+import { milesBetween, pointOf } from './dealer-distance.js';
+import { NetworkSearchService, round } from './network-search.service.js';
 
 /** the dealer portal's address for the link in the e-mail */
 const PORTAL_URL = (process.env.DEALER_PORTAL_URL || 'https://dealer.appalachiangrowthsolutions.com').replace(/\/+$/, '');
@@ -18,10 +20,10 @@ const REPLIES: RecommendationStatus[] = ['VIEWED', 'INTERESTED', 'DECLINED'];
 
 const DEALER = {
   id: true, name: true, domains: { select: { domain: true, isPrimary: true } },
-  settings: { select: { name: true, logo: true, phone: true, email: true, leadTo: true, city: true, state: true } },
+  settings: { select: { name: true, logo: true, phone: true, email: true, leadTo: true, city: true, state: true, lat: true, lng: true } },
 } satisfies Prisma.TenantSelect;
 const VEHICLE = {
-  id: true, title: true, year: true, make: true, model: true, trim: true, price: true, mileage: true, stockNumber: true, images: true, status: true,
+  id: true, tenantId: true, title: true, year: true, make: true, model: true, trim: true, price: true, mileage: true, stockNumber: true, images: true, status: true,
   seo: { select: { slug: true } },
 } satisfies Prisma.VehicleSelect;
 const ROW = { fromDealer: { select: DEALER }, toDealer: { select: DEALER }, vehicle: { select: VEHICLE } } satisfies Prisma.VehicleRecommendationInclude;
@@ -47,6 +49,8 @@ const dealerView = (d: DealerRow) => ({
   city: d.settings?.city || '',
   state: d.settings?.state || '',
 });
+/** a dealership somebody recommended a vehicle to: its name stays private until it answers "Interested" */
+const hiddenDealer = (d: DealerRow) => ({ ...dealerView(d), id: '', name: '', logo: '', domain: '', email: '' });
 
 @Injectable()
 export class RecommendationsService {
@@ -56,16 +60,8 @@ export class RecommendationsService {
     private readonly audit: AuditService,
     private readonly mail: MailService,
     private readonly leads: LeadsService,
+    private readonly network: NetworkSearchService,
   ) {}
-
-  async dealers(tenantId: string) {
-    const rows = await this.prisma.tenant.findMany({
-      where: { status: 'ACTIVE', id: { not: tenantId } },
-      select: { id: true, name: true, domains: { select: { domain: true, isPrimary: true } }, settings: { select: { name: true } } },
-    });
-    const items = rows.map((t) => ({ id: t.id, name: t.settings?.name || t.name, domain: domainOf(t) }));
-    return { items: items.sort((a, b) => a.name.localeCompare(b.name)) };
-  }
 
   /** own vehicles for sale: by name, stock number, VIN, or the link of a vehicle page */
   async pickVehicles(tenantId: string, q?: string) {
@@ -121,20 +117,21 @@ export class RecommendationsService {
   }
 
   async create(tenantId: string, b: Record<string, unknown>, u: AuthUser) {
-    const toDealerId = clean(b.toDealerId, 80);
     const vehicleId = clean(b.vehicleId, 80);
     const message = cleanMl(b.message, 1000);
-    if (!toDealerId) throw new BadRequestException('Choose a dealership.');
     if (!vehicleId) throw new BadRequestException('Choose a vehicle.');
+    // an own vehicle, or one that is for sale at another active dealership (anything else is "not found")
+    const vehicle = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, OR: [{ tenantId }, { status: 'PUBLISHED', tenant: { status: 'ACTIVE' } }] }, select: VEHICLE });
+    if (!vehicle) throw new NotFoundException('This vehicle is no longer for sale.');
+    const own = vehicle.tenantId === tenantId;
+    if (own && !b.toDealerId) throw new BadRequestException('Choose a dealership.');
+    // a vehicle found at another dealership goes to that dealership
+    const toDealerId = own ? await this.network.tenantOfRef(clean(b.toDealerId, 80)) : vehicle.tenantId;
     if (toDealerId === tenantId) throw new BadRequestException('You cannot recommend a vehicle to your own dealership.');
-    // another dealership's vehicle is "not found", whatever its status
-    const vehicle = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, tenantId }, select: VEHICLE });
-    if (!vehicle) throw new NotFoundException('Vehicle not found in your inventory.');
     if (vehicle.status !== 'PUBLISHED') throw new BadRequestException('Only vehicles that are for sale on your website can be recommended.');
-    const to = await this.prisma.tenant.findFirst({ where: { id: toDealerId, status: 'ACTIVE' }, select: DEALER });
-    if (!to) throw new NotFoundException('This dealership is not available.');
+    if (!toDealerId || !(await this.prisma.tenant.count({ where: { id: toDealerId, status: 'ACTIVE' } }))) throw new NotFoundException('This dealership is not available.');
     const open = await this.prisma.vehicleRecommendation.findFirst({ where: { fromDealerId: tenantId, toDealerId, vehicleId, status: { in: ['PENDING', 'VIEWED'] } }, select: { id: true } });
-    if (open) throw new ConflictException(`You already recommended this vehicle to ${dealerName(to)}. They have not answered yet.`);
+    if (open) throw new ConflictException('You already sent this dealership a recommendation for this vehicle. They have not answered yet.');
     if (!rateLimit(`recommend:${tenantId}`, HOURLY_LIMIT, 3600)) throw new HttpException('You have sent many recommendations in a short time. Please try again later.', HttpStatus.TOO_MANY_REQUESTS);
 
     const row = await this.prisma.vehicleRecommendation.create({ data: { fromDealerId: tenantId, toDealerId, vehicleId, vehicleTitle: nameOf(vehicle), message }, include: ROW });
@@ -165,14 +162,19 @@ export class RecommendationsService {
 
   /** rows as the portal shows them: the OTHER dealership + the vehicle as it is now */
   private async views(rows: Row[], side: Side) {
-    const bySender = new Map<string, { id: string; slug: string }[]>();
-    for (const r of rows) if (r.vehicle?.status === 'PUBLISHED') bySender.set(r.fromDealerId, [...(bySender.get(r.fromDealerId) || []), { id: r.vehicle.id, slug: r.vehicle.seo?.slug || '' }]);
+    // the vehicle is the sender's own, or one the sender found at the receiving dealership
+    const byOwner = new Map<string, { id: string; slug: string }[]>();
+    for (const r of rows) if (r.vehicle?.status === 'PUBLISHED') byOwner.set(r.vehicle.tenantId, [...(byOwner.get(r.vehicle.tenantId) || []), { id: r.vehicle.id, slug: r.vehicle.seo?.slug || '' }]);
     const urls = new Map<string, string>();
-    await Promise.all([...bySender].map(async ([t, list]) => (await this.leads.listingUrls(t, list)).urls.forEach((url, id) => urls.set(id, url))));
+    await Promise.all([...byOwner].map(async ([t, list]) => (await this.leads.listingUrls(t, list)).urls.forEach((url, id) => urls.set(id, url))));
+    const hidden = (r: Row) => side === 'sent' && r.status !== 'INTERESTED';
+    const photos = await this.network.photos(rows.flatMap((r) => (r.vehicle && hidden(r) && r.vehicle.tenantId !== r.fromDealerId ? [r.vehicle] : [])));
     return rows.map((r) => {
       const v = r.vehicle;
+      const mine = !!v && v.tenantId === (side === 'sent' ? r.fromDealerId : r.toDealerId);
+      const secret = hidden(r) && !mine; // their vehicle: nothing that leads to its dealership
       // a vehicle that went back to draft is private again: the receiver keeps only its name
-      const show = v && (side === 'sent' || v.status !== 'DRAFT');
+      const show = v && (mine || v.status !== 'DRAFT');
       return {
         id: r.id,
         status: r.status,
@@ -180,9 +182,14 @@ export class RecommendationsService {
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
         viewedAt: r.viewedAt,
-        dealer: dealerView(side === 'received' ? r.fromDealer : r.toDealer),
+        dealer: {
+          ...(side === 'received' ? dealerView(r.fromDealer) : hidden(r) ? hiddenDealer(r.toDealer) : dealerView(r.toDealer)),
+          miles: round(milesBetween(pointOf(r.fromDealer.settings), pointOf(r.toDealer.settings))),
+        },
         vehicle: {
-          title: show ? nameOf(v) : r.vehicleTitle || 'Vehicle',
+          /** the vehicle belongs to the dealership that is looking at this list */
+          mine,
+          title: show && !secret ? nameOf(v) : r.vehicleTitle || 'Vehicle',
           /** for_sale | sold | unavailable (draft or deleted) */
           state: v?.status === 'PUBLISHED' ? 'for_sale' : v?.status === 'SOLD' ? 'sold' : 'unavailable',
           id: show ? v.id : null,
@@ -193,32 +200,33 @@ export class RecommendationsService {
           price: show ? v.price : null,
           mileage: show ? v.mileage : null,
           stockNumber: show ? v.stockNumber : '',
-          thumbnail: show ? v.images[0] || '' : '',
-          url: (v && urls.get(v.id)) || '',
+          thumbnail: !show ? '' : secret ? photos.get(v.id) || '' : v.images[0] || '',
+          url: (v && !secret && urls.get(v.id)) || '',
         },
       };
     });
   }
 
-  /** to the address the receiving dealership gets its website inquiries at */
+  /** to the address the receiving dealership gets its website inquiries at, always from the platform's own mail account */
   private async notify(row: Row) {
     const v = row.vehicle!;
     const from = dealerView(row.fromDealer);
     const s = row.toDealer.settings;
     const to = s?.leadTo || s?.email || '';
     if (!to) return this.log.warn(`no e-mail for ${row.id}: ${row.toDealerId} has no e-mail address set`);
-    const { origin, urls } = await this.leads.listingUrls(row.fromDealerId, [{ id: v.id, slug: v.seo?.slug || '' }]);
+    const { origin, urls } = await this.leads.listingUrls(v.tenantId, [{ id: v.id, slug: v.seo?.slug || '' }]);
     const spec = vehicleSpecsOf(v);
     const image = v.images[0] || '';
     const photo = /^https?:\/\//i.test(image) ? image : image.startsWith('/uploads/') && origin ? `${origin}${image}?w=600` : '';
     const reply = row.fromDealer.settings?.leadTo || from.email;
     const mail = buildRecommendationEmail({
       fromName: from.name, fromPhone: from.phone, fromEmail: from.email,
+      own: v.tenantId === row.toDealerId,
       title: spec.title, shortTitle: [v.year, v.make, v.model].filter(Boolean).join(' ') || spec.title,
       price: spec.price, mileage: spec.mileage, stock: spec.stock, message: row.message,
       photo, portalUrl: `${PORTAL_URL}/dealer/recommendations?id=${encodeURIComponent(row.id)}`, listingUrl: urls.get(v.id) || '',
     });
-    const r = await this.mail.send({ tenantId: row.toDealerId, to, subject: mail.subject, text: mail.text, html: mail.html, replyTo: isEmail(reply) ? reply : undefined, fromName: LEAD_FROM_NAME });
+    const r = await this.mail.send({ to, subject: mail.subject, text: mail.text, html: mail.html, replyTo: isEmail(reply) ? reply : undefined, fromName: LEAD_FROM_NAME });
     if (!r.sent) this.log.error(`e-mail for ${row.id} to ${row.toDealerId} was not sent: ${r.error}`);
   }
 }

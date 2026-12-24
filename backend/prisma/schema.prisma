@@ -1302,6 +1302,8 @@ enum DesignRequestType {
 enum DesignRequestCategory {
   ADD_PAGE
   CUSTOM_THEME
+  /// dealer portal › SEO Services
+  SEO
 }
 
 enum DesignRequestStatus {
@@ -1360,7 +1362,7 @@ model DesignRequest {
   pageSlug          String                  @default("")
   /// ADD_PAGE: CLEAN_INFO | LEAD_FOCUSED | MEDIA_GALLERY | MATCH_SITE
   layoutStyle       String                  @default("")
-  /// ADD_PAGE: sections inside the page ("Hero Banner", "FAQ Accordion", custom ones…)
+  /// ADD_PAGE: sections inside the page ("Hero Banner", "FAQ Accordion", custom ones…); SEO: the services ticked
   requestedSections String[]                @default([])
   /// ADD_PAGE: text, headlines and details for the page
   contentNotes      String                  @default("")

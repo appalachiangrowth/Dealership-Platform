@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { ImageIcon, Search } from 'lucide-react';
-import { api, mediaUrl } from '@/lib/api';
+import { API_URL, api, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
 import { money, vehicleName } from '@/lib/format';
@@ -16,10 +16,22 @@ export interface RecommendVehicle {
   mileage: number | null;
   stockNumber: string;
   thumbnail: string;
+  /** set when the vehicle is for sale at another dealership: the recommendation goes there */
+  place?: Place;
 }
+/** where another dealership is; its name is not shown while browsing */
+export interface Place {
+  city: string;
+  state: string;
+  phone: string;
+  miles: number | null;
+}
+export const placeText = (p: { city: string; state: string }) => [p.city, p.state].filter(Boolean).join(', ');
+export const distanceText = (miles: number | null) => (miles === null ? '' : miles < 1 ? 'less than 1 mile away' : `${miles.toLocaleString('en-US')} ${miles === 1 ? 'mile' : 'miles'} away`);
 export const toRecommend = (v: any): RecommendVehicle => ({ id: v.id, title: vehicleName(v), price: v.price, mileage: v.mileage, stockNumber: v.stockNumber || '', thumbnail: v.images?.[0] || '' });
 
-type Dealer = { id: string; name: string; domain: string };
+type Dealer = Place & { /** a code, not the dealership's id */ id: string };
+const dealerLine = (d: Dealer) => [placeText(d) || 'Location not set', distanceText(d.miles), d.phone].filter(Boolean).join(' · ');
 const MAX_NOTE = 1000;
 
 function VehicleLine({ v }: { v: RecommendVehicle }) {
@@ -27,7 +39,7 @@ function VehicleLine({ v }: { v: RecommendVehicle }) {
     <span className="flex min-w-0 flex-1 items-center gap-3">
       <span className="flex h-11 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md bg-slate-100">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        {v.thumbnail ? <img src={mediaUrl(v.thumbnail)} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="h-4 w-4 text-slate-400" />}
+        {v.thumbnail ? <img src={v.place && v.thumbnail.startsWith('/') ? API_URL + v.thumbnail : mediaUrl(v.thumbnail)} alt="" className="h-full w-full object-cover" /> : <ImageIcon className="h-4 w-4 text-slate-400" />}
       </span>
       <span className="min-w-0">
         <b className="block truncate text-slate-900">{v.title}</b>
@@ -47,12 +59,12 @@ export function RecommendModal({ open, vehicle, onClose, onSent }: { open: boole
 
 function Dialog({ vehicle, onClose, onSent }: { vehicle: RecommendVehicle | null; onClose: () => void; onSent?: () => void }) {
   const toast = useToast();
-  const dealers = useApi<{ items: Dealer[] }>('/dealer/recommendations/dealers');
+  const dealers = useApi<{ items: Dealer[] }>(vehicle?.place ? null : '/dealer/recommendations/dealers');
   const [chosen, setChosen] = useState<RecommendVehicle | null>(vehicle);
   const [q, setQ] = useState('');
   const [term, setTerm] = useState('');
   useEffect(() => {
-    const t = setTimeout(() => setTerm(q.trim()), 250);
+    const t = setTimeout(() => setTerm(q.trim()), 120);
     return () => clearTimeout(t);
   }, [q]);
   const found = useApi<{ items: RecommendVehicle[] }>(chosen ? null : `/dealer/recommendations/vehicles?q=${encodeURIComponent(term)}`);
@@ -61,13 +73,15 @@ function Dialog({ vehicle, onClose, onSent }: { vehicle: RecommendVehicle | null
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const place = chosen?.place;
+  const ready = !!chosen && (!!place || !!to);
   const send = async () => {
-    if (!chosen || !to || busy) return;
+    if (!ready || busy) return;
     setBusy(true);
     setError('');
     try {
-      const r = await api('/dealer/recommendations', { body: { toDealerId: to, vehicleId: chosen.id, message: note } });
-      toast.ok(`${r.vehicle.title} recommended to ${r.dealer.name}`);
+      const r = await api('/dealer/recommendations', { body: { ...(place ? {} : { toDealerId: to }), vehicleId: chosen!.id, message: note } });
+      toast.ok(`Recommendation for the ${r.vehicle.title} sent`);
       onSent?.();
       onClose();
     } catch (e) {
@@ -82,13 +96,13 @@ function Dialog({ vehicle, onClose, onSent }: { vehicle: RecommendVehicle | null
       open
       size="lg"
       onClose={() => !busy && onClose()}
-      title="Recommend to dealer"
+      title={place ? 'Send a recommendation' : 'Recommend to dealer'}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button onClick={send} loading={busy} disabled={!chosen || !to}>
+          <Button onClick={send} loading={busy} disabled={!ready}>
             Send recommendation
           </Button>
         </>
@@ -109,7 +123,7 @@ function Dialog({ vehicle, onClose, onSent }: { vehicle: RecommendVehicle | null
             <Field label="Vehicle">
               <span className="relative block">
                 <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-                <Input type="search" autoFocus className="pl-9" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Name, stock number, VIN or website link" />
+                <Input type="search" autoFocus className="pl-9" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Year, make, model, stock number, VIN or website link" />
               </span>
             </Field>
             <div className="mt-2 max-h-60 overflow-y-auto rounded-lg border border-slate-200">
@@ -135,7 +149,12 @@ function Dialog({ vehicle, onClose, onSent }: { vehicle: RecommendVehicle | null
             </div>
           </div>
         )}
-        {dealers.error ? (
+        {place ? (
+          <p>
+            Goes to the dealership {placeText(place) ? `in ${placeText(place)}` : 'that has this vehicle'}
+            {place.miles !== null && ` (${distanceText(place.miles)})`}.
+          </p>
+        ) : dealers.error ? (
           <ErrorBox error={dealers.error} retry={dealers.reload} />
         ) : (
           <Field label="Dealership" hint={none ? 'There are no other active dealerships on the platform yet.' : undefined}>
@@ -143,15 +162,14 @@ function Dialog({ vehicle, onClose, onSent }: { vehicle: RecommendVehicle | null
               <option value="">{dealers.data ? 'Choose a dealership' : 'Loading…'}</option>
               {dealers.data?.items.map((d) => (
                 <option key={d.id} value={d.id}>
-                  {d.name}
-                  {d.domain ? ` (${d.domain})` : ''}
+                  {dealerLine(d)}
                 </option>
               ))}
             </Select>
           </Field>
         )}
         <Field label="Note (optional)" hint={note.length > MAX_NOTE - 100 ? `${MAX_NOTE - note.length} characters left` : undefined}>
-          <Textarea value={note} maxLength={MAX_NOTE} onChange={(e) => setNote(e.target.value)} disabled={busy} placeholder="Why is this vehicle a good fit for them?" />
+          <Textarea value={note} maxLength={MAX_NOTE} onChange={(e) => setNote(e.target.value)} disabled={busy} placeholder={place ? 'What should they know?' : 'Why is this vehicle a good fit for them?'} />
         </Field>
         <p className="text-xs text-slate-500">They see it in their portal and get an email with your dealership name, phone and email address.</p>
         {error && (

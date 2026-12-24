@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  House, Handshake, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, ShieldAlert, X, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings, Megaphone,
+  House, Handshake, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, ShieldAlert, X, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings, Megaphone, SearchCheck,
 } from 'lucide-react';
 import { api, auth, mediaUrl, siteUrl, PLATFORM_ADMIN_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -122,8 +122,8 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('recommendations-changed', load);
   }, [tenant, pathname, can]);
 
-  // unread replies of the platform team on Add Pages / Build Your Own Theme requests
-  const [replies, setReplies] = useState({ ADD_PAGE: 0, CUSTOM_THEME: 0 });
+  // unread replies of the platform team on Add Pages / Build Your Own Theme / SEO Services requests
+  const [replies, setReplies] = useState({ ADD_PAGE: 0, CUSTOM_THEME: 0, SEO: 0 });
   useEffect(() => {
     if (!tenant || !can('design')) return;
     let alive = true;
@@ -235,6 +235,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
             { href: '#future-platforms', label: '+ Add Future Platforms', soon: true },
           ],
         },
+        { href: '/dealer/seo', label: 'SEO Services', icon: SearchCheck, perm: ['design'], badge: replies.SEO },
         { href: '/dealer/deals', label: 'Deals & Bill of Sale', icon: FileSignature, perm: ['inventory'] },
       ],
     },

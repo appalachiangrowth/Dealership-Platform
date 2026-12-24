@@ -26,7 +26,12 @@ import { audioExt, messageText, QuoteCard, REQUESTS_CHANGED, RequestStepper, Req
 
 /* ─────────── Dealer Portal › Design & colors › "Add Pages" and "Build Your Own Theme" ─────────── */
 
-type Category = 'ADD_PAGE' | 'CUSTOM_THEME';
+type Category = 'ADD_PAGE' | 'CUSTOM_THEME' | 'SEO';
+const TRACKS: Record<Category, { label: string; tag: string; border: string }> = {
+  ADD_PAGE: { label: 'Add Pages', tag: 'bg-blue-100 text-blue-800', border: 'border-l-blue-500' },
+  CUSTOM_THEME: { label: 'Build Your Own Theme', tag: 'bg-emerald-100 text-emerald-800', border: 'border-l-emerald-500' },
+  SEO: { label: 'SEO Services', tag: 'bg-amber-100 text-amber-900', border: 'border-l-amber-500' },
+};
 
 type DesignRequest = ThreadRequest & {
   requestCategory: Category;
@@ -38,7 +43,7 @@ type DesignRequest = ThreadRequest & {
   updatedAt: string;
 };
 
-type Data = {
+export type RequestsData = {
   items: DesignRequest[];
   support: { email: string; phone: string; note: string };
   contact: { email: string; phone: string };
@@ -91,8 +96,9 @@ export function DesignSubNav({ className }: { className?: string }) {
 
 /* ───────────────── page ───────────────── */
 
-export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
-  const { data, loading, error, reload } = useApi<Data>('/dealer/design-requests');
+/** the dealership's requests of one track (SEO on its own page; the two design tracks share one list), and the open chat */
+export function useRequests(track: Category) {
+  const { data, loading, error, reload } = useApi<RequestsData>('/dealer/design-requests');
 
   // see the team's replies without reloading the page: when the dealer comes back to the tab — only if it is
   // visible, never two requests at once, and not more often than every 30 s
@@ -121,8 +127,7 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
     };
   }, [reload]);
 
-  const track: Category = mode === 'pages' ? 'ADD_PAGE' : 'CUSTOM_THEME';
-  const items = data?.items || [];
+  const items = (data?.items || []).filter((r) => (r.requestCategory === 'SEO') === (track === 'SEO'));
   const [openId, setOpenId] = useState(''); // the request whose chat is open
   const [pickedId, setPickedId] = useState(''); // the request shown in the tracker at the top (the last one opened)
   const openChat = (id: string) => {
@@ -133,6 +138,12 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
   // top tracker: the one opened last, else a new reply, else the request still being worked on, else the latest
   const top = items.find((r) => r.id === pickedId) || ofTrack.find((r) => r.unread) || ofTrack.find((r) => r.status !== 'COMPLETED' && r.status !== 'DECLINED') || ofTrack[0];
   const opened = items.find((r) => r.id === openId);
+  return { data: data && { ...data, items }, loading, error, reload, top, opened, openChat, closeChat: () => setOpenId('') };
+}
+
+export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
+  const track: Category = mode === 'pages' ? 'ADD_PAGE' : 'CUSTOM_THEME';
+  const { data, loading, error, reload, top, opened, openChat, closeChat } = useRequests(track);
 
   return (
     <div className="space-y-6">
@@ -154,8 +165,8 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
         </aside>
       </div>
 
-      <MyRequests data={data} loading={loading} error={error} highlight={track} onOpen={openChat} />
-      {opened && <ChatDrawer key={opened.id} request={opened} onClose={() => setOpenId('')} />}
+      <RequestList data={data} loading={loading} error={error} track={track} onOpen={openChat} />
+      {opened && <ChatDrawer key={opened.id} request={opened} onClose={closeChat} />}
     </div>
   );
 }
@@ -168,7 +179,7 @@ const MAX_IMAGE_MB = 15;
 const BASE = '/dealer/design-requests';
 const UPLOAD = `${BASE}/upload`;
 
-function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: Data | null; onSent: () => Promise<void> | void }) {
+function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: RequestsData | null; onSent: () => Promise<void> | void }) {
   const toast = useToast();
   const [colors, setColors] = useState('');
   const [text, setText] = useState('');
@@ -330,7 +341,7 @@ function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: Da
 
 /* ───────────────── side cards ───────────────── */
 
-function SupportCard({ data, loading }: { data: Data | null; loading: boolean }) {
+export function SupportCard({ data, loading }: { data: RequestsData | null; loading: boolean }) {
   const support = data?.support;
   return (
     <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-slate-900 to-slate-800 p-5 text-white shadow-sm">
@@ -368,13 +379,14 @@ const NEXT: Record<RequestStatus, string> = {
   IN_REVIEW: 'Our team is looking at your request.',
   NEEDS_INFO: 'We need something from you. Please answer in the chat.',
   PAYMENT_ASSIGNED: 'Your payment is ready. Work starts once it is confirmed.',
-  IN_PROGRESS: 'Our team is building it now.',
+  IN_PROGRESS: 'Our team is working on it now.',
   COMPLETED: 'All done. Write to us in the chat if you need a change.',
   DECLINED: '',
 };
 
-function TrackTag({ page }: { page: boolean }) {
-  return <span className={cx('rounded-full px-2 py-0.5 text-[11px] font-bold', page ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800')}>{page ? 'Add Pages' : 'Build Your Own Theme'}</span>;
+function TrackTag({ track }: { track: Category }) {
+  const t = TRACKS[track] || TRACKS.CUSTOM_THEME;
+  return <span className={cx('rounded-full px-2 py-0.5 text-[11px] font-bold', t.tag)}>{t.label}</span>;
 }
 
 const NewReply = ({ n }: { n: number }) => (
@@ -383,7 +395,7 @@ const NewReply = ({ n }: { n: number }) => (
   </span>
 );
 
-function ProgressPanel({ request: r, onOpen }: { request: DesignRequest; onOpen: () => void }) {
+export function ProgressPanel({ request: r, onOpen }: { request: DesignRequest; onOpen: () => void }) {
   const due = r.quote?.status === 'SENT';
   return (
     <section aria-label="Request progress" className="rounded-2xl border border-slate-300 bg-white p-5 shadow-sm">
@@ -391,7 +403,7 @@ function ProgressPanel({ request: r, onOpen }: { request: DesignRequest; onOpen:
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <b className="break-words text-slate-900">{r.title}</b>
-            <TrackTag page={r.requestCategory === 'ADD_PAGE'} />
+            <TrackTag track={r.requestCategory} />
             {r.unread > 0 && <NewReply n={r.unread} />}
           </div>
           <p className="mt-0.5 text-sm text-slate-600">{NEXT[r.status]}</p>
@@ -407,7 +419,7 @@ function ProgressPanel({ request: r, onOpen }: { request: DesignRequest; onOpen:
 
 /* ───────────────── chat of one request ───────────────── */
 
-function ChatDrawer({ request, onClose }: { request: DesignRequest; onClose: () => void }) {
+export function ChatDrawer({ request, onClose }: { request: DesignRequest; onClose: () => void }) {
   const [data, setData] = useState<ThreadData | null>(null);
   const [rev, setRev] = useState(0);
   // the thread is newer than the list behind it
@@ -438,9 +450,9 @@ function ChatDrawer({ request, onClose }: { request: DesignRequest; onClose: () 
   );
 }
 
-/* ───────────────── My requests (both views) ───────────────── */
+/* ───────────────── My requests ───────────────── */
 
-function MyRequests({ data, loading, error, highlight, onOpen }: { data: Data | null; loading: boolean; error: string; highlight: Category; onOpen: (id: string) => void }) {
+export function RequestList({ data, loading, error, track, onOpen }: { data: RequestsData | null; loading: boolean; error: string; track: Category; onOpen: (id: string) => void }) {
   const [show, setShow] = useState<'all' | Category>('all');
   const all = data?.items || [];
   const items = show === 'all' ? all : all.filter((r) => r.requestCategory === show);
@@ -454,7 +466,7 @@ function MyRequests({ data, loading, error, highlight, onOpen }: { data: Data | 
         </div>
         <div className="flex items-center gap-1.5">
           {loading && data && <Spinner className="h-4 w-4 text-slate-400" />}
-          {(
+          {track !== 'SEO' && (
             [
               ['all', `All (${all.length})`, ''],
               ['ADD_PAGE', `Pages (${count('ADD_PAGE')})`, 'blue'],
@@ -467,7 +479,7 @@ function MyRequests({ data, loading, error, highlight, onOpen }: { data: Data | 
               className={cx(
                 'rounded-full px-3 py-1 text-xs font-semibold transition',
                 show === v ? (c === 'blue' ? 'bg-blue-600 text-white' : c === 'green' ? 'bg-emerald-600 text-white' : 'bg-slate-900 text-white') : 'bg-slate-100 text-slate-600 hover:bg-slate-200',
-                v === highlight && show !== v && 'ring-1 ring-inset ring-slate-300',
+                v === track && show !== v && 'ring-1 ring-inset ring-slate-300',
               )}
             >
               {l}
@@ -487,13 +499,13 @@ function MyRequests({ data, loading, error, highlight, onOpen }: { data: Data | 
               <button
                 type="button"
                 onClick={() => onOpen(r.id)}
-                className={cx('block w-full border-l-4 px-5 py-4 text-left transition hover:bg-slate-50 focus-visible:bg-slate-50', page ? 'border-l-blue-500' : 'border-l-emerald-500', r.unread > 0 && 'bg-blue-50/60')}
+                className={cx('block w-full border-l-4 px-5 py-4 text-left transition hover:bg-slate-50 focus-visible:bg-slate-50', (TRACKS[r.requestCategory] || TRACKS.CUSTOM_THEME).border, r.unread > 0 && 'bg-blue-50/60')}
               >
                 <span className="flex flex-wrap items-start justify-between gap-3">
                   <span className="min-w-0 flex-1">
                     <span className="flex flex-wrap items-center gap-2">
                       <b className="break-words text-slate-900">{r.title}</b>
-                      <TrackTag page={page} />
+                      {track !== 'SEO' && <TrackTag track={r.requestCategory} />}
                       {r.unread > 0 && <NewReply n={r.unread} />}
                     </span>
                     <span className="mt-0.5 block text-xs text-slate-500">

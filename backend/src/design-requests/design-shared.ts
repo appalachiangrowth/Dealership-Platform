@@ -4,8 +4,10 @@ import { UPLOAD_ROOT } from '../media/media.service.js';
 
 /* used by the requests and by their message threads */
 
-/** the two tracks of Design & colours: "Add Pages" (blue) and "Build Your Own Theme" (green) */
-export const REQUEST_CATEGORIES = ['ADD_PAGE', 'CUSTOM_THEME'] as const;
+/** "Add Pages" (blue), "Build Your Own Theme" (green) and "SEO Services" (amber) */
+export const REQUEST_CATEGORIES = ['ADD_PAGE', 'CUSTOM_THEME', 'SEO'] as const;
+/** SEO Services › What do you need help with? The portals show the same names (components/SeoRequests.tsx). */
+export const SEO_SERVICES = ['Google Business Profile and Maps', 'Website and vehicle page SEO', 'Blog articles', 'Technical SEO check', 'Keyword and competitor research', 'Local listings', 'Not sure, please advise me'] as const;
 export type RequestCategory = (typeof REQUEST_CATEGORIES)[number];
 
 /** pictures in one request or one message */

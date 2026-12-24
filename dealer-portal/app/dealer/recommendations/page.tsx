@@ -6,7 +6,8 @@ import { api, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
 import { useTenant } from '@/components/DealerShell';
-import { RecommendModal } from '@/components/RecommendModal';
+import { distanceText, placeText, RecommendModal } from '@/components/RecommendModal';
+import { NetworkSearch, Photo } from '@/components/NetworkSearch';
 import { dateTime, money } from '@/lib/format';
 import { Badge, Button, Empty, ErrorBox, Loading, PageHeader, Pagination, Tabs, cx } from '@/components/ui';
 
@@ -18,8 +19,9 @@ interface Rec {
   message: string;
   createdAt: string;
   viewedAt: string | null;
-  dealer: { id: string; name: string; logo: string; phone: string; email: string; city: string; state: string };
-  vehicle: { title: string; state: 'for_sale' | 'sold' | 'unavailable'; price: unknown; mileage: number | null; stockNumber: string; thumbnail: string; url: string };
+  dealer: { id: string; name: string; logo: string; phone: string; email: string; city: string; state: string; miles: number | null };
+  /** mine: the vehicle belongs to this dealership */
+  vehicle: { mine: boolean; title: string; state: 'for_sale' | 'sold' | 'unavailable'; price: unknown; mileage: number | null; stockNumber: string; thumbnail: string; url: string };
 }
 type List = { items: Rec[]; total: number; page: number; pageSize: number };
 
@@ -35,6 +37,7 @@ export default function RecommendationsPage() {
   const [tab, setTab] = useState<Tab>('received');
   const [adding, setAdding] = useState(false);
   const [rev, setRev] = useState(0);
+  const [term, setTerm] = useState(''); // search results take the place of the lists
   useEffect(() => {
     const p = new URLSearchParams(window.location.search);
     const t: Tab = p.get('tab') === 'sent' ? 'sent' : 'received';
@@ -42,9 +45,14 @@ export default function RecommendationsPage() {
     setStart({ tab: t, id: p.get('id') || '' });
   }, []);
   const open = (t: Tab) => {
+    setTerm('');
     setTab(t);
     setStart({ tab: t, id: '' });
     window.history.replaceState(null, '', t === 'sent' ? '?tab=sent' : window.location.pathname);
+  };
+  const sent = () => {
+    open('sent');
+    setRev((n) => n + 1);
   };
   if (!start) return <Loading />;
   return (
@@ -54,26 +62,29 @@ export default function RecommendationsPage() {
         desc="Vehicles that dealerships on the platform recommend to each other."
         actions={
           <Button onClick={() => setAdding(true)}>
-            <Handshake className="h-4 w-4" /> Recommend a vehicle
+            <Handshake className="h-4 w-4" /> Recommend my vehicle
           </Button>
         }
       />
-      <Tabs
-        tabs={[
-          { id: 'received', label: 'Received' },
-          { id: 'sent', label: 'Sent' },
-        ]}
-        value={tab}
-        onChange={(t) => open(t as Tab)}
-      />
-      <RecList key={`${tab}-${rev}`} tab={tab} focus={start.id} onAdd={() => setAdding(true)} />
+      {/* a new key after sending empties the search box */}
+      <NetworkSearch key={`search-${rev}`} term={term} onTerm={setTerm} onSent={sent} />
+      {!term && (
+        <>
+          <Tabs
+            tabs={[
+              { id: 'received', label: 'Received' },
+              { id: 'sent', label: 'Sent' },
+            ]}
+            value={tab}
+            onChange={(t) => open(t as Tab)}
+          />
+          <RecList key={`${tab}-${rev}`} tab={tab} focus={start.id} onAdd={() => setAdding(true)} />
+        </>
+      )}
       <RecommendModal
         open={adding}
         onClose={() => setAdding(false)}
-        onSent={() => {
-          open('sent');
-          setRev((n) => n + 1);
-        }}
+        onSent={sent}
       />
     </>
   );
@@ -120,11 +131,11 @@ function RecList({ tab, focus, onAdd }: { tab: Tab; focus: string; onAdd: () => 
         <Empty
           icon={<Handshake className="h-6 w-6" />}
           title={tab === 'received' ? 'No recommendations yet' : 'You have not recommended a vehicle yet'}
-          desc={tab === 'received' ? 'When another dealership recommends a vehicle to you, it shows up here and you get an email.' : 'Pick one of your vehicles and send it to another dealership.'}
+          desc={tab === 'received' ? 'When another dealership recommends a vehicle to you, it shows up here and you get an email.' : 'Find a vehicle at another dealership above, or send one of yours.'}
           action={
             tab === 'sent' ? (
               <Button size="sm" onClick={onAdd}>
-                Recommend a vehicle
+                Recommend my vehicle
               </Button>
             ) : undefined
           }
@@ -138,12 +149,12 @@ function RecList({ tab, focus, onAdd }: { tab: Tab; focus: string; onAdd: () => 
         {data.items.map((r) => {
           const v = r.vehicle;
           const [label, color] = LABEL[tab][r.status];
-          const place = [r.dealer.city, r.dealer.state].filter(Boolean).join(', ');
+          const place = [placeText(r.dealer), distanceText(r.dealer.miles)].filter(Boolean).join(', ');
           return (
             <li key={r.id} id={`rec-${r.id}`} className={cx('flex flex-col gap-4 p-4 sm:flex-row sm:p-5', focus === r.id && 'bg-blue-50/60')}>
               <div className="flex aspect-[4/3] w-full shrink-0 items-center justify-center overflow-hidden rounded-lg bg-slate-100 sm:w-44 sm:self-start">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                {v.thumbnail ? <img src={mediaUrl(v.thumbnail)} alt="" loading="lazy" className="h-full w-full object-cover" /> : <ImageIcon className="h-6 w-6 text-slate-400" />}
+                {v.thumbnail.startsWith('/dealer/') ? <Photo src={v.thumbnail} /> : v.thumbnail ? <img src={mediaUrl(v.thumbnail)} alt="" loading="lazy" className="h-full w-full object-cover" /> : <ImageIcon className="h-6 w-6 text-slate-400" />}
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -152,10 +163,11 @@ function RecList({ tab, focus, onAdd }: { tab: Tab; focus: string; onAdd: () => 
                     <img src={mediaUrl(r.dealer.logo)} alt="" className="h-6 w-6 rounded border border-slate-200 bg-white object-contain" />
                   )}
                   <span className="text-slate-600">
-                    {tab === 'received' ? 'Recommended by' : 'Recommended to'} <b className="text-slate-900">{r.dealer.name}</b>
-                    {place && ` in ${place}`}
+                    {tab === 'received' ? 'Recommended by' : 'Recommended to'} <b className="text-slate-900">{r.dealer.name || (placeText(r.dealer) ? 'a dealership' : 'another dealership')}</b>
+                    {place && (placeText(r.dealer) ? ` in ${place}` : `, ${place}`)}
                   </span>
                   <Badge color={color}>{label}</Badge>
+                  {tab === 'received' && v.mine && <Badge>Your vehicle</Badge>}
                 </div>
                 <h2 className="mt-1.5 break-words text-base font-bold text-slate-900">
                   {v.url ? (
@@ -167,7 +179,7 @@ function RecList({ tab, focus, onAdd }: { tab: Tab; focus: string; onAdd: () => 
                   )}
                 </h2>
                 {v.state === 'unavailable' ? (
-                  <p className="text-sm text-slate-500">{tab === 'sent' ? 'Not for sale on your website any more.' : 'No longer available.'}</p>
+                  <p className="text-sm text-slate-500">{tab === 'sent' && v.mine ? 'Not for sale on your website any more.' : 'No longer available.'}</p>
                 ) : (
                   <p className="flex flex-wrap items-center gap-x-2 text-sm text-slate-600">
                     <b className="text-slate-900">{Number(v.price) > 0 ? money(v.price) : 'Contact for price'}</b>
@@ -181,7 +193,7 @@ function RecList({ tab, focus, onAdd }: { tab: Tab; focus: string; onAdd: () => 
                   {dateTime(r.createdAt)}
                   {tab === 'sent' && r.viewedAt && `. Viewed ${dateTime(r.viewedAt)}`}
                 </p>
-                {(tab === 'received' || r.status === 'INTERESTED') && (r.dealer.phone || r.dealer.email) && (
+                {(r.dealer.phone || r.dealer.email) && (
                   <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm font-semibold text-blue-700">
                     {r.dealer.phone && (
                       <a href={`tel:${r.dealer.phone.replace(/[^\d+]/g, '')}`} className="inline-flex items-center gap-1.5 hover:underline">
