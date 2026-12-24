@@ -33,7 +33,10 @@ export default function LoginPage() {
       auth.clear();
       auth.setToken(r.token);
       await reload();
-      router.replace('/dealer');
+      // the page a link in an e-mail pointed to (DealerShell), once
+      const next = sessionStorage.getItem('dp_next') || '';
+      sessionStorage.removeItem('dp_next');
+      router.replace(next.startsWith('/dealer/') ? next : '/dealer');
     } catch (err) {
       const e2 = err as ApiError;
       if (e2.status === 409 && (e2.data as any)?.dealerships) setChoices((e2.data as any).dealerships);

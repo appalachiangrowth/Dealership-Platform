@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { createContext, useContext, useEffect, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  House, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, ShieldAlert, X, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings, Megaphone,
+  House, Handshake, Store, Palette, FileText, Car, Newspaper, Mail, Users, ExternalLink, LogOut, Menu, Plus, KeyRound, ShieldAlert, X, Check, Bell, FileSignature, ChevronDown, ChevronsUpDown, Settings, Megaphone,
 } from 'lucide-react';
 import { api, auth, mediaUrl, siteUrl, PLATFORM_ADMIN_URL } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -46,6 +46,8 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
   const [tenant, setTenant] = useState<DealerTenant | null>(null);
   const [open, setOpen] = useState(false);
   const [unread, setUnread] = useState(0);
+  /** vehicles other dealerships recommended that nobody here has opened yet */
+  const [recommended, setRecommended] = useState(0);
   // setup ticks next to "Your website" and the number of vehicles for sale (from the Overview numbers)
   const [setup, setSetup] = useState<{ done: Set<string>; forSale: number } | null>(null);
   const support = me?.user.kind === 'owner';
@@ -109,6 +111,21 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
     if (tenant && can('leads')) api('/dealer/leads?pageSize=1').then((r) => setUnread(r.unread)).catch(() => {});
   }, [tenant, pathname, can]);
 
+  useEffect(() => {
+    if (!tenant || !can('inventory')) return;
+    const load = () => api('/dealer/recommendations/count').then((r) => setRecommended(r.pending)).catch(() => {});
+    void load();
+    window.addEventListener('recommendations-changed', load);
+    return () => window.removeEventListener('recommendations-changed', load);
+  }, [tenant, pathname, can]);
+
+  // a recommendation opened from an e-mail while signed out: the login page brings the dealer back to it
+  useEffect(() => {
+    const { pathname: p, search } = window.location;
+    if (p === '/dealer/recommendations' && search && !me) sessionStorage.setItem('dp_next', p + search);
+    else if (me) sessionStorage.removeItem('dp_next');
+  }, [me]);
+
   useEffect(() => setOpen(false), [pathname]);
 
   // the account menu (avatar at the bottom of the sidebar): closes on a new page, an outside click or Escape
@@ -168,6 +185,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
           ],
         },
         { href: '/dealer/leads', label: 'Leads & Inquiries', icon: Mail, perm: ['leads'], badge: unread },
+        { href: '/dealer/recommendations', label: 'Recommendations', icon: Handshake, perm: ['inventory'], badge: recommended },
         {
           href: '/dealer/design',
           label: 'Themes & Designs',

@@ -271,6 +271,21 @@ export class LeadsService {
     }
   }
 
+  /** public addresses of several vehicles of one dealership (vehicle id → address, "" = the dealership has no website) */
+  async listingUrls(tenantId: string, vehicles: { id: string; slug: string }[]): Promise<{ origin: string; urls: Map<string, string> }> {
+    const [site, seo] = await Promise.all([this.siteOf(tenantId, ''), this.prisma.seoSettings.findUnique({ where: { tenantId }, select: { inventoryBase: true } })]);
+    const base = (seo?.inventoryBase || DEFAULT_INVENTORY_BASE).replace(/^\/+|\/+$/g, '') || DEFAULT_INVENTORY_BASE;
+    const urls = new Map<string, string>();
+    for (const v of vehicles) {
+      if (!site.origin) continue;
+      const u = new URL(v.slug ? `/${base}/${encodeURIComponent(v.slug)}` : '/vehicle.html', site.origin);
+      if (!v.slug) u.searchParams.set('id', v.id);
+      if (site.tenant) u.searchParams.set('tenant', site.tenant);
+      urls.set(v.id, u.toString());
+    }
+    return { origin: site.origin, urls };
+  }
+
   /** the dealership's live website for links in e-mails: { origin, tenant: the ?tenant= the address needs or "" } */
   private async siteOf(tenantId: string, page: string): Promise<{ origin: string; tenant: string }> {
     const shared = sitesDomains();

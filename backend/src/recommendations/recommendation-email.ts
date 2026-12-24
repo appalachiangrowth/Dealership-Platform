@@ -1,0 +1,60 @@
+/** "Peerless Auto Sales recommended a vehicle for you" — pure function, no database (same look as the lead e-mail). */
+
+export interface RecommendationEmailInput {
+  fromName: string;
+  fromPhone: string;
+  fromEmail: string;
+  title: string;
+  /** without the trim, for the subject */
+  shortTitle: string;
+  price: string;
+  mileage: string;
+  stock: string;
+  message: string;
+  /** full https:// address, "" = none */
+  photo: string;
+  portalUrl: string;
+  listingUrl: string;
+}
+
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+export function buildRecommendationEmail(i: RecommendationEmailInput): { subject: string; text: string; html: string } {
+  const subject = `${i.fromName} recommended a vehicle for you: ${i.shortTitle}`.slice(0, 250);
+  const rows: [string, string][] = ([['Price', i.price], ['Mileage', i.mileage], ['Stock', i.stock]] as [string, string][]).filter(([, v]) => v);
+  const contact = [i.fromPhone, i.fromEmail].filter(Boolean).join(' · ');
+
+  const text = [
+    `${i.fromName} recommended this vehicle to you.`,
+    '',
+    i.title,
+    ...rows.map(([k, v]) => `${k}: ${v}`),
+    ...(i.message ? ['', `Note from ${i.fromName}:`, i.message] : []),
+    '',
+    `View it in your portal: ${i.portalUrl}`,
+    ...(i.listingUrl ? [`Vehicle page: ${i.listingUrl}`] : []),
+    ...(contact ? ['', `Contact ${i.fromName}: ${contact}`] : []),
+    '',
+  ].join('\n');
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head>
+<body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 12px"><tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e2e8f0">
+<tr><td bgcolor="#374151" style="background-color:#374151;padding:22px 28px">
+<div style="font-size:20px;font-weight:800;color:#ffffff">${esc(i.fromName)} recommended this vehicle to you</div>
+</td></tr>
+${i.photo ? `<tr><td><a href="${esc(i.portalUrl)}"><img src="${esc(i.photo)}" alt="${esc(i.title)}" width="600" style="display:block;width:100%;height:auto;border:0"></a></td></tr>` : ''}
+<tr><td style="padding:22px 28px 6px">
+<div style="font-size:18px;font-weight:700;color:#0f172a">${esc(i.title)}</div>
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin-top:8px">${rows.map(([k, v]) => `<tr><td style="padding:4px 24px 4px 0;color:#64748b;font-size:13px">${esc(k)}</td><td style="padding:4px 0;color:#0f172a;font-size:14px;font-weight:600">${esc(v)}</td></tr>`).join('')}</table>
+${i.message ? `<div style="margin-top:16px;font-size:13px;color:#64748b">Note from ${esc(i.fromName)}</div><div style="margin-top:4px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:14px;line-height:1.55;color:#0f172a;white-space:pre-wrap">${esc(i.message)}</div>` : ''}
+</td></tr>
+<tr><td style="padding:18px 28px 6px">
+<a href="${esc(i.portalUrl)}" style="display:inline-block;background:#1d4ed8;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;padding:12px 20px;border-radius:8px">View in your portal</a>
+${i.listingUrl ? `<a href="${esc(i.listingUrl)}" style="display:inline-block;margin-left:14px;color:#1d4ed8;text-decoration:none;font-size:14px;font-weight:600;padding:12px 0">See the vehicle page</a>` : ''}
+</td></tr>
+<tr><td style="padding:14px 28px 24px;font-size:13px;color:#64748b">${contact ? `Contact ${esc(i.fromName)}: ${esc(contact)}` : ''}</td></tr>
+</table></td></tr></table></body></html>`;
+  return { subject, text, html };
+}

@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { brandRun, onBrandingChange } from '@/lib/branding';
 import { useRouter } from 'next/navigation';
-import { ArrowUpDown, Car, ChevronDown, FileSignature, ImageIcon, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
+import { ArrowUpDown, Car, ChevronDown, FileSignature, Handshake, ImageIcon, Plus, Search, Star, Trash2, Upload } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
@@ -13,6 +13,7 @@ import { money, vehicleName } from '@/lib/format';
 import { FacebookIcon } from '@/lib/facebook';
 import { mpMissing } from '@/lib/marketplace';
 import { FbPostModal } from '@/components/fb/FbPostModal';
+import { RecommendModal, toRecommend } from '@/components/RecommendModal';
 
 
 type Issue = { field: string; label: string; msg: string };
@@ -179,6 +180,7 @@ export default function InventoryPage() {
   );
 
   const [fbVehicle, setFbVehicle] = useState<any>(null);
+  const [recVehicle, setRecVehicle] = useState<any>(null);
   // delete straight from the table (asks first)
   const [delVehicle, setDelVehicle] = useState<any>(null);
   const [deleting, setDeleting] = useState(false);
@@ -413,6 +415,17 @@ export default function InventoryPage() {
                         >
                           <Star className={cx('h-4 w-4', v.featured ? 'fill-amber-400 text-amber-400' : 'text-slate-300')} />
                         </button>
+                        {v.status === 'PUBLISHED' && (
+                          <button
+                            type="button"
+                            title="Recommend to dealer"
+                            aria-label={`Recommend ${vehicleName(v)} to another dealer`}
+                            onClick={() => setRecVehicle(v)}
+                            className="mr-1 rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-blue-700"
+                          >
+                            <Handshake className="h-4 w-4" />
+                          </button>
+                        )}
                         <Button
                           size="sm"
                           className="mr-1 inline-flex items-center gap-1 border-transparent bg-[#1877F2] text-xs font-bold text-white hover:bg-[#166fe5]"
@@ -476,6 +489,7 @@ export default function InventoryPage() {
       </div>
 
       <FbPostModal vehicle={fbVehicle} onClose={() => setFbVehicle(null)} />
+      <RecommendModal open={!!recVehicle} vehicle={recVehicle && toRecommend(recVehicle)} onClose={() => setRecVehicle(null)} />
       <Modal
         open={!!delVehicle}
         onClose={() => !deleting && setDelVehicle(null)}

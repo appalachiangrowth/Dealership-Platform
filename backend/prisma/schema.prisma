@@ -288,6 +288,8 @@ model Tenant {
   seoSettings        SeoSettings?
   designRequests     DesignRequest[]
   supportMessages    SupportMessage[]
+  recommendationsSent     VehicleRecommendation[] @relation("RecommendationFrom")
+  recommendationsReceived VehicleRecommendation[] @relation("RecommendationTo")
   visitorActivities  VisitorActivity[]
 
   @@index([status])
@@ -508,6 +510,7 @@ model Vehicle {
   leads  Lead[]
   fbListing FbListing?
   seo    SeoVehicle?
+  recommendations VehicleRecommendation[]
   deals  Deal[]
 
   @@unique([tenantId, slug])
@@ -1370,6 +1373,40 @@ model SupportMessage {
   @@index([tenantId, isRead])
   @@index([isRead, createdAt])
   @@index([createdAt])
+}
+
+// ───────── Dealer-to-dealer recommendations (dealer portal › Recommendations) ─────────
+
+enum RecommendationStatus {
+  PENDING
+  VIEWED
+  INTERESTED
+  DECLINED
+}
+
+/// One dealership recommends one of its vehicles to another dealership
+model VehicleRecommendation {
+  id           String               @id @default(uuid())
+  /// the recommending dealership (the vehicle is theirs)
+  fromDealerId String
+  toDealerId   String
+  /// null once the vehicle was deleted; vehicleTitle keeps its name for the history
+  vehicleId    String?
+  vehicleTitle String               @default("")
+  message      String               @default("")
+  status       RecommendationStatus @default(PENDING)
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+  viewedAt     DateTime?
+
+  fromDealer Tenant   @relation("RecommendationFrom", fields: [fromDealerId], references: [id], onDelete: Cascade)
+  toDealer   Tenant   @relation("RecommendationTo", fields: [toDealerId], references: [id], onDelete: Cascade)
+  vehicle    Vehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
+  @@index([toDealerId, status])
+  @@index([toDealerId, createdAt])
+  @@index([fromDealerId, createdAt])
+  @@index([vehicleId])
 }
 
 // ───────── Deals / Bill of Sale (dealer portal › Deals) ─────────
