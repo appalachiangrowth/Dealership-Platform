@@ -8,7 +8,7 @@ import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
 import { Badge, Button, Card, Drawer, Empty, ErrorBox, Field, Input, Loading, PageHeader, Pagination, Select, StatusBadge, Table, Td, Textarea, cx } from '@/components/ui';
 import { ago, dateTime, vehicleName } from '@/lib/format';
-import { IntentBadges, LeadJourney } from '@/components/LeadJourney';
+import { IntentBadges } from '@/components/LeadJourney';
 
 /** the trade-in photos the customer attached on the website: thumbnails, click = full size in a new tab */
 function TradeInPhotos({ photos }: { photos: string[] }) {
@@ -172,7 +172,6 @@ function LeadDrawer({ id, onClose, onChange }: { id: string; onClose: () => void
               </Button>
             </Field>
           )}
-          <LeadJourney leadId={id} />
           <div className="grid grid-cols-2 gap-4 border-t border-slate-100 pt-5">
             <Field label="Status">
               <Select value={data.status} onChange={(e) => patch({ status: e.target.value })}>
