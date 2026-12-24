@@ -1307,9 +1307,35 @@ enum DesignRequestCategory {
 enum DesignRequestStatus {
   NEW
   IN_REVIEW
+  /// the team asked the dealer something
+  NEEDS_INFO
+  /// a quote was sent and is not paid yet
+  PAYMENT_ASSIGNED
   IN_PROGRESS
   COMPLETED
   DECLINED
+}
+
+enum DesignMessageSender {
+  DEALER
+  ADMIN
+}
+
+/// TEXT = a message; the others are steps shown as a line in the thread (STATUS: text = the new status)
+enum DesignMessageKind {
+  TEXT
+  STATUS
+  QUOTE_SENT
+  QUOTE_CANCELED
+  PAYMENT_REPORTED
+  QUOTE_PAID
+}
+
+enum DesignQuoteStatus {
+  DRAFT
+  SENT
+  PAID
+  CANCELED
 }
 
 enum DesignContactPreference {
@@ -1356,7 +1382,9 @@ model DesignRequest {
   contactEmail      String                  @default("")
   contactPhone      String                  @default("")
   status            DesignRequestStatus     @default(NEW)
-  /// reply / status note from the platform team — the dealer sees it in the portal
+  /// the first time the team set "Needs info" (null: that step was never needed)
+  infoRequestedAt   DateTime?
+  /// before the message thread: the single reply of the platform team (copied into the thread by the SQL file)
   adminNotes        String                  @default("")
   /// login of the dealer user who sent it
   submittedBy       String                  @default("")
@@ -1367,9 +1395,61 @@ model DesignRequest {
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
+  messages DesignRequestMessage[]
+  quotes   DesignRequestQuote[]
+
   @@index([tenantId, createdAt])
   @@index([requestCategory, createdAt])
   @@index([status, createdAt])
+}
+
+/// The conversation of one design request (both tracks). The request itself is shown as the first message.
+model DesignRequestMessage {
+  id           String              @id @default(uuid())
+  requestId    String
+  sender       DesignMessageSender
+  kind         DesignMessageKind   @default(TEXT)
+  senderLogin  String              @default("")
+  senderName   String              @default("")
+  text         String              @default("")
+  /// /uploads/<dealer>/design-requests/… like the request's own images and voice note
+  images       String[]            @default([])
+  voiceNoteUrl String              @default("")
+  /// when the other side opened it (dealership or platform team); null = unread
+  readAt       DateTime?
+  createdAt    DateTime            @default(now())
+
+  request DesignRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([requestId, createdAt])
+  @@index([sender, readAt])
+}
+
+/// A price the platform team pitches for one design request. DRAFT is only visible in Platform Admin.
+model DesignRequestQuote {
+  id                String            @id @default(uuid())
+  requestId         String
+  amountCents       Int
+  currency          String            @default("USD")
+  billing           BillingCycle      @default(ONE_TIME)
+  /// "Service page + form", "Care plan"
+  planLabel         String            @default("")
+  notes             String            @default("")
+  status            DesignQuoteStatus @default(DRAFT)
+  createdBy         String            @default("")
+  sentAt            DateTime?
+  /// the dealer said "I sent the payment": its reference; only a Platform Admin sets PAID
+  paymentReference  String            @default("")
+  paymentReportedAt DateTime?
+  paidAt            DateTime?
+  paidBy            String            @default("")
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  request DesignRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  /// + a partial unique index in SQL: one DRAFT / SENT quote per request
+  @@index([requestId, createdAt])
 }
 
 // ───────── Support messages (dealer portal › Contact Us → Platform Admin › Support messages) ─────────

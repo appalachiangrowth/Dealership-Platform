@@ -30,8 +30,11 @@ export const useTenant = () => useContext(TenantCtx);
 const MENU_ITEM =
   'flex w-full items-center gap-3 px-3.5 py-2 text-left text-sm font-medium text-[#0F172A] outline-none transition hover:bg-[#F1F5F9] focus-visible:bg-[#F1F5F9]';
 
+/** the count next to a sidebar item (Inventory, Leads & Inquiries, unread replies) */
+const BADGE = 'shrink-0 rounded-full bg-[#1E293B] px-2 py-px text-xs font-semibold text-[#CBD5E1]';
+
 /** `soon`: a placeholder shown greyed out (not a link), e.g. "+ Add Future Platforms" */
-type SubItem = { href: string; label: string; feature?: string; soon?: boolean };
+type SubItem = { href: string; label: string; feature?: string; soon?: boolean; badge?: number };
 /**
  * A sidebar item. With `sub` it is a dropdown (chevron; open by default on any of its pages, toggled on click).
  * `group: true` = the row itself only opens / closes the dropdown (Themes & Design, FB Poster); otherwise the row
@@ -119,6 +122,26 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('recommendations-changed', load);
   }, [tenant, pathname, can]);
 
+  // unread replies of the platform team on Add Pages / Build Your Own Theme requests
+  const [replies, setReplies] = useState({ ADD_PAGE: 0, CUSTOM_THEME: 0 });
+  useEffect(() => {
+    if (!tenant || !can('design')) return;
+    let alive = true;
+    const load = () => {
+      if (document.visibilityState === 'visible') api('/dealer/design-requests/unread').then((r) => alive && setReplies(r)).catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 60_000);
+    window.addEventListener('pa:design-requests', load);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener('pa:design-requests', load);
+      document.removeEventListener('visibilitychange', load);
+    };
+  }, [tenant, pathname, can]);
+
   // a recommendation opened from an e-mail while signed out: the login page brings the dealer back to it
   useEffect(() => {
     const { pathname: p, search } = window.location;
@@ -195,8 +218,8 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
           group: true,
           sub: [
             { href: '/dealer/design', label: 'Design & Colors' },
-            { href: '/dealer/design/pages', label: 'Add Pages' },
-            { href: '/dealer/design/custom', label: 'Build Your Own Theme' },
+            { href: '/dealer/design/pages', label: 'Add Pages', badge: replies.ADD_PAGE },
+            { href: '/dealer/design/custom', label: 'Build Your Own Theme', badge: replies.CUSTOM_THEME },
           ],
         },
         {
@@ -329,7 +352,9 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                   </span>
                   {/* the "done" tick (set-up checklist); left out on dropdown rows, where the chevron needs the room */}
                   {i.done && !(i.group && subs.length) && <Check className="h-4 w-4 shrink-0 text-[#22C55E]" strokeWidth={2.4} aria-label="Complete" />}
-                  {!!i.badge && <span className="shrink-0 rounded-full bg-[#1E293B] px-2 py-px text-xs font-semibold text-[#CBD5E1]">{i.badge}</span>}
+                  {/* a closed dropdown shows the badges of its sub-items added up */}
+                  {!isOpen && subs.some((s) => s.badge) && <span className={BADGE}>{subs.reduce((n, s) => n + (s.badge || 0), 0)}</span>}
+                  {!!i.badge && <span className={BADGE}>{i.badge}</span>}
                 </>
               );
               const chevron = <ChevronDown className={cx('h-4 w-4 shrink-0 text-[#94A3B8] transition-transform duration-200', isOpen && 'rotate-180')} aria-hidden />;
@@ -398,7 +423,12 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
                                 on ? 'border-l-[#93C5FD] bg-[#1E293B] font-semibold text-white' : 'text-[#94A3B8] hover:bg-[#1E293B] hover:text-[#E2E8F0]',
                               )}
                             >
-                              <span className="truncate">{s.label}</span>
+                              <span className="min-w-0 flex-1 truncate">{s.label}</span>
+                              {!!s.badge && (
+                                <span className={cx(BADGE, on && 'bg-[#334155]')} title={`${s.badge} unread ${s.badge === 1 ? 'reply' : 'replies'}`}>
+                                  {s.badge}
+                                </span>
+                              )}
                             </Link>
                           );
                         })}

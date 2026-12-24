@@ -154,7 +154,7 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const isOwner = !loading && me?.user.kind === 'owner';
   // Teams & Permissions: only the counts this login may read
-  const newDesignRequests = useCountBadge(isOwner && canPlatform('themes_feeds_integrations'), '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
+  const newDesignRequests = useCountBadge(isOwner && canPlatform('themes_feeds_integrations'), '/platform/design-requests/count', 'pa:design-requests', (r) => (Number(r.new) || 0) + (Number(r.unread) || 0));
   const unreadSupport = useCountBadge(isOwner && canPlatform('support_messages'), '/platform/support-messages/count', 'pa:support-messages', (r) => Number(r.unread) || 0);
   const zellePayments = useCountBadge(isOwner && canPlatform('billing_manage'), '/platform/theme-payments/count', 'pa:theme-payments', (r) => Number(r.pending) || 0);
   // the sidebar without the sections this login has no access to
@@ -215,7 +215,7 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
                   </span>
                 )}
                 {i.badge === 'designRequests' && newDesignRequests > 0 && (
-                  <span title={`${newDesignRequests} new`} className="min-w-[1.25rem] rounded-full bg-blue-600 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                  <span title={`${newDesignRequests} new requests and unread messages`} className="min-w-[1.25rem] rounded-full bg-blue-600 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white">
                     {newDesignRequests > 99 ? '99+' : newDesignRequests}
                   </span>
                 )}

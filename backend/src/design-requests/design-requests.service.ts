@@ -1,5 +1,4 @@
 import { BadRequestException, HttpException, HttpStatus, Injectable, Logger, NotFoundException, PayloadTooLargeException, UnsupportedMediaTypeException } from '@nestjs/common';
-import { existsSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -11,18 +10,17 @@ import { toJpeg } from '../media/jpeg.js';
 import type { AuthUser } from '../common/auth.types.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
+import { DesignThreadsService } from './design-threads.service.js';
+import { categoryOf, DESIGN_MAX_IMAGES, ownUploads, REQUEST_CATEGORIES, type RequestCategory } from './design-shared.js';
 
 export const REQUEST_TYPES = ['EXTRA_PAGE', 'EXTRA_SECTION', 'DESIGN_CHANGE'] as const;
-export const REQUEST_STATUSES = ['NEW', 'IN_REVIEW', 'IN_PROGRESS', 'COMPLETED', 'DECLINED'] as const;
+export const REQUEST_STATUSES = ['NEW', 'IN_REVIEW', 'NEEDS_INFO', 'PAYMENT_ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'DECLINED'] as const;
 export const CONTACT_PREFERENCES = ['PORTAL', 'EMAIL', 'PHONE'] as const;
-/** the two tracks of Design & colours: "Add Pages" (blue) and "Build Your Own Theme" (green) */
-export const REQUEST_CATEGORIES = ['ADD_PAGE', 'CUSTOM_THEME'] as const;
 /** Add Pages › Page style / layout */
 export const LAYOUT_STYLES = ['CLEAN_INFO', 'LEAD_FOCUSED', 'MEDIA_GALLERY', 'MATCH_SITE'] as const;
 /** Add Custom Design / Theme › What would you like to customize? */
 export const DESIGN_AREAS = ['FULL_THEME', 'NEW_SECTION', 'COLORS_TYPOGRAPHY', 'HEADER_FOOTER', 'WIDGET_BANNER'] as const;
 type RequestType = (typeof REQUEST_TYPES)[number];
-type RequestCategory = (typeof REQUEST_CATEGORIES)[number];
 type RequestStatus = (typeof REQUEST_STATUSES)[number];
 type ContactPreference = (typeof CONTACT_PREFERENCES)[number];
 
@@ -39,7 +37,6 @@ const HEX = /^#[0-9a-f]{6}$/i;
 /** one upload (a phone photo or a few minutes of voice) */
 export const DESIGN_UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 const IMAGE_MAX_BYTES = 15 * 1024 * 1024;
-export const DESIGN_MAX_IMAGES = 10;
 const IMAGE_KEEP = ['jpg', 'png', 'webp', 'gif'];
 const IMAGE_CONVERT = ['heic', 'avif', 'bmp', 'tiff'];
 
@@ -57,28 +54,12 @@ function sniffAudio(buf: Buffer): string {
   return '';
 }
 
-/** only this dealership's own uploads that exist on disk */
-function ownUploads(tenantId: string, v: unknown, exts: string, max: number): string[] {
-  const re = new RegExp(`^/uploads/${tenantId.replace(/[^a-z0-9-]/g, '')}/design-requests/\\d{4}/\\d{2}/[a-f0-9]{16}\\.(${exts})$`);
-  const out: string[] = [];
-  for (const x of Array.isArray(v) ? v : typeof v === 'string' && v ? [v] : []) {
-    const u = String(x ?? '').trim().split(/[?#]/)[0];
-    if (re.test(u) && !out.includes(u) && existsSync(join(UPLOAD_ROOT, u.slice('/uploads/'.length)))) out.push(u);
-    if (out.length >= max) break;
-  }
-  return out;
-}
-
 /** a short title from the dealer's own words (the simple form has no title field) */
 function titleFrom(text: string, fallback: string): string {
   const first = text.replace(/\s+/g, ' ').trim();
   if (first.length < 3) return fallback;
   return first.length > 70 ? first.slice(0, 67).replace(/\s+\S*$/, '') + '…' : first;
 }
-
-/** the track of a request; requests sent before the two tracks: an extra page → ADD_PAGE, anything else → CUSTOM_THEME */
-const categoryOf = (r: { requestCategory?: RequestCategory | null; requestType: RequestType }): RequestCategory =>
-  r.requestCategory || (r.requestType === 'EXTRA_PAGE' ? 'ADD_PAGE' : 'CUSTOM_THEME');
 
 /** list of short texts ("Hero Banner", custom ones): trimmed, unique, at most `max` */
 function textList(v: unknown, max: number, len = 60): string[] {
@@ -104,7 +85,7 @@ function urlList(v: unknown): string {
 }
 
 /** what the dealer portal shows for one request */
-function dealerView(r: Prisma.DesignRequestGetPayload<object>) {
+export function dealerView(r: Prisma.DesignRequestGetPayload<object>) {
   return {
     id: r.id,
     dealerId: r.tenantId,
@@ -128,7 +109,7 @@ function dealerView(r: Prisma.DesignRequestGetPayload<object>) {
     contactEmail: r.contactEmail,
     contactPhone: r.contactPhone,
     status: r.status,
-    adminNotes: r.adminNotes,
+    infoRequestedAt: r.infoRequestedAt,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -136,8 +117,9 @@ function dealerView(r: Prisma.DesignRequestGetPayload<object>) {
 
 /**
  * Design requests: a dealership asks the platform team for an extra page, an extra section or a design change
- * (Dealer Portal › Design & colours); the team answers and moves it through
- * NEW → IN_REVIEW → IN_PROGRESS → COMPLETED / DECLINED (Platform Admin › Design requests).
+ * (Dealer Portal › Design & colours); the team moves it through
+ * NEW → IN_REVIEW (→ NEEDS_INFO) (→ PAYMENT_ASSIGNED) → IN_PROGRESS → COMPLETED / DECLINED (Platform Admin › Design
+ * requests). The conversation, unread counts and quotes are in design-threads.service.ts.
  */
 @Injectable()
 export class DesignRequestsService {
@@ -147,6 +129,7 @@ export class DesignRequestsService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly platform: PlatformSettingsService,
+    private readonly threads: DesignThreadsService,
   ) {}
 
   /* ───────────────── Dealer Portal ───────────────── */
@@ -154,13 +137,14 @@ export class DesignRequestsService {
   /** this dealership's requests + the platform's support contact + contact details to pre-fill the form */
   async listForDealer(tenantId: string, u: AuthUser) {
     const [rows, s, ps] = await Promise.all([
-      this.prisma.designRequest.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' }, take: 100 }),
+      this.prisma.designRequest.findMany({ where: { tenantId }, orderBy: { updatedAt: 'desc' }, take: 100 }),
       this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { email: true, phone: true } }),
       this.platform.all(),
     ]);
     const support = (ps as unknown as { support?: { email?: string; phone?: string; note?: string } }).support || {};
+    const extra = await this.threads.summaries(rows.map((r) => r.id), 'DEALER');
     return {
-      items: rows.map(dealerView),
+      items: rows.map((r) => ({ ...dealerView(r), ...extra(r.id) })),
       /** "Need to discuss directly?" — Platform Admin › Platform settings › Support */
       support: { email: support.email || '', phone: support.phone || '', note: support.note || '' },
       /** pre-filled in the form (editable) */
@@ -318,13 +302,17 @@ export class DesignRequestsService {
 
   /* ───────────────── Platform Admin ───────────────── */
 
-  /** NEW requests (sidebar badge) */
+  /** NEW requests and unread dealer messages (sidebar badge) */
   async newCount(scope: DealerScopeList = null) {
-    return { new: await this.prisma.designRequest.count({ where: { ...scopeWhere(scope), status: 'NEW' } }) };
+    const [fresh, unread] = await Promise.all([
+      this.prisma.designRequest.count({ where: { ...scopeWhere(scope), status: 'NEW' } }),
+      this.prisma.designRequestMessage.count({ where: { sender: 'DEALER', readAt: null, request: scopeWhere(scope) } }),
+    ]);
+    return { new: fresh, unread };
   }
 
   /** ?status=NEW&requestType=EXTRA_PAGE&dealerId=…&q=…&page=1&pageSize=25 */
-  async listForPlatform(q: { status?: string; requestType?: string; category?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
+  async listForPlatform(q: { status?: string; unread?: string; requestType?: string; category?: string; dealerId?: string; q?: string; page?: string; pageSize?: string }, scope: DealerScopeList = null) {
     const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
     const pageSize = Math.min(100, Math.max(5, parseInt(q.pageSize || '25', 10) || 25));
     const where: Prisma.DesignRequestWhereInput = {};
@@ -348,6 +336,7 @@ export class DesignRequestsService {
         { tenant: { domains: { some: { domain: { contains: term.toLowerCase() } } } } },
       ];
     }
+    if (q.unread === '1') where.messages = { some: { sender: 'DEALER', readAt: null } };
     if (and.length) where.AND = and;
     // counts per status follow the track filter; counts per track follow the status filter
     const trackWhere: Prisma.DesignRequestWhereInput = { ...where };
@@ -355,7 +344,7 @@ export class DesignRequestsService {
     const [rows, total, grouped] = await Promise.all([
       this.prisma.designRequest.findMany({
         where,
-        orderBy: [{ createdAt: 'desc' }],
+        orderBy: [{ updatedAt: 'desc' }], // the latest activity first
         skip: (page - 1) * pageSize,
         take: pageSize,
         include: {
@@ -372,6 +361,7 @@ export class DesignRequestsService {
       this.prisma.designRequest.count({ where }),
       this.prisma.designRequest.groupBy({ by: ['status'], where: and.length ? { AND: and } : {}, _count: { _all: true } }),
     ]);
+    const extra = await this.threads.summaries(rows.map((r) => r.id), 'ADMIN');
     const counts: Record<string, number> = Object.fromEntries(REQUEST_STATUSES.map((s) => [s, 0]));
     for (const g of grouped) counts[g.status] = g._count._all;
     const tracks = await this.prisma.designRequest.groupBy({ by: ['requestCategory', 'requestType'], where: trackWhere, _count: { _all: true } });
@@ -382,6 +372,7 @@ export class DesignRequestsService {
     return {
       items: rows.map((r) => ({
         ...dealerView(r),
+        ...extra(r.id),
         submittedBy: r.submittedBy,
         updatedBy: r.updatedBy,
         dealer: {
@@ -402,7 +393,7 @@ export class DesignRequestsService {
     };
   }
 
-  /** { status?, adminNotes? } — the dealer sees both in the portal at once */
+  /** { status? } — the dealer sees it in the progress tracker and the thread at once ({ adminNotes }: older admin app = a message) */
   async update(id: string, b: Record<string, unknown>, u: AuthUser) {
     const cur = await this.prisma.designRequest.findUnique({ where: { id } });
     if (!cur) throw new NotFoundException('Request not found');
@@ -410,10 +401,21 @@ export class DesignRequestsService {
     if (b.status !== undefined) {
       const status = pick<RequestStatus>(b.status, REQUEST_STATUSES);
       if (!status) throw new BadRequestException(`Status must be one of ${REQUEST_STATUSES.join(', ')}`);
+      if (status === 'PAYMENT_ASSIGNED' && status !== cur.status && !(await this.prisma.designRequestQuote.count({ where: { requestId: id, status: 'SENT' } }))) {
+        throw new BadRequestException('Send a payment to the dealer first: this stage is set by itself.');
+      }
       data.status = status;
+      if (status === 'NEEDS_INFO' && !cur.infoRequestedAt) data.infoRequestedAt = new Date();
     }
-    if (b.adminNotes !== undefined) data.adminNotes = cleanMl(b.adminNotes, 4000);
-    const row = await this.prisma.designRequest.update({ where: { id }, data });
+    const by = { requestId: id, sender: 'ADMIN' as const, senderLogin: u.login, senderName: u.name };
+    const messages: Prisma.DesignRequestMessageCreateManyInput[] = [];
+    if (data.status && data.status !== cur.status) messages.push({ ...by, kind: 'STATUS', text: String(data.status) });
+    if (b.adminNotes !== undefined) {
+      const note = cleanMl(b.adminNotes, 4000);
+      if (note && note !== cur.adminNotes) messages.push({ ...by, text: note });
+      data.adminNotes = note;
+    }
+    const [row] = await this.prisma.$transaction([this.prisma.designRequest.update({ where: { id }, data }), this.prisma.designRequestMessage.createMany({ data: messages })]);
     await this.audit.record('design-request.update', { tenantId: cur.tenantId, actor: u.login, detail: { id, from: cur.status, to: row.status } });
     return dealerView(row);
   }

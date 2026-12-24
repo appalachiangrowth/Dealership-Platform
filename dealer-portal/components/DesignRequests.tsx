@@ -5,52 +5,36 @@ import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import {
   Brush,
-  CheckCircle2,
-  Clock,
   FilePlus2,
   ImagePlus,
   LayoutTemplate,
   Mail,
   MessageCircle,
-  Mic,
   Palette,
   PanelTop,
   Phone,
   Plus,
-  RotateCcw,
   Send,
   Sparkles,
-  Square,
-  Trash2,
   X,
 } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useToast } from '@/components/toast';
-import { Badge, Button, Input, Spinner, Textarea, cx } from '@/components/ui';
+import { Badge, Button, Drawer, Input, Spinner, Textarea, cx } from '@/components/ui';
+import { audioExt, messageText, QuoteCard, REQUESTS_CHANGED, RequestStepper, RequestThread, requestsChanged, STATUS, stepsOf, uploadRequestFile, VoiceNote, type Picked, type RequestStatus, type ThreadData, type ThreadRequest } from '@/components/RequestThread';
 
 /* ─────────── Dealer Portal › Design & colors › "Add Pages" and "Build Your Own Theme" ─────────── */
 
 type Category = 'ADD_PAGE' | 'CUSTOM_THEME';
-type Status = 'NEW' | 'IN_REVIEW' | 'IN_PROGRESS' | 'COMPLETED' | 'DECLINED';
-type Contact = 'PORTAL' | 'EMAIL' | 'PHONE';
 
-type DesignRequest = {
-  id: string;
+type DesignRequest = ThreadRequest & {
   requestCategory: Category;
   designAreas: string[];
   pageSlug: string;
   layoutStyle: string;
   requestedSections: string[];
-  title: string;
   targetPage: string;
-  description: string;
-  colorText?: string;
-  images?: string[];
-  voiceNoteUrl?: string;
-  status: Status;
-  adminNotes: string;
-  createdAt: string;
   updatedAt: string;
 };
 
@@ -58,14 +42,6 @@ type Data = {
   items: DesignRequest[];
   support: { email: string; phone: string; note: string };
   contact: { email: string; phone: string };
-};
-
-export const STATUS: Record<Status, { label: string; color: string; step: number }> = {
-  NEW: { label: 'New', color: 'blue', step: 1 },
-  IN_REVIEW: { label: 'In review', color: 'amber', step: 2 },
-  IN_PROGRESS: { label: 'In progress', color: 'violet', step: 3 },
-  COMPLETED: { label: 'Completed', color: 'green', step: 4 },
-  DECLINED: { label: 'Declined', color: 'red', step: 0 },
 };
 
 export const AREAS: { id: string; label: string; desc: string; Icon: React.ElementType }[] = [
@@ -131,13 +107,32 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
         refreshing.current = false;
       });
     };
+    // and every 30 s while the page is open, and at once after something happened in a chat
+    const onChange = () => void reload();
+    const timer = setInterval(onFocus, 30_000);
+    window.addEventListener(REQUESTS_CHANGED, onChange);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
+      clearInterval(timer);
+      window.removeEventListener(REQUESTS_CHANGED, onChange);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
   }, [reload]);
+
+  const track: Category = mode === 'pages' ? 'ADD_PAGE' : 'CUSTOM_THEME';
+  const items = data?.items || [];
+  const [openId, setOpenId] = useState(''); // the request whose chat is open
+  const [pickedId, setPickedId] = useState(''); // the request shown in the tracker at the top (the last one opened)
+  const openChat = (id: string) => {
+    setPickedId(id);
+    setOpenId(id);
+  };
+  const ofTrack = items.filter((r) => r.requestCategory === track);
+  // top tracker: the one opened last, else a new reply, else the request still being worked on, else the latest
+  const top = items.find((r) => r.id === pickedId) || ofTrack.find((r) => r.unread) || ofTrack.find((r) => r.status !== 'COMPLETED' && r.status !== 'DECLINED') || ofTrack[0];
+  const opened = items.find((r) => r.id === openId);
 
   return (
     <div className="space-y-6">
@@ -150,6 +145,8 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
         </div>
       </div>
 
+      {top && <ProgressPanel request={top} onOpen={() => openChat(top.id)} />}
+
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
         <SimpleForm key={mode} mode={mode} data={data} onSent={reload} />
         <aside className="space-y-4">
@@ -157,7 +154,8 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
         </aside>
       </div>
 
-      <MyRequests data={data} loading={loading} error={error} highlight={mode === 'pages' ? 'ADD_PAGE' : 'CUSTOM_THEME'} />
+      <MyRequests data={data} loading={loading} error={error} highlight={track} onOpen={openChat} />
+      {opened && <ChatDrawer key={opened.id} request={opened} onClose={() => setOpenId('')} />}
     </div>
   );
 }
@@ -167,128 +165,8 @@ export function DesignRequests({ mode }: { mode: 'pages' | 'custom' }) {
 const COLOR_PRESETS = ['Black & Gold', 'Navy & White', 'Red & Black', 'Blue & Silver', 'Green & White', 'Match my logo'];
 const MAX_IMAGES = 10;
 const MAX_IMAGE_MB = 15;
-const MAX_VOICE_SECONDS = 5 * 60;
-
-type Picked = { file: File; url: string };
-
-const fmtTime = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
-
-/** the browser's best audio format: WebM (Chrome / Android / Edge), Ogg (Firefox), MP4 (Safari / iPhone) */
-function pickAudioMime(): string {
-  if (typeof MediaRecorder === 'undefined') return '';
-  return ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4', 'audio/aac'].find((m) => MediaRecorder.isTypeSupported(m)) || '';
-}
-const audioExt = (type: string) => (/ogg/.test(type) ? 'ogg' : /mp4|aac|m4a/.test(type) ? 'm4a' : 'webm');
-
-/** Record Voice Note: record → stop → listen → delete / record again */
-function VoiceNote({ value, onChange, disabled }: { value: Blob | null; onChange: (b: Blob | null) => void; disabled?: boolean }) {
-  const [state, setState] = useState<'idle' | 'recording'>('idle');
-  const [secs, setSecs] = useState(0);
-  const [err, setErr] = useState('');
-  const rec = useRef<MediaRecorder | null>(null);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const [preview, setPreview] = useState('');
-
-  useEffect(() => {
-    if (!value) {
-      setPreview('');
-      return;
-    }
-    const u = URL.createObjectURL(value);
-    setPreview(u);
-    return () => URL.revokeObjectURL(u);
-  }, [value]);
-
-  // leaving the page while recording: stop the microphone
-  useEffect(
-    () => () => {
-      if (timer.current) clearInterval(timer.current);
-      try {
-        rec.current?.stream.getTracks().forEach((t) => t.stop());
-      } catch {
-        /* already stopped */
-      }
-    },
-    [],
-  );
-
-  async function start() {
-    setErr('');
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setErr('Voice notes are not supported in this browser. Please type your request instead.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mime = pickAudioMime();
-      const r = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-      const parts: BlobPart[] = [];
-      r.ondataavailable = (e) => e.data.size && parts.push(e.data);
-      r.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (timer.current) clearInterval(timer.current);
-        const blob = new Blob(parts, { type: r.mimeType || mime || 'audio/webm' });
-        onChange(blob.size ? blob : null);
-        setState('idle');
-      };
-      rec.current = r;
-      r.start(1000);
-      setSecs(0);
-      setState('recording');
-      const t0 = Date.now();
-      timer.current = setInterval(() => {
-        const s = (Date.now() - t0) / 1000;
-        setSecs(s);
-        if (s >= MAX_VOICE_SECONDS && r.state === 'recording') r.stop();
-      }, 250);
-    } catch {
-      setErr('We could not use your microphone. Please allow microphone access and try again.');
-    }
-  }
-
-  const stop = () => rec.current?.state === 'recording' && rec.current.stop();
-
-  return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-      {state === 'recording' ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="inline-flex items-center gap-2 text-sm font-semibold text-red-600">
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red-600" /> Recording… {fmtTime(secs)}
-          </span>
-          <Button type="button" variant="secondary" onClick={stop}>
-            <Square className="h-4 w-4" /> Stop
-          </Button>
-        </div>
-      ) : value && preview ? (
-        <div className="flex flex-wrap items-center gap-3">
-          <audio controls src={preview} className="h-10 max-w-full flex-1" />
-          <Button type="button" variant="secondary" onClick={() => void start()} disabled={disabled}>
-            <RotateCcw className="h-4 w-4" /> Re-record
-          </Button>
-          <button type="button" onClick={() => onChange(null)} disabled={disabled} className="inline-flex items-center gap-1 text-sm font-medium text-red-600 hover:underline">
-            <Trash2 className="h-4 w-4" /> Delete
-          </button>
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center gap-3">
-          <Button type="button" variant="secondary" onClick={() => void start()} disabled={disabled}>
-            <Mic className="h-4 w-4" /> Record Voice Note
-          </Button>
-          <span className="text-xs text-slate-500">Prefer to talk? Just tell us what you want.</span>
-        </div>
-      )}
-      {err && <p className="mt-2 text-xs text-red-600">{err}</p>}
-    </div>
-  );
-}
-
-/** one file → /uploads/… (backend POST /dealer/design-requests/upload) */
-async function uploadOne(file: Blob, name: string): Promise<string> {
-  const form = new FormData();
-  form.append('file', file, name);
-  const r = await api<{ url: string }>('/dealer/design-requests/upload', { method: 'POST', form });
-  return r.url;
-}
+const BASE = '/dealer/design-requests';
+const UPLOAD = `${BASE}/upload`;
 
 function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: Data | null; onSent: () => Promise<void> | void }) {
   const toast = useToast();
@@ -336,12 +214,12 @@ function SimpleForm({ mode, data, onSent }: { mode: 'pages' | 'custom'; data: Da
       const urls: string[] = [];
       for (let i = 0; i < images.length; i++) {
         setSending(`Uploading image ${i + 1} of ${images.length}…`);
-        urls.push(await uploadOne(images[i].file, images[i].file.name || `image-${i + 1}.jpg`));
+        urls.push(await uploadRequestFile(UPLOAD, images[i].file, images[i].file.name || `image-${i + 1}.jpg`));
       }
       let voiceNoteUrl = '';
       if (voice) {
         setSending('Uploading voice note…');
-        voiceNoteUrl = await uploadOne(voice, `voice-note.${audioExt(voice.type)}`);
+        voiceNoteUrl = await uploadRequestFile(UPLOAD, voice, `voice-note.${audioExt(voice.type)}`);
       }
       setSending('Sending…');
       await api('/dealer/design-requests', {
@@ -483,9 +361,86 @@ function SupportCard({ data, loading }: { data: Data | null; loading: boolean })
   );
 }
 
+/* ───────────────── progress of one request, at the top of the page ───────────────── */
+
+const NEXT: Record<RequestStatus, string> = {
+  NEW: 'We have your request and will look at it soon.',
+  IN_REVIEW: 'Our team is looking at your request.',
+  NEEDS_INFO: 'We need something from you. Please answer in the chat.',
+  PAYMENT_ASSIGNED: 'Your payment is ready. Work starts once it is confirmed.',
+  IN_PROGRESS: 'Our team is building it now.',
+  COMPLETED: 'All done. Write to us in the chat if you need a change.',
+  DECLINED: '',
+};
+
+function TrackTag({ page }: { page: boolean }) {
+  return <span className={cx('rounded-full px-2 py-0.5 text-[11px] font-bold', page ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800')}>{page ? 'Add Pages' : 'Build Your Own Theme'}</span>;
+}
+
+const NewReply = ({ n }: { n: number }) => (
+  <span className="inline-flex items-center gap-1 rounded-full bg-blue-700 px-2 py-0.5 text-[11px] font-bold text-white">
+    <MessageCircle className="h-3 w-3" /> {n === 1 ? 'New reply' : `${n} new replies`}
+  </span>
+);
+
+function ProgressPanel({ request: r, onOpen }: { request: DesignRequest; onOpen: () => void }) {
+  const due = r.quote?.status === 'SENT';
+  return (
+    <section aria-label="Request progress" className="rounded-2xl border border-slate-300 bg-white p-5 shadow-sm">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <b className="break-words text-slate-900">{r.title}</b>
+            <TrackTag page={r.requestCategory === 'ADD_PAGE'} />
+            {r.unread > 0 && <NewReply n={r.unread} />}
+          </div>
+          <p className="mt-0.5 text-sm text-slate-600">{NEXT[r.status]}</p>
+        </div>
+        <Button onClick={onOpen} variant={due ? 'success' : 'primary'}>
+          <MessageCircle className="h-4 w-4" /> {due && !r.quote?.paymentReportedAt ? `Review and pay ${r.quote?.label}` : 'Open chat'}
+        </Button>
+      </div>
+      <RequestStepper request={r} />
+    </section>
+  );
+}
+
+/* ───────────────── chat of one request ───────────────── */
+
+function ChatDrawer({ request, onClose }: { request: DesignRequest; onClose: () => void }) {
+  const [data, setData] = useState<ThreadData | null>(null);
+  const [rev, setRev] = useState(0);
+  // the thread is newer than the list behind it
+  const live: ThreadRequest = data ? { ...request, status: data.status, infoRequestedAt: data.infoRequestedAt, quote: data.quotes[0] || null } : request;
+  const quote = data?.quotes.find((q) => q.status === 'SENT') || data?.quotes[0];
+  return (
+    <Drawer open onClose={onClose} title={<span className="line-clamp-1 break-all">{request.title}</span>}>
+      <div className="-mx-6 -my-5 flex h-[calc(100%+2.5rem)] flex-col">
+        <div className="shrink-0 space-y-3 border-b border-slate-200 px-4 py-4 sm:px-6">
+          <RequestStepper request={live} />
+          {data && quote && (
+            <QuoteCard
+              key={quote.id}
+              quote={quote}
+              pay={data.pay}
+              path={`${BASE}/${request.id}`}
+              onData={(d) => {
+                setData(d);
+                setRev((n) => n + 1);
+                requestsChanged();
+              }}
+            />
+          )}
+        </div>
+        <RequestThread rev={rev} request={request} role="DEALER" base={BASE} onData={setData} className="flex-1" />
+      </div>
+    </Drawer>
+  );
+}
+
 /* ───────────────── My requests (both views) ───────────────── */
 
-function MyRequests({ data, loading, error, highlight }: { data: Data | null; loading: boolean; error: string; highlight: Category }) {
+function MyRequests({ data, loading, error, highlight, onOpen }: { data: Data | null; loading: boolean; error: string; highlight: Category; onOpen: (id: string) => void }) {
   const [show, setShow] = useState<'all' | Category>('all');
   const all = data?.items || [];
   const items = show === 'all' ? all : all.filter((r) => r.requestCategory === show);
@@ -495,7 +450,7 @@ function MyRequests({ data, loading, error, highlight }: { data: Data | null; lo
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
         <div>
           <div className="font-semibold text-slate-900">My requests</div>
-          <div className="text-xs text-slate-500">Status and replies from the platform team.</div>
+          <div className="text-xs text-slate-500">Open a request to chat with the platform team.</div>
         </div>
         <div className="flex items-center gap-1.5">
           {loading && data && <Spinner className="h-4 w-4 text-slate-400" />}
@@ -526,40 +481,44 @@ function MyRequests({ data, loading, error, highlight }: { data: Data | null; lo
         {items.map((r) => {
           const st = STATUS[r.status] || STATUS.NEW;
           const page = r.requestCategory === 'ADD_PAGE';
+          const m = r.lastMessage;
           return (
-            <li key={r.id} className={cx('border-l-4 px-5 py-4', page ? 'border-l-blue-500' : 'border-l-emerald-500')}>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <b className="text-slate-900">{r.title}</b>
-                    <span className={cx('rounded-full px-2 py-0.5 text-[11px] font-bold', page ? 'bg-blue-100 text-blue-700' : 'bg-emerald-100 text-emerald-700')}>{page ? 'Add Pages' : 'Build Your Own Theme'}</span>
-                  </div>
-                  <div className="mt-0.5 text-xs text-slate-500">
-                    {page && r.pageSlug && <span className="font-mono">/{r.pageSlug} · </span>}
-                    {!page && r.designAreas?.length > 0 && <>{r.designAreas.map((a) => AREAS.find((x) => x.id === a)?.label || a).join(', ')} · </>}
-                    {r.voiceNoteUrl && <>Voice note · </>}
-                    {r.images && r.images.length > 0 && <>{r.images.length} image{r.images.length === 1 ? '' : 's'} · </>}
-                    Sent {fmtDate(r.createdAt)}
-                    {r.updatedAt !== r.createdAt && <> · Updated {fmtDate(r.updatedAt)}</>}
-                  </div>
-                </div>
-                <Badge color={st.color}>
-                  {r.status === 'COMPLETED' ? <CheckCircle2 className="h-3 w-3" /> : <Clock className="h-3 w-3" />} {st.label}
-                </Badge>
-              </div>
-              {st.step > 0 && (
-                <div className="mt-3 flex max-w-md gap-1.5" aria-label={`Step ${st.step} of 4`}>
-                  {[1, 2, 3, 4].map((n) => (
-                    <span key={n} className={cx('h-1.5 flex-1 rounded-full', n <= st.step ? (st.step === 4 ? 'bg-emerald-500' : page ? 'bg-blue-600' : 'bg-emerald-600') : 'bg-slate-200')} />
-                  ))}
-                </div>
-              )}
-              {r.adminNotes && (
-                <div className="mt-3 rounded-xl border border-blue-100 bg-blue-50/60 px-3 py-2 text-sm text-slate-700">
-                  <div className="mb-0.5 text-[11px] font-bold uppercase tracking-wide text-blue-700">Reply from the team</div>
-                  <p className="whitespace-pre-line">{r.adminNotes}</p>
-                </div>
-              )}
+            <li key={r.id}>
+              <button
+                type="button"
+                onClick={() => onOpen(r.id)}
+                className={cx('block w-full border-l-4 px-5 py-4 text-left transition hover:bg-slate-50 focus-visible:bg-slate-50', page ? 'border-l-blue-500' : 'border-l-emerald-500', r.unread > 0 && 'bg-blue-50/60')}
+              >
+                <span className="flex flex-wrap items-start justify-between gap-3">
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <b className="break-words text-slate-900">{r.title}</b>
+                      <TrackTag page={page} />
+                      {r.unread > 0 && <NewReply n={r.unread} />}
+                    </span>
+                    <span className="mt-0.5 block text-xs text-slate-500">
+                      {page && r.pageSlug && <span className="font-mono">/{r.pageSlug} · </span>}
+                      {!page && r.designAreas?.length > 0 && <>{r.designAreas.map((a) => AREAS.find((x) => x.id === a)?.label || a).join(', ')} · </>}
+                      Sent {fmtDate(r.createdAt)}
+                      {r.updatedAt !== r.createdAt && <> · Updated {fmtDate(r.updatedAt)}</>}
+                    </span>
+                  </span>
+                  <Badge color={st.color}>{st.label}</Badge>
+                </span>
+                {r.status !== 'DECLINED' && (
+                  <span className="mt-3 flex max-w-md gap-1.5" aria-hidden>
+                    {stepsOf(r).map((s) => (
+                      <span key={s.id} className={cx('h-1.5 flex-1 rounded-full', s.due ? 'bg-amber-500' : s.state === 'done' ? 'bg-emerald-600' : s.state === 'current' ? 'bg-blue-700' : s.state === 'skipped' ? 'bg-slate-400' : 'bg-slate-200')} />
+                    ))}
+                  </span>
+                )}
+                {m && (
+                  <span className={cx('mt-2.5 line-clamp-1 text-sm', r.unread ? 'font-semibold text-slate-900' : 'text-slate-600')}>
+                    {m.kind === 'TEXT' && `${m.sender === 'DEALER' ? 'You' : m.name}: `}
+                    {messageText(m)}
+                  </span>
+                )}
+              </button>
             </li>
           );
         })}
