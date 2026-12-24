@@ -54,6 +54,33 @@ export class ApiError extends Error {
 
 type Opts = { method?: string; body?: unknown; form?: FormData; tenant?: string | false; raw?: boolean };
 
+/**
+ * One 401 is not proof that the login ended (it also happens for a moment while the server restarts). Ask the server
+ * once more with the same login: only a second 401 signs the person out. Requests that fail together share one check.
+ */
+let loginCheck: { token: string; run: Promise<boolean> } | null = null;
+export async function loginEnded(token: string): Promise<boolean> {
+  if (!token) return true;
+  if (auth.token() !== token) return !auth.token(); // signed out or signed in again in the meantime
+  if (loginCheck?.token !== token) {
+    const run = (async () => {
+      await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const r = await fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+        return r.status === 401;
+      } catch {
+        return false; // server not reachable: the login is kept
+      }
+    })();
+    const mine = { token, run };
+    loginCheck = mine;
+    void run.finally(() => {
+      if (loginCheck === mine) loginCheck = null;
+    });
+  }
+  return loginCheck!.run;
+}
+
 export async function api<T = any>(path: string, opts: Opts = {}): Promise<T> {
   const headers: Record<string, string> = {};
   const token = auth.token();
@@ -76,8 +103,8 @@ export async function api<T = any>(path: string, opts: Opts = {}): Promise<T> {
     /* plain text */
   }
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== 'undefined' && !path.startsWith('/auth/login')) {
-      auth.clear();
+    if (res.status === 401 && typeof window !== 'undefined' && !path.startsWith('/auth/login') && (await loginEnded(token))) {
+      if (auth.token() === token) auth.clear();
       if (!location.pathname.startsWith(`${BASE_PATH}/login`)) location.href = `${BASE_PATH}/login`;
     }
     const msg = (data && (Array.isArray(data.message) ? data.message.join(', ') : data.message)) || res.statusText || 'Something went wrong';

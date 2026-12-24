@@ -15,6 +15,8 @@
  * (FINANCING INQUIRY, INTERESTED VEHICLE, TRADE-IN VEHICLE …) in it. parseLeadMessage() sorts those lines out.
  */
 
+import { EMAIL_COLORS as C } from '../mail/email-colors.js';
+
 export const LEAD_FROM_NAME = 'Appalachian Growth Solutions';
 
 export type InquiryKind = 'vehicle' | 'financing' | 'tradein' | 'website';
@@ -349,23 +351,23 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
   ].join('');
 
   /* ── HTML (inline styles, tables: works in Gmail / Outlook / Apple Mail) ── */
-  const link = (v: string, href?: string) => (href ? `<a href="${esc(href)}" style="color:#1d4ed8;text-decoration:none;font-weight:600">${esc(v)}</a>` : esc(v));
+  const link = (v: string, href?: string) => (href ? `<a href="${esc(href)}" style="color:${C.heading};text-decoration:underline;font-weight:600">${esc(v)}</a>` : esc(v));
   const hRows = (rows: [string, string, string?][]) =>
     rows
       .filter(([, v]) => v)
       .map(
         ([k, v, href]) =>
-          `<tr><td style="padding:7px 0;width:150px;vertical-align:top;color:#64748b;font-size:13px">${esc(k)}</td><td style="padding:7px 0;vertical-align:top;color:#0f172a;font-size:14px;word-break:break-word">${link(v, href)}</td></tr>`,
+          `<tr><td style="padding:7px 0;width:150px;vertical-align:top;color:${C.muted};font-size:13px">${esc(k)}</td><td style="padding:7px 0;vertical-align:top;color:${C.text};font-size:14px;word-break:break-word">${link(v, href)}</td></tr>`,
       )
       .join('');
   const hSection = (h: string, inner: string) =>
     inner
-      ? `<tr><td style="padding:20px 28px 4px"><div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#1d4ed8;padding-bottom:6px;border-bottom:1px solid #e2e8f0">${esc(h)}</div>${inner}</td></tr>`
+      ? `<tr><td style="padding:20px 28px 4px"><div style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:${C.heading};padding-bottom:6px;border-bottom:1px solid ${C.border}">${esc(h)}</div>${inner}</td></tr>`
       : '';
   const table = (rows: string) => (rows ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:6px">${rows}</table>` : '');
   // thumbnails, 3 per row (card-size copies: /uploads/…?w=600), each linking to the full photo; then direct links
   const thumb = (u: string, n: number) =>
-    `<td width="33%" style="padding:4px;vertical-align:top"><a href="${esc(u)}" style="text-decoration:none"><img src="${esc(u + (u.includes('?') ? '&' : '?') + 'w=600')}" alt="Trade-in photo ${n + 1}" width="168" style="display:block;width:100%;max-width:168px;height:auto;border-radius:6px;border:1px solid #e2e8f0"></a></td>`;
+    `<td width="33%" style="padding:4px;vertical-align:top"><a href="${esc(u)}" style="text-decoration:none"><img src="${esc(u + (u.includes('?') ? '&' : '?') + 'w=600')}" alt="Trade-in photo ${n + 1}" width="168" style="display:block;width:100%;max-width:168px;height:auto;border-radius:6px;border:1px solid ${C.border}"></a></td>`;
   const grid: string[] = [];
   for (let r = 0; r < photos.length; r += 3) {
     const cells = photos.slice(r, r + 3).map((u, k) => thumb(u, r + k));
@@ -374,26 +376,26 @@ export function buildLeadEmail(i: LeadEmailInput): LeadEmail {
   }
   const photosHtml = photos.length
     ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:8px">${grid.join('')}</table>` +
-      `<div style="margin-top:8px;font-size:13px;color:#475569">Full size: ${photos.map((u, n) => `<a href="${esc(u)}" style="color:#1d4ed8;text-decoration:none;font-weight:600">Photo ${n + 1}</a>`).join(' &middot; ')}</div>`
+      `<div style="margin-top:8px;font-size:13px;color:${C.muted}">Full size: ${photos.map((u, n) => `<a href="${esc(u)}" style="color:${C.heading};text-decoration:underline;font-weight:600">Photo ${n + 1}</a>`).join(' &middot; ')}</div>`
     : '';
   const commentsHtml =
-    (p.comments ? `<div style="margin-top:10px;padding:12px 14px;background:#f8fafc;border-left:3px solid #1d4ed8;border-radius:4px;font-size:14px;line-height:1.55;color:#0f172a;white-space:pre-wrap">${esc(p.comments)}</div>` : '') +
+    (p.comments ? `<div style="margin-top:10px;padding:12px 14px;background:${C.body};border:1px solid ${C.border};border-radius:6px;font-size:14px;line-height:1.55;color:${C.text};white-space:pre-wrap">${esc(p.comments)}</div>` : '') +
       table(hRows(details.map(([k, v]) => [k, v] as [string, string]))) ||
-    `<div style="margin-top:10px;font-size:13px;color:#94a3b8">No comments.</div>`;
+    `<div style="margin-top:10px;font-size:13px;color:${C.muted}">No comments.</div>`;
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(subject)}</title></head>
-<body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 12px"><tr><td align="center">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e2e8f0">
-<tr><td bgcolor="#374151" style="background:#374151;background-color:#374151;padding:22px 28px">
-<div style="font-size:22px;font-weight:800;color:#ffffff;letter-spacing:-.01em">${esc(title)}</div>
-<div style="margin-top:4px;font-size:13px;color:#e5e7eb">Lead Submission from <strong style="color:#ffffff">${esc(LEAD_FROM_NAME)}</strong> &bull; ${esc(dealer)}</div>
+<body style="margin:0;padding:0;background:${C.background};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.background};padding:24px 12px"><tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:${C.body};border-radius:12px;overflow:hidden;border:1px solid ${C.border}">
+<tr><td style="padding:22px 28px;border-bottom:1px solid ${C.border}">
+<div style="font-size:22px;font-weight:800;color:${C.heading};letter-spacing:-.01em">${esc(title)}</div>
+<div style="margin-top:4px;font-size:13px;color:${C.muted}">Lead Submission from <strong style="color:${C.text}">${esc(LEAD_FROM_NAME)}</strong> &bull; ${esc(dealer)}</div>
 </td></tr>
 ${hSection('Contact Details', table(hRows(contactRows)))}
 ${hSection(tradeTitle, table(hRows(tradeRows)))}
 ${hSection('Trade-In Photos', photosHtml)}
 ${hSection(vehicleTitle, table(hRows(vehicleRows)))}
 ${hSection('Comments', commentsHtml)}
-<tr><td style="padding:16px 28px 22px"><div style="font-size:12px;color:#94a3b8">Hit <strong>Reply</strong> to answer ${esc(name || 'the customer')} directly.</div></td></tr>
+<tr><td style="padding:16px 28px 22px"><div style="font-size:12px;color:${C.muted}">Hit <strong>Reply</strong> to answer ${esc(name || 'the customer')} directly.</div></td></tr>
 </table>
 </td></tr></table></body></html>`;
 

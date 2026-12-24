@@ -2791,7 +2791,8 @@ export const EXTERIOR_COLORS: string[] = [
   "Tan",
   "Teal",
   "White",
-  "Yellow"
+  "Yellow",
+  "Other"
 ];
 
 export const INTERIOR_COLORS: string[] = [

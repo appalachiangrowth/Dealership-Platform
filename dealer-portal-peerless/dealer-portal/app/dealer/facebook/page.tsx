@@ -9,6 +9,7 @@ import { FacebookIcon, fb, useFb, type FbItem } from '@/lib/facebook';
 import { cx } from '@/components/ui';
 import { useToast } from '@/components/toast';
 import { announceFbActivity } from '@/components/fb/FbActivityBar';
+import { FbPostingNotice } from '@/components/fb/FbPostingNotice';
 import { CrossDealerVinModal, crossDealerOf, fbBlockReason, type CrossDealerVin, type MpPublishResult } from '@/components/fb/FbSafety';
 
 type MpVehicle = { id: string; title: string; status: string; stock: string; price?: number | null; photos: number; missing: string[]; listing: { status: string } };
@@ -494,6 +495,7 @@ export default function FbPostPage() {
             </div>
 
             <div className="flex flex-col gap-2.5 rounded-b-[14px] border-t border-[#E5E9F0] bg-[#F8FAFC] px-5 py-4">
+              <FbPostingNotice state={state} before />
               {running || mpBusy ? (
                 <div className="flex gap-2">
                   <Link href="/dealer/facebook/history" className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-[18px] text-[15px] font-semibold text-white hover:bg-[#1D4ED8]">

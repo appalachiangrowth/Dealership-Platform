@@ -47,8 +47,8 @@ const OPT: Record<string, string[]> = {
   vtype: VEHICLE_TYPE_OPTIONS,
   body: BODY_STYLES,
   condition: ['Used', 'New'],
-  ext: ['Black', 'White', 'Silver', 'Gray', 'Blue', 'Red', 'Green', 'Brown', 'Beige', 'Gold', 'Orange', 'Yellow', 'Purple'],
-  int: ['Black', 'Gray', 'Beige', 'Brown', 'White', 'Red', 'Blue', 'Other'],
+  ext: ['Black', 'White', 'Silver', 'Gray', 'Blue', 'Red', 'Green', 'Brown', 'Beige', 'Tan', 'Gold', 'Orange', 'Yellow', 'Purple', 'Other'],
+  int: ['Black', 'Gray', 'Beige', 'Tan', 'Brown', 'White', 'Red', 'Blue', 'Other'],
   trans: ['Automatic', 'Manual', 'CVT', 'Dual-Clutch'],
   drive: DRIVETRAINS,
   fuel: ['Gasoline', 'Diesel', 'Hybrid', 'Plug-in Hybrid', 'Electric', 'Biodiesel'],
@@ -1777,7 +1777,7 @@ export default function AiAddVehiclePage() {
   const aiBar = (() => {
     const n = photos.length;
     if (mode === 'manual' || (status && !status.hasKey))
-      return n ? <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>📷 {n} photo{n > 1 ? 's' : ''}. The first one is the cover; drag, ◀ ▶ or ★ to change the order.</div> : null;
+      return n ? <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>📷 {n} photo{n > 1 ? 's' : ''}. The first one is the cover. Drag to change the order.</div> : null;
     if (mode === 'video') return n ? <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>🎥 {n} photo{n === 1 ? '' : 's'} extracted from your video and arranged in the best order. Drag to reorder.</div> : null;
     if (!n) return null;
     if (!decoded) return <div className="ai-bar" style={{ background: '#F1F5F9', color: '#475569' }}>✨ AI will read and arrange the photos as soon as the VIN is found.</div>;

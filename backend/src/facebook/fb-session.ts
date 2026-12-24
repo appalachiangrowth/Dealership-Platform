@@ -571,14 +571,18 @@ export function createFbSession(opts) {
     try { await launching; } finally { launching = null; }
   }
 
-  async function fbCookies() {
-    if (!browser) return [];
+  /** Facebook's cookies, or null when Chrome did not answer (busy / closing): "unknown", never "logged out" */
+  async function readFbCookies() {
+    if (!browser) return null;
     try {
       if (typeof browser.cookies === 'function') {
         return (await browser.cookies()).filter((c) => /(^|\.)facebook\.com$/.test(String(c.domain || '').replace(/^\./, '')));
       }
     } catch (e) {}
-    try { return await page.cookies('https://www.facebook.com'); } catch (e) { return []; }
+    try { return await page.cookies('https://www.facebook.com'); } catch (e) { return null; }
+  }
+  async function fbCookies() {
+    return (await readFbCookies()) || [];
   }
 
   async function isLoggedIn() {
@@ -598,7 +602,16 @@ export function createFbSession(opts) {
    */
   async function needLogin(automated = false) {
     await ensureBrowser();
-    if (!(await isLoggedIn())) {
+    // One look is not enough to call a login lost (that pauses the account for 24 hours): right after a post Chrome can
+    // be too busy to answer. Look again before deciding; no answer at all = this task fails, the login is untouched.
+    let cookies = null;
+    for (let i = 0; i < 3; i++) {
+      if (i) await sleep(1500);
+      cookies = await readFbCookies();
+      if (cookies && cookies.some((c) => c.name === 'c_user')) break;
+    }
+    if (!cookies) throw new Error('The Facebook browser did not answer. Nothing was posted; try again in a minute.');
+    if (!cookies.some((c) => c.name === 'c_user')) {
       S.loginLost = true;
       if (automated) {
         tripBreaker('Facebook logged this account out (Not logged in)');
@@ -823,7 +836,8 @@ export function createFbSession(opts) {
   }
 
   async function switchAccount() {
-    if (busy) throw new Error('A task is running.');
+    // also between two queued posts: logging out there would fail the next one and pause the account
+    if (busy || running || queue.length || postQueue.length) throw new Error('Posting is not finished yet. Wait until it is complete or press Stop, then switch the account.');
     await ensureBrowser();
     const client = await page.createCDPSession();
     await client.send('Network.clearBrowserCookies');
@@ -2560,7 +2574,7 @@ export function createFbSession(opts) {
           }
           throw new Error(`The vehicle form did not load (screenshot ${s0}).`);
         }
-        await overlay('Filling in the vehicle details and photos… please don\'t click in this window.');
+        await overlay('Filling in the vehicle details and photos… <b>Don\'t click on this screen until posting is complete.</b>');
         const report = await fillVehicleForm(v);
         const missed = report.filter((r) => !r.ok);
         for (const r of report) log(`  ${r.ok ? '✓' : '✗'} ${r.name}${r.note ? ' — ' + r.note : ''}`);
@@ -2576,7 +2590,7 @@ export function createFbSession(opts) {
           // ---- automatic: Next → Publish
           mpStep('Publishing');
           setListing(v, { status: 'publishing' }, missed.length ? `Form filled (optional fields skipped: ${missed.map((m) => m.name).join(', ')}), publishing` : 'Form filled, publishing');
-          await overlay('Form filled. Publishing automatically…', 'ok');
+          await overlay('Form filled. Publishing automatically… <b>Don\'t click on this screen until posting is complete.</b>', 'ok');
           await page().keyboard.press('Escape').catch(() => {}); // close any open dropdown
           let next = await waitFbButton(['next'], 12000);
           let pub = null;
@@ -2628,7 +2642,7 @@ export function createFbSession(opts) {
 
         // wait for Facebook to leave the form (= listing created) instead of a fixed pause
         for (let i = 0; i < 40 && page().url().includes('/marketplace/create'); i++) await sleep(500);
-        await overlay('Publishing… waiting for Facebook to finish.');
+        await overlay('Publishing… waiting for Facebook to finish. <b>Don\'t click on this screen until posting is complete.</b>');
         await sleep(1500);
         // Category 1 first: a block / limit / checkpoint right after Publish pauses the whole account
         await riskGuard();
@@ -3455,7 +3469,7 @@ export function createFbSession(opts) {
     if (loginCache.checking) return loginCache.checking;
     loginCache.checking = (async () => {
       try {
-        const cookies = await Promise.race([fbCookies(), sleep(5000).then(() => null)]);
+        const cookies = await Promise.race([readFbCookies(), sleep(5000).then(() => null)]);
         if (cookies) {
           const c = cookies.find((x) => x.name === 'c_user');
           loginCache.loggedIn = !!c;

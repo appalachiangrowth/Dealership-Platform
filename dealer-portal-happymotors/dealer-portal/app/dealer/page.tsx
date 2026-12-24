@@ -141,7 +141,7 @@ export default function DealerOverview() {
               href={siteUrl(tenant)}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 text-sm font-semibold text-emerald-700 transition hover:border-emerald-300 hover:bg-emerald-100 hover:text-emerald-800"
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-[#475569] px-3.5 text-sm font-semibold text-[#FFFFFF] transition hover:bg-[#334155]"
             >
               <ExternalLink className="h-4 w-4" /> View website
             </a>
@@ -192,7 +192,7 @@ export default function DealerOverview() {
           <div className="flex flex-wrap items-center gap-4 border-b border-[#E5E9F0] px-5 py-4">
             <div className="flex min-w-[240px] flex-1 flex-col gap-0.5">
               <span className="text-[15px] font-bold text-[#0F172A]">Finish setting up your website</span>
-              <span className="text-sm text-[#526077]">Follow the steps in order. Your website shows friendly placeholders until each detail is filled in.</span>
+              <span className="text-sm text-[#526077]">Follow the steps in order.</span>
             </div>
             <span className="text-sm font-bold text-[#0F172A]">
               {doneCount} of {total} done

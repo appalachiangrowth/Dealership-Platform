@@ -14,9 +14,10 @@ import { api, mediaUrl } from '@/lib/api';
 import { useToast } from '@/components/toast';
 import { Button, cx } from '@/components/ui';
 import { money, vehicleName } from '@/lib/format';
-import { FacebookIcon, fb, fbLive, type FbItem, type FbJob, type FbSafety, type FbState } from '@/lib/facebook';
+import { FacebookIcon, fb, fbLive, fbPhase, type FbItem, type FbJob, type FbSafety, type FbState } from '@/lib/facebook';
 import { mpMissing, MP_FIX } from '@/lib/marketplace';
 import { announceFbActivity } from './FbActivityBar';
+import { DONT_CLICK, FbNotice } from './FbPostingNotice';
 import { CrossDealerVinModal, QuotaMeters, SafetyPauseBanner, crossDealerOf, fbBlockReason, safeHttps, type CrossDealerVin, type MpPublishResult } from './FbSafety';
 
 type LiveState = {
@@ -52,6 +53,10 @@ const MP_STATUS: Record<string, string> = {
   published: 'Listed on Marketplace',
   unconfirmed: 'Publish clicked — listing link not found yet',
   needs_attention: 'Created, but Facebook put it under "Needs attention" (not live)',
+  in_review: 'Submitted. Facebook is reviewing it (usually 5–15 minutes)',
+  paused: 'Paused by the safety cooldown. Check Facebook before posting it again',
+  none: 'Not listed',
+  unknown: 'Finished. Open the Marketplace page to see the result',
   failed: 'Marketplace listing failed',
 };
 
@@ -82,6 +87,8 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
   const [live, setLive] = useState<LiveState | null>(null);
   const [mpListing, setMpListing] = useState<MpListing | null>(null);
   const [stopping, setStopping] = useState(false);
+  const [needsYou, setNeedsYou] = useState(false); // Facebook waits for the dealer to click Publish
+  const top = useRef<HTMLDivElement>(null);
   const [conn, setConn] = useState<Connection | null>(null);
   const [needLogin, setNeedLogin] = useState(false);
   // safety (same as FB Poster): the 24 h safety pause and today's 5 / 5 budget
@@ -109,6 +116,7 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     setMpStarted(false);
     setLive(null);
     setMpListing(null);
+    setNeedsYou(false);
     setNeedLogin(false);
     setConn(null);
     setSafety(null);
@@ -157,37 +165,53 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     let alive = true;
     let mpEnded = false;
     let checking = false;
+    let inQueue = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     let release: (() => void) | null = fbLive.follow();
-    const onStatus = async (s: FbState) => {
+    /**
+     * The listing left the queue: read how it ended. The status can be saved a moment later and a request can fail, so
+     * this asks again until there is an answer — the popup never stays on "Starting…".
+     */
+    const settle = async (n = 0) => {
+      checking = true;
+      const r = await fb.get<{ vehicles: { id: string; listing: MpListing }[] }>('mp/vehicles').catch(() => null);
+      if (!alive) return;
+      const l = r?.vehicles.find((x) => x.id === v.id)?.listing;
+      const open = !l || ['queued', 'publishing', 'awaiting_publish'].includes(l.status);
+      if (inQueue) checking = false; // running (again): the next status change asks
+      else if (!open || (n >= 20 && l?.status !== 'queued')) {
+        checking = false;
+        mpEnded = true;
+        setMpListing(open ? { status: 'unknown', url: '', error: '' } : l);
+        if (l?.status === 'failed' && NEEDS_LOGIN.test(l.error || '')) setNeedLogin(true);
+        stopFollowing();
+      } else timer = setTimeout(() => void settle(n + 1), n < 20 ? 2000 : 6000);
+    };
+    let jobOpen = runId !== null;
+    const stopFollowing = () => {
+      if (jobOpen || inQueue || (mpStarted && !mpEnded)) return;
+      release?.();
+      release = null;
+    };
+    const onStatus = (s: FbState) => {
       if (!alive) return;
       setLive({ job: s.job, mp: s.mp });
+      setNeedsYou(fbPhase(s) === 'needsYou');
       if (s.safety) setSafety(s.safety);
       const mpBusy = s.mp.active?.vehicleId === v.id || s.mp.queue.some((q) => q.id === v.id);
-      // the Marketplace listing left the queue: read how it ended
-      if (mpStarted && !mpBusy && !mpEnded && !checking) {
-        checking = true;
-        const r = await fb.get<{ vehicles: { id: string; listing: MpListing }[] }>('mp/vehicles').catch(() => null);
-        checking = false;
-        const l = r?.vehicles.find((x) => x.id === v.id)?.listing;
-        if (alive && l && l.status !== 'queued') {
-          mpEnded = true;
-          setMpListing(l);
-          if (l.status === 'failed' && NEEDS_LOGIN.test(l.error || '')) setNeedLogin(true);
-        }
-      }
+      inQueue = mpBusy;
+      if (mpStarted && !mpBusy && !mpEnded && !checking) void settle();
       const sameJob = !!s.job && (!runId || s.job.runId === runId);
-      const jobBusy = runId !== null && (!sameJob || s.job!.status === 'running' || s.job!.status === 'queued');
+      jobOpen = runId !== null && (!sameJob || s.job!.status === 'running' || s.job!.status === 'queued');
       // nothing left to follow closely: back to the normal pace
-      if (!(jobBusy || mpBusy || (mpStarted && !mpEnded)) && release) {
-        release();
-        release = null;
-      }
+      stopFollowing();
     };
-    const off = fbLive.subscribe((s) => void onStatus(s));
+    const off = fbLive.subscribe(onStatus);
     void fbLive.refresh();
     return () => {
       alive = false;
       off();
+      if (timer) clearTimeout(timer);
       release?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -299,6 +323,7 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
       }
       if (errors.some((m) => NEEDS_LOGIN.test(m))) setNeedLogin(true);
       for (const m of errors) toast.error(m);
+      top.current?.scrollTo({ top: 0 }); // the progress is at the top of the popup
       announceFbActivity(); // the bar at the top of every page shows it too
       void poll();
       loadSafety();
@@ -306,6 +331,11 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
       setPosting(false);
     }
   }
+
+  const openFbPoster = () => {
+    onClose();
+    router.push('/dealer/facebook');
+  };
 
   async function stop() {
     setStopping(true);
@@ -354,8 +384,28 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
           : `Done · ${okN} of ${total} posted${job.failed ? ` · ${job.failed} failed` : ''}`;
   const allOk = !!job && !jobRunning && okN === total && total > 0;
 
+  const mpOk = mpListing?.status === 'published' || mpListing?.status === 'in_review';
+  const allGood = (runId === null || allOk) && (!mpStarted || mpOk);
   const progress = started && (
     <div className="space-y-2">
+      {busy ? (
+        needsYou ? (
+          <FbNotice tone="act">
+            <b>Facebook needs you.</b> Open FB Poster, then click Next and Publish on the Facebook screen.{' '}
+            <button type="button" onClick={openFbPoster} className="font-bold underline">
+              Open FB Poster
+            </button>
+          </FbNotice>
+        ) : (
+          <FbNotice tone="warn">
+            <b>Posting now.</b> {DONT_CLICK} You can close this window; posting continues.
+          </FbNotice>
+        )
+      ) : (
+        <FbNotice tone={allGood ? 'ok' : 'warn'}>
+          <b>{allGood ? 'Posting complete.' : 'Posting finished, but something needs your attention.'}</b> You can use the Facebook screen again.
+        </FbNotice>
+      )}
       {runId !== null && (
         <div className={cx('rounded-xl border p-3 text-sm', jobRunning ? 'border-blue-200 bg-blue-50/70' : allOk ? 'border-emerald-200 bg-emerald-50' : 'border-amber-200 bg-amber-50')}>
           <div className="flex items-start gap-2">
@@ -395,8 +445,8 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
         </div>
       )}
       {mpStarted && (
-        <div className={cx('flex items-start gap-2 rounded-xl border p-3 text-sm', mpBusy ? 'border-blue-200 bg-blue-50/70' : mpListing?.status === 'published' ? 'border-emerald-200 bg-emerald-50' : 'border-amber-200 bg-amber-50')}>
-          {mpBusy ? <Loader2 className="mt-0.5 h-4 w-4 animate-spin text-[#1877F2]" /> : mpListing?.status === 'published' ? <CheckCircle2 className="mt-0.5 h-4 w-4 text-emerald-600" /> : <Store className="mt-0.5 h-4 w-4 text-amber-600" />}
+        <div className={cx('flex items-start gap-2 rounded-xl border p-3 text-sm', mpBusy ? 'border-blue-200 bg-blue-50/70' : mpOk ? 'border-emerald-200 bg-emerald-50' : 'border-amber-200 bg-amber-50')}>
+          {mpBusy ? <Loader2 className="mt-0.5 h-4 w-4 animate-spin text-[#1877F2]" /> : mpOk ? <CheckCircle2 className="mt-0.5 h-4 w-4 text-emerald-600" /> : <Store className="mt-0.5 h-4 w-4 text-amber-600" />}
           <span className="min-w-0 flex-1">
             <b className="block text-slate-900">Marketplace: {mpText}</b>
             {mpListing?.error && <small className="block text-xs text-red-700">{mpListing.error}</small>}
@@ -424,10 +474,6 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     onClose();
     router.push(`/dealer/inventory/${id}?focus=${encodeURIComponent(field)}`);
   };
-  const openFbPoster = () => {
-    onClose();
-    router.push('/dealer/facebook');
-  };
 
   if (!v) return null;
 
@@ -438,7 +484,7 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
     );
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-[rgba(15,23,42,0.55)] px-4 py-6 sm:py-10" onMouseDown={(e) => e.target === e.currentTarget && !posting && onClose()}>
+    <div ref={top} className="fixed inset-0 z-50 overflow-y-auto bg-[rgba(15,23,42,0.55)] px-4 py-6 sm:py-10" onMouseDown={(e) => e.target === e.currentTarget && !posting && onClose()}>
       <div role="dialog" aria-modal="true" aria-labelledby="fbm-h" className="mx-auto flex w-full max-w-[720px] flex-col overflow-hidden rounded-2xl bg-white text-sm text-[#0F172A] shadow-[0_24px_60px_rgba(15,23,42,0.35)]">
         {/* header */}
         <div className="flex items-start gap-3.5 border-b border-[#E5E9F0] px-6 py-5">
@@ -633,6 +679,11 @@ export function FbPostModal({ vehicle, onClose, intro }: { vehicle: any | null; 
 
         {/* footer */}
         <div className="flex flex-wrap items-center gap-3 border-t border-[#E5E9F0] bg-[#F8FAFC] px-6 py-4">
+          {!started && !disconnected && (
+            <FbNotice tone="warn" className="w-full">
+              <b>Before you post:</b> once posting starts, don’t click on the Facebook screen until it is complete. You can keep using the rest of the portal.
+            </FbNotice>
+          )}
           {safetyBlock && !started ? (
             <p role="note" className={cx('m-0 flex min-w-[220px] flex-1 items-start gap-1.5 text-[13px] font-medium', /cooldown/i.test(safetyBlock) ? 'text-[#92400E]' : 'text-[#475569]')}>
               <Info className="mt-0.5 h-4 w-4 shrink-0" /> {safetyBlock}

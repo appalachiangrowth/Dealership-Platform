@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Info, ChevronDown } from 'lucide-react';
+import { Search, Sparkles, FileText, Settings2, Square, Store, ExternalLink, MoreHorizontal, Pencil, AlertTriangle, Monitor, Info } from 'lucide-react';
 import { mediaUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { fb, fbLeft, fbPaused, useFb, type FbSafety } from '@/lib/facebook';
@@ -282,7 +282,7 @@ export default function MarketplacePage() {
             <ErrorBox error={error} retry={reload} />
           </div>
         ) : !list.length ? (
-          <Empty title="No vehicles here" desc={data?.vehicles.length ? 'Try another filter or search.' : 'Add vehicles in Inventory first; they show up here ready for Marketplace.'} icon={<Store className="h-6 w-6" />} />
+          <Empty title="No vehicles here" desc={data?.vehicles.length ? 'Try another filter or search.' : 'Add vehicles to your inventory to list them on the Marketplace.'} icon={<Store className="h-6 w-6" />} />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -447,28 +447,6 @@ export default function MarketplacePage() {
             )}
           </div>
         )}
-        {/* collapsed by default: the explanation shows only when the heading is clicked */}
-        <details className="group border-t border-slate-100">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">
-            How It Works
-            <ChevronDown className="h-4 w-4 text-slate-500 transition-transform group-open:rotate-180" aria-hidden />
-          </summary>
-          <div className="space-y-2 px-5 pb-4 text-xs leading-relaxed text-slate-500">
-            <p>
-              The poster opens Facebook&apos;s “Create Vehicle Listing” form in your Facebook browser, fills in all fields at human typing speed, and uploads the photos (up to the
-              first 20). {data?.autoPublish === 'off' ? 'It then waits for you to click Next and Publish.' : 'It then clicks Next and Publish.'}
-            </p>
-            <p>After publishing, it finds the vehicle under “Your Listings” and saves its actual Facebook link.</p>
-            <p>
-              For safety, posting is limited to 5 vehicles per day, about 5 minutes apart. Similar listings are skipped for 48 hours, and if Facebook requests a slower pace, posting
-              pauses for 24 hours before automatically resuming the remaining vehicles.
-            </p>
-            <p>
-              Once or twice a day your listings are checked for the refresh buttons Facebook offers. Refresh turns blue when one is available. Refreshes run 2 minutes apart, up to{' '}
-              {data?.refresh?.dailyLimit ?? 5} per day, and do not count toward the 5 new vehicles per day. More can be queued: the rest runs on the following days. Delete &amp; Relist and Relist only run after you confirm them.
-            </p>
-          </div>
-        </details>
       </Card>
 
       <FbActivity />
@@ -770,13 +748,10 @@ function SettingsDrawer({ onClose, onSaved }: { onClose: () => void; onSaved: ()
               <Toggle checked={s.autoPublish !== 'off'} onChange={(v) => set('autoPublish', v ? 'on' : 'off')} label="Publish automatically" desc="Off: the form is filled and you press Publish." />
             </div>
           </div>
-          <Field label="Title template" hint="Tokens: {year} {make} {model} {trim} {price} {mileage} {body} {exterior} {interior}">
+          <Field label="Title template">
             <Input value={s.titleTemplate} onChange={(e) => set('titleTemplate', e.target.value)} />
           </Field>
-          <Field
-            label="Description template"
-            hint="{story} writes the whole description in plain English from the vehicle (the default). Also {transmission} {fuel} {drivetrain} {engine} {features} {features_block} {stock} {vin} {dealer_name} {dealer_phone} {dealer_address} {dealer_website}. Lines whose tokens are all empty are left out. Emojis are removed."
-          >
+          <Field label="Description template">
             <Textarea value={s.descriptionTemplate} onChange={(e) => set('descriptionTemplate', e.target.value)} rows={10} className="font-mono text-xs" />
           </Field>
           <Field label="Default hashtags">

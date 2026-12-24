@@ -1423,7 +1423,10 @@ export class FacebookService implements OnModuleInit, OnModuleDestroy {
   }
 
   async switchAccount(tenantId: string, u: AuthUser) {
-    const { s, account } = await this.live(tenantId, u);
+    const { s, account, uk } = await this.live(tenantId, u);
+    // between two queued posts the browser looks free, but logging out there would fail the next one and pause the account
+    const waiting = await this.prisma.fbQueueJob.count({ where: { tenantId, userKey: uk, action: { not: 'refresh_scan' }, status: { in: ['PENDING', 'PROCESSING'] } } });
+    if (waiting) throw new BadRequestException('Posting is not finished yet. Wait until it is complete or press Stop, then switch the account.');
     await this.wrap(s.viewStart());
     await this.wrap(s.switchAccount());
     await this.prisma.fbAccount.update({

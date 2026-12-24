@@ -16,8 +16,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { AlertTriangle, CheckCircle2, ChevronDown, Clock, Loader2, RotateCcw, Store, X, XCircle } from 'lucide-react';
-import { FacebookIcon, fb, fbLive, type FbJob, type FbState, type MpBatch, type MpBatchItem } from '@/lib/facebook';
+import { FacebookIcon, fb, fbLive, type FbJob, type FbState, type MpBatch, type MpBatchItem, fbPhase, type FbPhase } from '@/lib/facebook';
 import { cx } from '@/components/ui';
+import { DONT_CLICK } from './FbPostingNotice';
 
 type Live = {
   job: FbJob | null;
@@ -50,7 +51,8 @@ const nameOf = (it: MpBatchItem) => it.name || 'Vehicle';
 
 export function FbActivityBar({ enabled }: { enabled: boolean }) {
   const [live, setLive] = useState<Live | null>(null);
-  const [doneJob, setDoneJob] = useState<FbJob | null>(null); // finished Page post shown for a few seconds
+  const [phase, setPhase] = useState<FbPhase>('idle');
+  const [doneJob, setDoneJob] = useState<FbJob | null>(null); // finished Page post, shown until it is closed
   const [mpShowDone, setMpShowDone] = useState(false); // finished batch summary
   const [hidden, setHidden] = useState(false);
   const [open, setOpen] = useState(false); // the list of every vehicle of the batch
@@ -67,8 +69,9 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
     {
       if (!alive.current) return;
       setLive({ job: s.job, mp: s.mp, postQueue: s.postQueue || [] });
+      setPhase(fbPhase(s));
 
-      // a Page post that was running and is now finished → its summary for a moment
+      // a Page post that was running and is now finished → its summary, until it is closed
       const runKey = s.job ? `${s.job.runId || ''}:${s.job.startedAt}` : null;
       if (s.job?.status === 'running') {
         seenRunning.current.job = runKey;
@@ -77,7 +80,6 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
         seenRunning.current.job = null;
         setDoneJob(s.job);
         setHidden(false);
-        setTimeout(() => alive.current && setDoneJob((d) => (d === s.job ? null : d)), 12000);
       }
 
       // Marketplace batch: announce every vehicle that just finished; keep the summary of a finished batch
@@ -102,8 +104,6 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
           seenRunning.current.mp = null;
           setMpShowDone(true);
           setHidden(false);
-          // all fine: the summary goes away by itself; problems stay until closed
-          if (!b.failed && !b.attention) setTimeout(() => alive.current && setMpShowDone(false), 15000);
         }
       }
     }
@@ -220,6 +220,11 @@ export function FbActivityBar({ enabled }: { enabled: boolean }) {
 
   return (
     <div className="sticky top-0 z-20 border-b border-blue-200 bg-white/95 shadow-sm backdrop-blur">
+      {(phase === 'posting' || phase === 'needsYou') && (
+        <div role="status" className={cx('px-4 py-1.5 text-[13px] font-semibold sm:px-8', phase === 'needsYou' ? 'bg-[#FEE2E2] text-[#7F1D1D]' : 'bg-[#FEF3C7] text-[#78350F]')}>
+          {phase === 'needsYou' ? 'Facebook needs you: open FB Poster, then click Next and Publish on the Facebook screen.' : DONT_CLICK}
+        </div>
+      )}
       {/* ───── Page posts ───── */}
       {(shown || postWaiting.length > 0) && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-sm sm:px-8">

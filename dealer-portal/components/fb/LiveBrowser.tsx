@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, RotateCw, Globe, X, Keyboard, Send, Loader2 } from 'lucide-react';
-import { fb, fbFetch, fbViewSocket, useFb } from '@/lib/facebook';
+import { fb, fbFetch, fbPhase, fbViewSocket, useFb } from '@/lib/facebook';
 import { useToast } from '../toast';
 import { cx } from '../ui';
+import { FbPostingNotice } from './FbPostingNotice';
 
 const SPECIAL = new Set(['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete', 'Home', 'End', 'PageUp', 'PageDown']);
 
@@ -29,6 +30,15 @@ export function LiveBrowser() {
   const [src, setSrc] = useState('');
   const [focused, setFocused] = useState(false);
   const [typed, setTyped] = useState('');
+  // phones and tablets have no keyboard for the picture: they get the typing bar below it
+  const [touch, setTouch] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia('(pointer: coarse)');
+    const on = () => setTouch(mq.matches);
+    on();
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, []);
   const box = useRef<HTMLDivElement>(null);
   const img = useRef<HTMLImageElement>(null);
   const chain = useRef<Promise<unknown>>(Promise.resolve());
@@ -247,7 +257,9 @@ export function LiveBrowser() {
     setTyped('');
   };
 
-  const automation = state?.busy;
+  const phase = fbPhase(state);
+  // another task (reading your Pages, a refresh check …) uses the browser
+  const otherTask = !!state?.busy && phase !== 'posting' && phase !== 'needsYou';
 
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-300 bg-slate-800 shadow-lg">
@@ -272,10 +284,10 @@ export function LiveBrowser() {
           <X className="h-4 w-4" />
         </button>
       </div>
-      {automation && (
-        <div className="bg-amber-400 px-3 py-1.5 text-xs font-semibold text-amber-950">
-          Working: {state?.busyWhat || 'Facebook'}… you can watch here. Only click when the yellow box on the page asks you to.
-        </div>
+      {otherTask ? (
+        <div className="bg-amber-400 px-3 py-1.5 text-xs font-semibold text-amber-950">Working: {state?.busyWhat || 'Facebook'}… Please don’t click on this screen until it is finished.</div>
+      ) : (
+        <FbPostingNotice state={state} className="rounded-none border-x-0" />
       )}
       <div
         ref={box}
@@ -308,13 +320,19 @@ export function LiveBrowser() {
           </div>
         )}
       </div>
-      <div className="flex items-center gap-2 bg-slate-900 px-3 py-2">
+      {touch && !otherTask && phase !== 'posting' && (
+      <div className="bg-slate-900 px-3 py-2.5">
+        <p className="m-0 mb-2 text-xs text-slate-300">
+          <b className="text-white">Typing on a phone or tablet:</b> 1. Tap a box in the picture above. 2. Type your text here. 3. Press Send.
+        </p>
+        <div className="flex items-center gap-2">
         <input
           value={typed}
           onChange={(e) => setTyped(e.target.value)}
           onKeyDown={(e) => e.key === 'Enter' && sendTyped()}
-          placeholder="Phone / tablet: click a box in the picture, type here and press Send"
-          className="min-w-0 flex-1 rounded-md bg-white/10 px-3 py-1.5 text-xs text-white placeholder:text-slate-400 outline-none"
+          placeholder="Type here"
+          aria-label="Text to type on the Facebook screen"
+          className="min-w-0 flex-1 rounded-md bg-white/10 px-3 py-2 text-base text-white placeholder:text-slate-400 outline-none"
         />
         <button onClick={sendTyped} className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white">
           <Send className="h-3.5 w-3.5" /> Send
@@ -322,7 +340,9 @@ export function LiveBrowser() {
         <button onClick={() => send({ type: 'key', key: 'Enter' })} className="rounded-md bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-slate-200">
           Enter ↵
         </button>
+        </div>
       </div>
+      )}
     </div>
   );
 }

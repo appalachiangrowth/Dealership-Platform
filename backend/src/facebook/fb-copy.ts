@@ -223,12 +223,15 @@ const lc = (t) => {
   return /^[A-Z][a-z]+(?:[ -][a-z]+)*$/.test(w) ? w.toLowerCase() : w;
 };
 
+/** a color for the listing text: "Other" fills Facebook's color box, but "Other outside" says nothing to a buyer */
+const colorOf = (c) => (/^other$/i.test(String(c || '').trim()) ? '' : String(c || '').trim());
+
 /** everything a template may use, already cleaned (missing details are empty, never "undefined") */
 function factsOf(v, s) {
   const name = [v.year, v.make, v.model, v.trim].filter(Boolean).join(' ');
   const certified = !!(v.certified || v.condition === 'cpo');
-  const ext = lc(String(v.exteriorColor || '').trim());
-  const int = lc(String(v.interiorColor || '').trim());
+  const ext = lc(colorOf(v.exteriorColor));
+  const int = lc(colorOf(v.interiorColor));
   const mech = [];
   if (v.engine) mech.push(/engine|motor/i.test(v.engine) ? `${article(v.engine)} ${v.engine}` : `${article(v.engine)} ${v.engine} engine`);
   if (v.transmission) mech.push(`${article(lc(v.transmission))} ${lc(v.transmission).replace(/\s*transmission$/i, '')} transmission`);
@@ -430,7 +433,7 @@ function tokens(v, s) {
     year: v.year || '', make: v.make || '', model: v.model || '', trim: v.trim || '',
     price: v.price ? '$' + fmtNum(v.price) : '', mileage: fmtNum(v.mileage), vin: v.vin || '', stock: v.stock || '',
     processing_fee: v.processingFee ? '$' + fmtNum(v.processingFee) : '',
-    exterior: v.exteriorColor || '', interior: v.interiorColor || '', transmission: v.transmission || '',
+    exterior: colorOf(v.exteriorColor), interior: colorOf(v.interiorColor), transmission: v.transmission || '',
     fuel: v.fuelType || '', drivetrain: v.drivetrain || '', engine: v.engine || '', body: v.bodyStyle || '',
     condition: v.condition || '', title: v.title || '',
     features: features.join(', '),
@@ -488,7 +491,7 @@ export function templateCopy(v, s) {
 export async function aiCopy(v, s) {
   const facts = {
     year: v.year, make: v.make, model: v.model, trim: v.trim, price: v.price, processingFee: v.processingFee, mileage: v.mileage, condition: v.condition,
-    bodyStyle: v.bodyStyle, exteriorColor: v.exteriorColor, interiorColor: v.interiorColor, transmission: v.transmission,
+    bodyStyle: v.bodyStyle, exteriorColor: colorOf(v.exteriorColor), interiorColor: colorOf(v.interiorColor), transmission: v.transmission,
     fuelType: v.fuelType, drivetrain: v.drivetrain, engine: v.engine, features: v.features, vin: v.vin, stock: v.stock,
     horsepower: v.horsepower, mpg: v.mpg, doors: v.doors, seats: v.seats, owners: v.owners, accidents: v.accidents,
     safetyFeatures: v.safetyFeatures, dealerComments: v.comments, website: s.website,

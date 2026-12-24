@@ -861,7 +861,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
                 <Tip text={TIPS.images} label="photos" />
               </>
             }
-            desc="The first photo is the cover. Drag photos to change the order."
+            desc={`${photoN ? `${photoN} photo${photoN === 1 ? '' : 's'}. ` : ''}The first one is the cover. Drag to change the order.`}
             chip={photoN ? { text: `✓ ${photoN} photo${photoN === 1 ? '' : 's'}`, tone: 'ok' } : { text: 'At least 1 needed', tone: isReq('images') ? 'todo' : 'opt' }}
           >
             <div data-f="images" className={cx('scroll-mt-20 rounded-xl md:scroll-mt-28 transition', hot === 'images' && 'ring-2 ring-amber-400 ring-offset-4')}>

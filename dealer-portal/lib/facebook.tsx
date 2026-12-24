@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, API_URL, auth } from './api';
+import { api, API_URL, auth, loginEnded } from './api';
 
 /** FB Poster: one Facebook login per dealer user, running in a browser on the server. */
 
@@ -109,6 +109,35 @@ export function fbState<T = FbState & { logs: FbLog[] }>(query = ''): Promise<T>
   return p;
 }
 
+/** what the dealer should do with the Facebook screen right now */
+export type FbPhase = 'idle' | 'posting' | 'needsYou' | 'waiting';
+export function fbPhase(s: FbState | null | undefined): FbPhase {
+  if (!s) return 'idle';
+  const now = s.mp?.batch?.items.find((it) => it.status === 'running');
+  if (now && /^(Needs you|Waiting for you)/i.test(now.step || '')) return 'needsYou';
+  if (s.job?.status === 'running' || now || (s.mp?.active && s.mp.active.action !== 'refresh_scan')) return 'posting';
+  // a safety pause may need the dealer on the Facebook screen (code, password): no "don't click" then
+  if (fbPaused(s.safety)) return 'idle';
+  return s.postQueue?.length || s.mp?.queue?.length || (s.mp?.batch && !s.mp.batch.finishedAt) ? 'waiting' : 'idle';
+}
+
+/** how the last run ended (null = nothing finished in the last 30 minutes) */
+export function fbFinished(s: FbState | null | undefined): { key: string; ok: boolean; title: string; text: string } | null {
+  if (!s) return null;
+  const now = s.safety?.serverTime ? new Date(s.safety.serverTime).getTime() : Date.now();
+  const job = s.job && s.job.status !== 'running' && s.job.finishedAt ? s.job : null;
+  const batch = s.mp?.batch?.finishedAt ? s.mp.batch : null;
+  const mpLast = !!batch && (!job || batch.finishedAt! >= job.finishedAt!);
+  const at = mpLast ? batch!.finishedAt! : job?.finishedAt || 0;
+  if (!at || now - at > 30 * 60_000) return null;
+  const total = mpLast ? batch!.total : job!.total;
+  const done = mpLast ? batch!.done : job!.results.filter((r) => r.status === 'done').length;
+  const free = 'You can use the Facebook screen again.';
+  const key = `${mpLast ? 'mp' : 'job'}:${at}`;
+  if (total > 0 && done === total) return { key, ok: true, title: 'Posting complete.', text: free };
+  return { key, ok: false, title: `Posting finished: ${done} of ${total} done.`, text: `See the details for what still needs attention. ${free}` };
+}
+
 /** something is running on the dealer's Facebook browser (worth following closely) */
 export const fbBusy = (s: Partial<FbState> | null | undefined) =>
   !!s && (!!s.busy || s.job?.status === 'running' || !!s.postQueue?.length || !!s.mp?.active || !!s.mp?.queue?.length || !!s.mp?.running || !!(s.mp?.batch && !s.mp.batch.finishedAt));
@@ -169,7 +198,8 @@ async function pollOnce(): Promise<FbState | null> {
     return live.snap;
   } catch (e) {
     const st = (e as { status?: number }).status;
-    if (st === 401 || st === 403 || st === 404) live.off = true;
+    // (a 401 that ended the login already left this page; any other 401 was a passing one: keep asking)
+    if (st === 403 || st === 404) live.off = true;
     return null;
   }
 }
@@ -340,8 +370,8 @@ export async function fbFetch(path: string, init: RequestInit = {}) {
   if (tenant) headers['X-Tenant-Id'] = tenant;
   const res = await fetch(API_URL + path, { ...init, headers, cache: 'no-store' });
   // the login ran out: same as every other call — sign out and go to the login page
-  if (res.status === 401 && typeof window !== 'undefined') {
-    auth.clear(); // removes dp_token (and the support-mode dealership)
+  if (res.status === 401 && typeof window !== 'undefined' && (await loginEnded(token))) {
+    if (auth.token() === token) auth.clear(); // removes dp_token (and the support-mode dealership)
     const login = `${basePath()}/login`;
     if (!window.location.pathname.startsWith(login)) window.location.href = login;
   }
