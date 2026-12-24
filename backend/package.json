@@ -51,7 +51,8 @@
     "sharp": "^0.35.0",
     "ssh2": "^1.17.0",
     "stripe": "^18.0.0",
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "zipcodes": "^8.0.0"
   },
   "devDependencies": {
     "@nestjs/cli": "^12.0.0",

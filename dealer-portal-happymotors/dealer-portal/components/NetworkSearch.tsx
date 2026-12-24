@@ -204,10 +204,10 @@ function NetworkResults({ term, onSent }: { term: string; onSent: () => void }) 
       </h2>
       <p className="mb-3 text-sm text-slate-500">
         {data.located ? (
-          'Nearest dealership first. Distances are in a straight line.'
+          'Nearest dealership first. Distances are approximate, in a straight line.'
         ) : (
           <>
-            To sort by distance, set your map pin in{' '}
+            We do not know where your dealership is. To sort by distance, check your city, state and ZIP code, or set your map pin, in{' '}
             <Link href="/dealer/business" className="font-semibold text-blue-700 hover:underline">
               Business Details
             </Link>

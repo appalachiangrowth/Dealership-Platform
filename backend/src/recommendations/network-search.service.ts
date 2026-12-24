@@ -14,7 +14,7 @@ export interface Place {
   city: string;
   state: string;
   phone: string;
-  /** straight-line miles from the dealership that is looking; null = one of the two has no map pin */
+  /** straight-line miles from the dealership that is looking; null = the place of one of the two is not known */
   miles: number | null;
 }
 interface Entry {
@@ -70,7 +70,7 @@ export class NetworkSearchService {
           stockNumber: true, vin: true, exteriorColor: true, engine: true, drivetrain: true, transmission: true, fuelType: true,
         },
       }),
-      this.prisma.tenant.findMany({ where: { status: 'ACTIVE' }, select: { id: true, settings: { select: { city: true, state: true, phone: true, lat: true, lng: true } } } }),
+      this.prisma.tenant.findMany({ where: { status: 'ACTIVE' }, select: { id: true, settings: { select: { city: true, state: true, phone: true, zip: true, lat: true, lng: true } } } }),
     ]);
     return {
       vehicles: vehicles.map((v) => ({ id: v.id, tenantId: v.tenantId, year: v.year, label: labelOf(v), doc: searchDoc({ ...v, title: '' }) })),
@@ -122,7 +122,7 @@ export class NetworkSearchService {
     });
     const photos = await this.photos(rows);
     return {
-      /** false: this dealership has no map pin, so nothing could be sorted by distance */
+      /** false: the place of this dealership is not known, so nothing could be sorted by distance */
       located: !!here,
       total: hits.length,
       page,

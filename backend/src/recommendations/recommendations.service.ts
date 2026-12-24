@@ -20,7 +20,7 @@ const REPLIES: RecommendationStatus[] = ['VIEWED', 'INTERESTED', 'DECLINED'];
 
 const DEALER = {
   id: true, name: true, domains: { select: { domain: true, isPrimary: true } },
-  settings: { select: { name: true, logo: true, phone: true, email: true, leadTo: true, city: true, state: true, lat: true, lng: true } },
+  settings: { select: { name: true, logo: true, phone: true, email: true, leadTo: true, city: true, state: true, zip: true, lat: true, lng: true } },
 } satisfies Prisma.TenantSelect;
 const VEHICLE = {
   id: true, tenantId: true, title: true, year: true, make: true, model: true, trim: true, price: true, mileage: true, stockNumber: true, images: true, status: true,
