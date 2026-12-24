@@ -22,3 +22,14 @@ export function isStripeCheckoutUrl(u: unknown): u is string {
     return false;
   }
 }
+
+/** only Square's own payment pages are opened */
+export function isSquareCheckoutUrl(u: unknown): u is string {
+  if (typeof u !== 'string') return false;
+  try {
+    const x = new URL(u);
+    return x.protocol === 'https:' && ['square.link', 'squareup.com', 'squareupsandbox.com'].some((d) => x.hostname === d || x.hostname.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}

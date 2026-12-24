@@ -1,32 +1,23 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { BadgeCheck, Check, CreditCard, Eye, Info, Loader2, Lock, RotateCcw, ShieldCheck, Smartphone, Sparkles, Undo2, X } from 'lucide-react';
+import { BadgeCheck, Check, Eye, Info, Loader2, Lock, RotateCcw, Sparkles, Undo2, X } from 'lucide-react';
 import { api, mediaUrl, siteUrl } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { usSpelling } from '@/lib/spelling';
 import { useTenant } from '@/components/DealerShell';
 import { useToast } from '@/components/toast';
-import { Badge, Button, ErrorBox, Field, Input, Loading, Modal, Textarea, cx } from '@/components/ui';
+import { Badge, Button, ErrorBox, Field, Input, Loading, cx } from '@/components/ui';
 import { LivePreview, SiteThumbnail, type LivePreviewHandle } from '@/components/LivePreview';
 import { DesignSubNav } from '@/components/DesignRequests';
-import { isStripeCheckoutUrl, publishableMode } from '@/lib/stripe-mode';
+import { PayDesignModal, payMethodsOf, type PayResult } from '@/components/PayDesign';
+import { isSquareCheckoutUrl, isStripeCheckoutUrl, publishableMode } from '@/lib/stripe-mode';
 
 type Slot = { key: string; label: string; default: string; hint: string };
 
-/**
- * How a dealer can pay for a design. Card = Stripe Checkout (paid online, the design unlocks by itself) when the
- * design can be bought online; JazzCash / Easypaisa are sent to the platform team, who completes the payment.
- */
-const PAY_METHODS = [
-  { id: 'card', name: 'Credit / Debit card', sub: 'Visa, Mastercard, UnionPay', color: 'text-slate-700 bg-slate-100', Icon: CreditCard },
-  { id: 'jazzcash', name: 'JazzCash', sub: 'Mobile account or JazzCash app', color: 'text-red-700 bg-red-50', Icon: Smartphone },
-  { id: 'easypaisa', name: 'Easypaisa', sub: 'Mobile account or Easypaisa app', color: 'text-emerald-700 bg-emerald-50', Icon: Smartphone },
-] as const;
-
-/** back from Stripe: what the banner at the top shows */
+/** after a payment: what the banner at the top shows */
 type PayReturn =
-  | { kind: 'checking'; sessionId: string }
+  | { kind: 'checking' }
   | { kind: 'unlocked'; themeId: string; themeName: string }
   | { kind: 'slow'; themeName: string }
   | { kind: 'canceled' }
@@ -47,35 +38,24 @@ export default function DesignPage() {
   const [colors, setColors] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState('');
   const [request, setRequest] = useState<any>(null);
-  const [note, setNote] = useState('');
-  const [payMethod, setPayMethod] = useState('');
-  const [payDone, setPayDone] = useState('');
   const [previewId, setPreviewId] = useState(''); // a design being tried (not activated)
   const [payReturn, setPayReturn] = useState<PayReturn | null>(null);
   const preview = useRef<LivePreviewHandle>(null);
 
-  // back from Stripe Checkout: ?payment=success&session_id=… or ?payment=canceled. The design is unlocked by the
-  // server's webhook (never by this page): wait for it, then offer to use the design. The address is cleaned at once.
-  useEffect(() => {
-    const q = new URLSearchParams(window.location.search);
-    const payment = q.get('payment');
-    if (!payment) return;
-    const sessionId = q.get('session_id') || '';
-    window.history.replaceState(window.history.state, '', window.location.pathname);
-    if (payment === 'canceled') {
-      setPayReturn({ kind: 'canceled' });
-      return;
-    }
-    if (payment !== 'success' || !/^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId)) return;
-    setPayReturn({ kind: 'checking', sessionId });
+  const stopWatching = useRef<() => void>(() => undefined);
+  /** waits until the server has confirmed a payment (webhook or its own check) — this page never unlocks anything */
+  function watchPayment(query: string, themeName = '') {
+    stopWatching.current();
+    setPayReturn({ kind: 'checking' });
     let stop = false;
     let tries = 0;
-    let name = '';
+    let name = themeName;
     const poll = async () => {
       if (stop) return;
       tries++;
       try {
-        const r = await api(`/dealer/design/checkout/status?session_id=${encodeURIComponent(sessionId)}`);
+        const r = await api(`/dealer/design/checkout/status?${query}`);
+        if (stop) return;
         name = r.themeName || name;
         if (r.unlocked) {
           setPayReturn({ kind: 'unlocked', themeId: r.themeId, themeName: r.themeName });
@@ -84,10 +64,11 @@ export default function DesignPage() {
           return;
         }
         if (r.status === 'FAILED' || r.status === 'EXPIRED') {
-          setPayReturn({ kind: 'error', message: 'The payment was not completed. You were not charged for this design.' });
+          setPayReturn({ kind: 'error', message: 'The payment was not completed, so the design is still locked. If you were charged, please contact us.' });
           return;
         }
       } catch (e) {
+        if (stop) return;
         if (tries >= 3) {
           setPayReturn({ kind: 'error', message: (e as Error).message || 'We could not check this payment.' });
           return;
@@ -96,10 +77,26 @@ export default function DesignPage() {
       if (tries >= 30) setPayReturn({ kind: 'slow', themeName: name });
       else setTimeout(poll, 2000);
     };
-    poll();
-    return () => {
+    stopWatching.current = () => {
       stop = true;
     };
+    poll();
+  }
+
+  // back from a payment page: ?payment=success&session_id=… (Stripe), &purchase=… (Square), or ?payment=canceled.
+  // The address is cleaned at once.
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    const payment = q.get('payment');
+    if (payment) {
+      const sessionId = q.get('session_id') || '';
+      const purchase = (q.get('purchase') || '').match(/^[0-9a-f-]{36}/)?.[0] || '';
+      window.history.replaceState(window.history.state, '', window.location.pathname);
+      if (payment === 'canceled') setPayReturn({ kind: 'canceled' });
+      else if (payment === 'success' && /^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId)) watchPayment(`session_id=${encodeURIComponent(sessionId)}`);
+      else if (payment === 'success' && purchase) watchPayment(`purchase=${purchase}`);
+    }
+    return () => stopWatching.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -152,31 +149,34 @@ export default function DesignPage() {
     }
   }
 
-  /** Card payment: the server creates the Stripe Checkout page for this design (it sends only the design id) */
-  async function buyOnline(t: any) {
-    setBusy(`pay:${t.id}`);
-    try {
-      const r = await api('/dealer/design/checkout', { body: { themeId: t.id } });
-      const sameSite = typeof r?.url === 'string' && r.url.startsWith(`${window.location.origin}/`);
-      if (!isStripeCheckoutUrl(r?.url) && !sameSite) throw new Error('Online payment is not available right now. Please try again in a few minutes.');
-      window.location.assign(r.url);
-    } catch (e) {
-      toast.error((e as Error).message);
-      setBusy('');
-    }
+  /** Stripe / Square: the server creates the payment page for this design (it is sent only the design id) */
+  async function payOnPage(t: any, method: 'stripe' | 'square') {
+    const r = await api(`/dealer/design/checkout${method === 'square' ? '/square' : ''}`, { body: { themeId: t.id } });
+    const sameSite = typeof r?.url === 'string' && r.url.startsWith(`${window.location.origin}/`);
+    const ok = method === 'square' ? isSquareCheckoutUrl(r?.url) : isStripeCheckoutUrl(r?.url);
+    if (!ok && !sameSite) throw new Error('Online payment is not available right now. Please try again in a few minutes.');
+    window.location.assign(r.url);
+  }
+
+  /** PayPal: the server has taken the payment (or is waiting for PayPal to confirm it) */
+  function paid(r: PayResult) {
+    setRequest(null);
+    if (r.unlocked) {
+      stopWatching.current();
+      setPayReturn({ kind: 'unlocked', themeId: r.themeId, themeName: r.themeName });
+      toast.ok(`${r.themeName} is unlocked`);
+      reload();
+    } else watchPayment(`purchase=${r.purchaseId}`, r.themeName);
   }
 
   const testMode = (data.payments?.mode || publishableMode) === 'test';
-  const unlockButton = (t: any, size: 'sm' = 'sm') =>
-    t.access.online ? (
-      <Button size={size} variant="success" onClick={() => buyOnline(t)} loading={busy === `pay:${t.id}`}>
-        <Lock className="h-3.5 w-3.5" /> Unlock for {t.access.label}
-      </Button>
-    ) : (
-      <Button size={size} variant="success" onClick={() => setRequest(t)}>
-        <Lock className="h-3.5 w-3.5" /> Unlock · {t.access.label}
-      </Button>
-    );
+  const unlockButton = (t: any) => (
+    <Button size="sm" variant="success" onClick={() => setRequest(t)}>
+      <Lock className="h-3.5 w-3.5" /> Unlock for {t.access.label}
+    </Button>
+  );
+  /** waiting for the platform team: a Zelle transfer being checked, or a request for a design that is not sold online */
+  const waiting = (t: any) => (t.access.zelle?.status === 'CHECKING' ? 'Checking your Zelle payment' : t.access.requested && !payMethodsOf(t).length ? 'Requested — waiting for confirmation' : '');
 
   const previewSrc = siteUrl(tenant, `index.html?pa_live=1&pa_tenant=${encodeURIComponent(tenant.id)}${showingCurrent ? '' : `&pa_theme_preview=${encodeURIComponent(previewId)}`}`);
 
@@ -193,7 +193,7 @@ export default function DesignPage() {
         </div>
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto bg-slate-50/60 px-4 py-4">
-          {/* back from Stripe Checkout */}
+          {/* after a payment */}
           {payReturn && (
             <div
               role="status"
@@ -359,22 +359,14 @@ export default function DesignPage() {
                           <Button size="sm" onClick={() => activate(t.id)} loading={busy === t.id}>
                             Use this design
                           </Button>
-                        ) : t.access.requested && !t.access.online ? (
-                          <Badge color="amber">Requested — waiting for confirmation</Badge>
+                        ) : waiting(t) ? (
+                          <Badge color="amber">{waiting(t)}</Badge>
                         ) : (
                           unlockButton(t)
                         ))}
                     </div>
-                    {!t.active && !t.access.allowed && t.access.online && (
-                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
-                        <span className="inline-flex items-center gap-1">
-                          <ShieldCheck className="h-3 w-3 text-emerald-600" /> Secure card payment by Stripe
-                        </span>
-                        {testMode && <Badge color="amber">Test mode</Badge>}
-                        <button type="button" className="font-semibold text-blue-700 hover:underline" onClick={() => setRequest(t)}>
-                          Other ways to pay
-                        </button>
-                      </div>
+                    {!t.active && !t.access.allowed && t.access.zelle?.status === 'REJECTED' && (
+                      <p className="mt-2 text-xs text-amber-800">Your Zelle payment was not confirmed: {t.access.zelle.reason}</p>
                     )}
                   </div>
                 </div>
@@ -410,7 +402,7 @@ export default function DesignPage() {
                     Use this design
                   </Button>
                 ) : (
-                  (tried.access.online || !tried.access.requested) && unlockButton(tried)
+                  !waiting(tried) && unlockButton(tried)
                 )}
               </span>
             </div>
@@ -418,122 +410,19 @@ export default function DesignPage() {
         }
       />
 
-      <Modal
-        open={!!request}
-        onClose={() => {
-          setRequest(null);
-          setPayMethod('');
-          setPayDone('');
-        }}
-        title={`Unlock ${request?.name}`}
-        footer={
-          payDone ? (
-            <Button
-              onClick={() => {
-                setRequest(null);
-                setPayMethod('');
-                setPayDone('');
-              }}
-            >
-              Done
-            </Button>
-          ) : (
-            <>
-              <Button variant="secondary" onClick={() => setRequest(null)}>
-                Cancel
-              </Button>
-              <Button
-                disabled={!payMethod}
-                loading={busy === 'request' || busy === `pay:${request?.id}`}
-                onClick={async () => {
-                  const m = PAY_METHODS.find((x) => x.id === payMethod);
-                  if (!m) return;
-                  // card + design sold online: Stripe Checkout (unlocks by itself once paid)
-                  if (m.id === 'card' && request?.access.online) {
-                    buyOnline(request);
-                    return;
-                  }
-                  setBusy('request');
-                  try {
-                    // until the gateways are connected the choice is sent to the platform team, who completes the payment with the dealer
-                    await api('/dealer/design/request', { body: { themeId: request.id, note: [`Payment method: ${m.name}`, note.trim()].filter(Boolean).join('\n') } });
-                    setPayDone(m.name);
-                    setNote('');
-                    reload();
-                  } catch (e) {
-                    toast.error((e as Error).message);
-                  } finally {
-                    setBusy('');
-                  }
-                }}
-              >
-                <Lock className="mr-1.5 h-3.5 w-3.5" />
-                {payMethod ? `Pay ${request?.access.label} with ${PAY_METHODS.find((x) => x.id === payMethod)?.name}` : 'Choose a payment method'}
-              </Button>
-            </>
-          )
-        }
-      >
-        {payDone ? (
-          <div className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
-            <Check className="mt-0.5 h-5 w-5 shrink-0" />
-            <div>
-              <b className="block">Payment with {payDone} chosen</b>
-              Online payment opens here soon. For now the platform team has your request and will contact you to complete the payment; {request?.name} is
-              unlocked as soon as it is confirmed.
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="mb-4 flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 py-3">
-              <span className="min-w-0">
-                <b className="block text-slate-900">{request?.name}</b>
-                <span className="line-clamp-2 text-xs text-slate-500">{usSpelling(request?.description)}</span>
-              </span>
-              <b className="shrink-0 text-lg text-slate-900">{request?.access.label}</b>
-            </div>
-            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Choose how to pay</p>
-            {request?.access.online && (
-              <p className="mb-2 flex items-center gap-1.5 text-xs text-slate-500">
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" /> Card payments open Stripe’s secure checkout and unlock the design right away.
-                {testMode && <Badge color="amber">Test mode</Badge>}
-              </p>
-            )}
-            <div className="space-y-2" role="radiogroup" aria-label="Payment method">
-              {PAY_METHODS.map((m) => {
-                const on = payMethod === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={on}
-                    onClick={() => setPayMethod(m.id)}
-                    className={cx(
-                      'flex w-full items-center gap-3 rounded-xl border px-3 py-3 text-left transition',
-                      on ? 'border-blue-600 bg-blue-50/60 ring-1 ring-blue-600' : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50',
-                    )}
-                  >
-                    <span className={cx('flex h-10 w-10 shrink-0 items-center justify-center rounded-lg', m.color)}>
-                      <m.Icon className="h-5 w-5" />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <b className="block text-sm text-slate-900">{m.name}</b>
-                      <span className="text-xs text-slate-500">{m.id === 'card' && request?.access.online ? `${m.sub} · paid online now` : m.sub}</span>
-                    </span>
-                    <span className={cx('flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2', on ? 'border-blue-600 bg-blue-600 text-white' : 'border-slate-300')}>
-                      {on && <Check className="h-3 w-3" />}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <Field label="Message (optional)" className="mt-4">
-              <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Anything the platform team should know" />
-            </Field>
-          </>
-        )}
-      </Modal>
+      {request && (
+        <PayDesignModal
+          key={request.id}
+          theme={data.catalog.find((t: any) => t.id === request.id) || request}
+          payments={data.payments}
+          instructions={data.paymentInstructions}
+          testMode={testMode}
+          onClose={() => setRequest(null)}
+          onRedirect={payOnPage}
+          onPaid={paid}
+          onChanged={reload}
+        />
+      )}
     </div>
   );
 }

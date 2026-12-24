@@ -77,6 +77,9 @@ export class ThemeCheckoutService {
     // already owned: never sell it twice
     const owned = await this.prisma.themeLicense.findUnique({ where: { tenantId_themeId: { tenantId, themeId } } });
     if (owned) throw new ConflictException('You already own this design. Choose “Use this design”.');
+    // a Zelle transfer for it is being checked: a card payment now would be a double payment
+    const zelle = await this.prisma.themePurchase.findFirst({ where: { tenantId, themeId, provider: 'zelle', status: 'PENDING' }, select: { id: true } });
+    if (zelle) throw new ConflictException('We are already checking your Zelle payment for this design. It is unlocked as soon as the payment is confirmed.');
 
     const base = portalBaseFor(origin);
     if (!base) throw new ServiceUnavailableException(SAFE_ERROR);
@@ -87,10 +90,10 @@ export class ThemeCheckoutService {
 
     // a payment page for this design that is still open (another tab, a double click): reopen it instead
     const open = await this.prisma.themePurchase.findFirst({
-      where: { tenantId, themeId, status: 'PENDING', livemode, amountCents, currency, expiresAt: { gt: new Date(Date.now() + 2 * 60_000) } },
+      where: { tenantId, themeId, provider: 'stripe', status: 'PENDING', livemode, amountCents, currency, expiresAt: { gt: new Date(Date.now() + 2 * 60_000) } },
       orderBy: { createdAt: 'desc' },
     });
-    if (open) {
+    if (open?.stripeSessionId) {
       try {
         const s = await stripe.checkout.sessions.retrieve(open.stripeSessionId);
         if (s.status === 'open' && s.url) return { url: s.url };

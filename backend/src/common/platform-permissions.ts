@@ -59,7 +59,7 @@ export const PLATFORM_PERMISSIONS = {
   billing_manage: {
     label: 'Billing & Plans',
     desc: 'Paid design licenses and theme purchase requests, dealer sign-up and payment settings.',
-    pages: ['Themes & releases › Requests', 'Dealership › Theme licenses', 'Platform settings › Sign-ups'],
+    pages: ['Themes & releases › Requests, Payments', 'Dealership › Theme licenses', 'Platform settings › Sign-ups'],
   },
   team_manage: {
     label: 'Team & Roles',

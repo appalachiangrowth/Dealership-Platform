@@ -31,7 +31,7 @@ export const PLATFORM_PERMS = 'platformPerms';
 export const RequirePlatformPermission = (...perms: PlatformPermission[]) => SetMetadata(PLATFORM_PERMS, perms);
 
 /** models whose rows belong to one dealership (tenantId), for @DealerScope({ entity }) */
-export type ScopedEntity = 'designRequest' | 'supportMessage' | 'themeLicenseRequest' | 'dealerUser' | 'sitePage';
+export type ScopedEntity = 'designRequest' | 'supportMessage' | 'themeLicenseRequest' | 'themePurchase' | 'dealerUser' | 'sitePage';
 export interface DealerScopeRule {
   /** where the value is: a route param, a query value or a JSON body field */
   from: 'param' | 'query' | 'body';

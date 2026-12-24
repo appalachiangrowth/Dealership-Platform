@@ -8,11 +8,16 @@ import { Badge, Button, Card, Drawer, Field, Input, Loading, Modal, PageHeader, 
 import { dateTime } from '@/lib/format';
 import { ThemeInstall } from '@/components/ThemeInstall';
 import { AddCustomTheme, VisibilityControl } from '@/components/CustomTheme';
+import { PAYMENTS_PATH, ThemePayments } from '@/components/ThemePayments';
+import { useSession } from '@/lib/session';
 import { Globe, Lock, Plus } from 'lucide-react';
 
 export default function ThemesPage() {
   const { data, setData, loading } = useApi('/platform/themes');
   const requests = useApi('/platform/theme-requests');
+  // payments: only logins with Billing & Plans
+  const billing = useSession().canPlatform('billing_manage');
+  const payments = useApi<any[]>(billing ? PAYMENTS_PATH : null);
   const settings = useApi('/platform/settings');
   const toast = useToast();
   const [tab, setTab] = useState('themes');
@@ -26,6 +31,7 @@ export default function ThemesPage() {
   const [adding, setAdding] = useState(false);
 
   if (loading || !data) return <Loading />;
+  const zelle = payments.data?.filter((p) => p.provider === 'zelle' && p.status === 'PENDING').length || 0;
   const pending = requests.data?.filter((r: any) => r.status === 'PENDING').length || 0;
 
   async function save() {
@@ -64,6 +70,7 @@ export default function ThemesPage() {
           { id: 'themes', label: 'Themes' },
           { id: 'install', label: 'Install & switch' },
           { id: 'requests', label: `Unlock requests${pending ? ` (${pending})` : ''}` },
+          ...(billing ? [{ id: 'payments', label: `Payments${zelle ? ` (${zelle} to check)` : ''}` }] : []),
           { id: 'payment', label: 'Payment instructions' },
           { id: 'storefront', label: 'Storefront features' },
         ]}
@@ -192,6 +199,7 @@ export default function ThemesPage() {
           </Table>
         </Card>
       )}
+      {tab === 'payments' && billing && <ThemePayments payments={payments} />}
       {tab === 'payment' && settings.data && (
         <Card className="max-w-2xl" title="How dealers pay for a theme">
           <Textarea rows={8} value={payment ?? settings.data.payment.instructions} onChange={(e) => setPayment(e.target.value)} placeholder="Bank details, JazzCash / Easypaisa number, PayPal link…" />

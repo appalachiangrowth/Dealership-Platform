@@ -11,7 +11,7 @@ import { useSession } from '@/lib/session';
 import { canOpen } from '@/lib/platform-access';
 import { Loading, cx } from './ui';
 
-const NAV: { title: string; items: { href: string; label: string; icon: React.ElementType; badge?: 'designRequests' | 'supportMessages' }[] }[] = [
+const NAV: { title: string; items: { href: string; label: string; icon: React.ElementType; badge?: 'designRequests' | 'supportMessages' | 'themePayments' }[] }[] = [
   {
     title: 'Monitor',
     items: [
@@ -29,7 +29,7 @@ const NAV: { title: string; items: { href: string; label: string; icon: React.El
   {
     title: 'Control',
     items: [
-      { href: '/platform/themes', label: 'Themes & releases', icon: Palette },
+      { href: '/platform/themes', label: 'Themes & releases', icon: Palette, badge: 'themePayments' },
       { href: '/platform/pages', label: 'Pages & Site Content', icon: FileText },
       { href: '/platform/seo', label: 'SEO & URLs', icon: Globe },
       { href: '/platform/state-forms', label: 'State forms (VSA 17A)', icon: FileSignature },
@@ -156,6 +156,7 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
   // Teams & Permissions: only the counts this login may read
   const newDesignRequests = useCountBadge(isOwner && canPlatform('themes_feeds_integrations'), '/platform/design-requests/count', 'pa:design-requests', (r) => Number(r.new) || 0);
   const unreadSupport = useCountBadge(isOwner && canPlatform('support_messages'), '/platform/support-messages/count', 'pa:support-messages', (r) => Number(r.unread) || 0);
+  const zellePayments = useCountBadge(isOwner && canPlatform('billing_manage'), '/platform/theme-payments/count', 'pa:theme-payments', (r) => Number(r.pending) || 0);
   // the sidebar without the sections this login has no access to
   const nav = isOwner
     ? NAV.map((g) => ({ ...g, items: g.items.filter((i) => canOpen(me!.user, i.href)) })).filter((g) => g.items.length)
@@ -206,6 +207,11 @@ export function PlatformShell({ children }: { children: React.ReactNode }) {
                 {i.badge === 'supportMessages' && unreadSupport > 0 && (
                   <span title={`${unreadSupport} unread`} className="min-w-[1.25rem] rounded-full bg-red-600 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white">
                     {unreadSupport > 99 ? '99+' : unreadSupport}
+                  </span>
+                )}
+                {i.badge === 'themePayments' && zellePayments > 0 && (
+                  <span title={`${zellePayments} Zelle payment${zellePayments === 1 ? '' : 's'} to check`} className="min-w-[1.25rem] rounded-full bg-red-600 px-1.5 py-0.5 text-center text-[10px] font-bold leading-none text-white">
+                    {zellePayments > 99 ? '99+' : zellePayments}
                   </span>
                 )}
                 {i.badge === 'designRequests' && newDesignRequests > 0 && (

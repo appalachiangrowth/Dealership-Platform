@@ -8,6 +8,7 @@ import type { BillingCycle, Theme } from '../generated/prisma/client.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { installedVersions } from './theme-files.js';
 import { stripeMode, stripeReady } from '../payments/stripe.config.js';
+import { methodsFor, publicPaymentInfo } from '../payments/providers.config.js';
 
 export const CURRENCIES = ['USD', 'PKR', 'CAD', 'GBP', 'EUR', 'AED'];
 const BILLING: BillingCycle[] = ['ONE_TIME', 'MONTHLY', 'YEARLY'];
@@ -43,6 +44,12 @@ export class ThemesService {
     ]);
     const unlocked = !!license;
     // bought online with Stripe Checkout: one-time price, at least 0.50, and Stripe set up on this server
+    const methods = unlocked ? [] : methodsFor(theme);
+    // the latest Zelle transfer the dealer told us about: being checked, or not confirmed (with the reason)
+    const z =
+      theme.paid && !unlocked
+        ? await this.prisma.themePurchase.findFirst({ where: { tenantId, themeId: theme.id, provider: 'zelle' }, orderBy: { createdAt: 'desc' } })
+        : null;
     const online = theme.paid && !unlocked && theme.billing === 'ONE_TIME' && Math.round(Number(theme.price) * 100) >= 50 && stripeReady();
     return {
       paid: theme.paid,
@@ -53,6 +60,9 @@ export class ThemesService {
       unlocked,
       requested: pending?.id ?? '',
       online,
+      /** every way to pay for it online now: stripe, paypal, square, zelle */
+      methods,
+      zelle: z && z.status !== 'PAID' ? { status: z.status === 'PENDING' ? 'CHECKING' : 'REJECTED', reference: z.reference, reason: z.reviewNote, sentAt: z.createdAt } : null,
       allowed: !theme.paid || unlocked || theme.id === activeThemeId,
     };
   }
@@ -87,7 +97,7 @@ export class ThemesService {
       catalog,
       paymentInstructions: String(await this.platform.get('payment', 'instructions', '')),
       /** online payment for paid designs (Stripe): on / off and Sandbox ('test') or Live — never a key */
-      payments: { online: stripeReady(), mode: stripeReady() ? stripeMode() : null },
+      payments: { online: stripeReady(), mode: stripeReady() ? stripeMode() : null, ...publicPaymentInfo() },
     };
   }
 
