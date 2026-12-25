@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { publicFinancingPartner } from '../tenants/financing-partner.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { TenantsService } from '../tenants/tenants.service.js';
 import { ContentService } from '../content/content.service.js';
@@ -257,6 +258,8 @@ export class PublicService {
       /** Platform Admin storefront switches (same values as features.financing / features.tradeIn) */
       financingEnabled: features.financing !== false,
       tradeInEnabled: features.tradeIn !== false,
+      /** outside financing company of this dealership only (null = the design's own financing links and form) */
+      financingPartner: publicFinancingPartner(t.financingPartner),
       /** custom pages from Platform Admin › Pages & SEO (menu links + sitemap) */
       pages,
       /** the header menu from Pages & SEO › Header menu (top-level links + dropdowns); null = automatic from `pages` */

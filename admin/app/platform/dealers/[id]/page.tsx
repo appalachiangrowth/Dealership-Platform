@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { ExternalLink, LogIn, Ban, CheckCircle2, Unlock, Lock, Shuffle, PenLine, LifeBuoy, Upload } from 'lucide-react';
 import { SupportMessages } from '@/components/SupportMessages';
+import { FinancingCompany } from '@/components/FinancingCompany';
 import { api, auth, siteUrl, DEALER_PORTAL_URL } from '@/lib/api';
 import { useApi } from '@/lib/useApi';
 import { useSession } from '@/lib/session';
@@ -278,6 +279,7 @@ export default function DealerInspector() {
               ))}
             </div>
           </Card>
+          <FinancingCompany value={t.financingPartner ?? null} dealer={t.name} busy={busy} onSave={(v, msg) => update({ financingPartner: v }, msg)} />
           <WalkaroundMusic tenantId={id} hasVideos={t.themeId === 'apex-drift'} />
           <FbProxy tenantId={id} />
           <FbCopyStyle tenantId={id} />

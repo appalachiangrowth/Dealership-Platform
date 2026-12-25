@@ -24,6 +24,7 @@ import { injectLeadPhotos } from '@/lib/lead-photos';
 import { injectStorefrontUx } from '@/lib/storefront-ux';
 import { fillRelated, markRelated, RELATED_LIMIT, relatedSpaRuntime } from '@/lib/related';
 import { vehicleSearchScript } from '@/lib/vehicle-search';
+import { injectFinancingPartner } from '@/lib/financing-partner';
 import { ssrArticle, ssrVehicle, type SsrPost, type SsrSite } from '@/lib/vdp-ssr';
 import { existsSync, statSync } from 'fs';
 import { readFile } from 'fs/promises';
@@ -270,7 +271,7 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts), and the storefront touches every design gets
   // (live inventory filters, inquiry form below the details on phones, "Ask about this vehicle" → that form: lib/storefront-ux.ts)
-  const out = rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o));
+  const out = injectFinancingPartner(rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o)), ctx.financingPartner);
   return injectStorefrontUx(injectLeadPhotos(injectHead(out, vehicleSearchScript() + activityTrackerScript({ dealerSlug: ctx.tenant?.id || '', vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle }))));
 }
 

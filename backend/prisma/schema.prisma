@@ -235,6 +235,8 @@ model Tenant {
   /// per-dealer feature overrides, e.g. { "facebook": true, "cargurus": false }
   features    Json           @default("{}")
   notes       String         @default("")
+  /// outside financing company of this dealership's website (tenants/financing-partner.ts); null = built-in financing
+  financingPartner Json?
   /// Facebook listing text style, set by the platform owner: auto_rotate | template_1 … template_10 (fb-copy.ts)
   fbCopyTemplate String       @default("auto_rotate")
   /// background music of new walkaround videos (Platform Admin): default = the global default track | custom | shuffle | none

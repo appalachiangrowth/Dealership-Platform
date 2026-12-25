@@ -4,7 +4,9 @@ import { AuditService } from '../audit/audit.service.js';
 import { TenantsService, hashPassword, FEATURES } from '../tenants/tenants.service.js';
 import { clean, normDomain, VALID_TENANT_ID } from '../common/util.js';
 import { publicUser } from '../team/team.service.js';
-import type { Prisma, ReleaseChannel, TenantStatus } from '../generated/prisma/client.js';
+import { Prisma } from '../generated/prisma/client.js';
+import type { ReleaseChannel, TenantStatus } from '../generated/prisma/client.js';
+import { cleanFinancingPartner } from '../tenants/financing-partner.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { forgetAuthCache } from '../common/auth.guard.js';
 import { scopeWhere, type DealerScopeList } from '../common/dealer-scope.js';
@@ -189,6 +191,10 @@ export class PlatformService {
     }
     if ('themePin' in b) data.themePin = clean(b.themePin, 20);
     if ('notes' in b) data.notes = clean(b.notes, 1000);
+    if ('financingPartner' in b) {
+      const fp = cleanFinancingPartner(b.financingPartner);
+      data.financingPartner = fp ? { ...fp } : Prisma.DbNull;
+    }
     // Facebook description style (also: PUT /platform/tenants/:id/fb-copy-template)
     if ('fbCopyTemplate' in b) {
       const v = String(b.fbCopyTemplate);

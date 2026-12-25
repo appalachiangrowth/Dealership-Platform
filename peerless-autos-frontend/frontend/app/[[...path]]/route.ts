@@ -24,6 +24,7 @@ import { injectLeadPhotos } from '@/lib/lead-photos';
 import { injectStorefrontUx } from '@/lib/storefront-ux';
 import { fillRelated, markRelated, RELATED_LIMIT, relatedSpaRuntime } from '@/lib/related';
 import { vehicleSearchScript } from '@/lib/vehicle-search';
+import { injectFinancingPartner } from '@/lib/financing-partner';
 import { ssrArticle, ssrVehicle, type SsrPost, type SsrSite } from '@/lib/vdp-ssr';
 import { FIXED_TENANT } from '@/lib/backend';
 import { existsSync, statSync } from 'fs';
@@ -271,7 +272,7 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
   // every public page (never the portal previews, which skip finishHtml) gets the visitor activity tracker and the
   // trade-in photo uploader for the design's forms (lib/lead-photos.ts);
   // the dealership is the one this site is pinned to (NEXT_PUBLIC_TENANT, lib/backend.ts) / resolved from the host
-  const out = rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o));
+  const out = injectFinancingPartner(rewriteAgsCredit(await finishPage(html, ctx, theme, host, origin, o)), ctx.financingPartner);
   // the Google tag goes on last, so it sits immediately after <head> (before every other script)
   return injectGoogleTag(injectStorefrontUx(injectLeadPhotos(injectHead(out, vehicleSearchScript() + activityTrackerScript({ dealerSlug: ctx.tenant?.id || FIXED_TENANT, vehicleId: o?.track?.vehicleId, vehicleTitle: o?.track?.vehicleTitle })))));
 }

@@ -3,6 +3,7 @@
  * design colours, preview bar, canonical/OG tags, then the template engine.
  */
 import { colorVarMap, designCss, renderSource, renderTemplate, type Theme } from './engine';
+import type { FinancingPartner } from './financing-partner';
 import { liveScript } from './live';
 import { withAdminLogin } from './admin-login';
 import { h, jsonHex } from './php';
@@ -23,6 +24,8 @@ export interface ThemeContext {
   menuMode?: 'full' | 'append';
   /** footer link columns from Pages & SEO › Footer (null / missing = the design's own footer links) */
   footer?: { heading: string; links: { label: string; slug?: string; url?: string; key?: string; newTab?: boolean }[] }[] | null;
+  /** outside financing company of this dealership (null / missing = the design's own financing), lib/financing-partner.ts */
+  financingPartner?: FinancingPartner | null;
   /** alt text / title per uploaded picture (Platform Admin › SEO & URLs › Images) */
   mediaMeta?: Record<string, { a?: string; t?: string }>;
 }
