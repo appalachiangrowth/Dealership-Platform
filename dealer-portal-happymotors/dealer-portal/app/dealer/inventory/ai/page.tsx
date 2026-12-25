@@ -34,6 +34,7 @@ import { VinScannerModal } from '@/components/VinScannerModal';
 import { ScanLine } from 'lucide-react';
 import { brandRun } from '@/lib/branding';
 import { LandscapeVideoRecorder } from '@/components/ai/LandscapeVideoRecorder';
+import { Spin360Uploader, useSpin360Config } from '@/components/Spin360Uploader';
 import { listingDescription } from '@/lib/listing-description';
 import {
   aiApi, AiStatus, ANGLE_LABEL, arrangePhotos, bigFrame, BottomEdge, combineEdge, consensusEdge, frameTier, seekVerified, sigOfData, slotKindMismatch, walkaroundPhoto, walkaroundStatus, walkaroundUpload, WALK_ANGLE, WALK_MISSING_LABEL, type WalkError, type WalkStatus, extractAudio, extractFrames, frameBottomEdge, FRONT_CORNERS, grab, mergeVideo, nextPhotoId, openVideo, Photo, pickVideoGallery, rotateImageSource, seek, shrink, Snap, snapToFrame, uprightPhoto, Vid,
@@ -391,6 +392,11 @@ export default function AiAddVehiclePage() {
   const [vDone, setVDone] = useState(false);
   const [vDrop, setVDrop] = useState(false);
   const [videoRecorderOpen, setVideoRecorderOpen] = useState(false);
+  // Apex Drift dealers: the walkaround also becomes the 360° view and the website video. The server keeps the uploaded
+  // video under this id until the vehicle is saved (sent once with the save, then cleared)
+  const spin360 = useSpin360Config();
+  const walkaroundId = useRef('');
+  const [publishVideo, setPublishVideo] = useState(true);
 
   // only you
   const [you, setYou] = useState<You>({ price: '', condition: 'Used', owners: '', accidents: '', notes: '' });
@@ -729,6 +735,7 @@ export default function AiAddVehiclePage() {
     setVsteps({});
     setVNotes([]);
     setVDone(false);
+    walkaroundId.current = '';
     lastRun.current = '';
     // Photos & VIN: the full form is always open (fill it in by hand, or let the VIN / photos fill it)
     setFormOpen(m === 'photos' || !!decodedRef.current);
@@ -1077,6 +1084,7 @@ export default function AiAddVehiclePage() {
       throw new Error(err?.message || 'The video upload failed.');
     }
     if (!live()) return 'stale';
+    walkaroundId.current = st.id;
     vstep('read', 'ok', st.status === 'done' ? 'Same video as before: using its saved photos' : `Uploaded (${(file.size / 1048576).toFixed(1)} MB)`);
     const order = ['frames', 'ai', 'close', 'photos'];
     const keyOf: Record<string, string> = { queued: 'frames', frames: 'frames', orient: 'frames', ai: 'ai', photos: 'photos', close: 'close' };
@@ -1130,6 +1138,7 @@ export default function AiAddVehiclePage() {
       setVNotes([{ kind: 'bad', icon: '⚠', html: 'That isn’t a video file.' }]);
       return;
     }
+    walkaroundId.current = '';
     setVsteps({});
     setVNotes([]);
     setVDone(false);
@@ -1696,8 +1705,10 @@ export default function AiAddVehiclePage() {
         }
       }
       setSaving(st === 'PUBLISHED' ? 'Publishing…' : 'Saving draft…');
-      const body = vehicleBody(st, images);
+      const walk = mode !== 'video' || publishVideo ? walkaroundId.current : '';
+      const body = { ...vehicleBody(st, images), ...(walk ? { walkaroundId: walk } : {}) };
       const out = savedDraft ? await api(`/dealer/vehicles/${savedDraft}`, { method: 'PATCH', body }) : await api('/dealer/vehicles', { body });
+      if (walk) walkaroundId.current = '';
       sentImages.current = images;
       void brandRun(); // the main photo gets the dealer's branding bands (when photo branding is on)
       if (st === 'DRAFT') {
@@ -2087,8 +2098,20 @@ export default function AiAddVehiclePage() {
                           Upload a video
                         </label>
                       </div>
-                      <span className="hint">Video recording uses your phone’s camera. Your video stays on your device. Only still photos and voice notes are uploaded.</span>
+                      <span className="hint">
+                        {spin360?.enabled ? 'Video recording uses your phone’s camera.' : 'Video recording uses your phone’s camera. Your video stays on your device. Only still photos and voice notes are uploaded.'}
+                      </span>
                     </div>
+                    {spin360?.enabled && spin360.available && (
+                      <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: 'pointer' }}>
+                        <input type="checkbox" checked={publishVideo} onChange={(e) => setPublishVideo(e.target.checked)} style={{ width: 18, height: 18, marginTop: 2, flexShrink: 0 }} />
+                        <span>
+                          <b>Show the 3D / 360° view and this video on your website</b>
+                          <br />
+                          <span className="hint">Visitors hear everything you say in the video. For the 360° view, walk one full circle around the outside first.</span>
+                        </span>
+                      </label>
+                    )}
                     {Object.keys(vsteps).length > 0 && (
                       <div className="steps">
                         {VSTEPS.map(([k, t]) => {
@@ -2204,6 +2227,13 @@ export default function AiAddVehiclePage() {
 
               {/* PHOTOS */}
               {mode !== 'video' || photos.length > 0 ? photosCard(mode === 'video' ? 3 : 2) : null}
+              {mode !== 'video' && spin360?.enabled && (
+                <div className="card">
+                  <div className="bd [&>div]:mt-0 [&>div]:border-t-0 [&>div]:pt-0">
+                    <Spin360Uploader key={`${mode}${savedDraft || ''}`} vehicleId={savedDraft || undefined} onWalkaround={(id) => (walkaroundId.current = id)} />
+                  </div>
+                </div>
+              )}
 
               {/* ONLY YOU (Add Manually: these are in the form itself) */}
               {mode !== 'manual' && (

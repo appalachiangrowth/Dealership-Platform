@@ -39,7 +39,7 @@ export class ThemeCheckoutController {
     @Headers('referer') referer: string | undefined,
     @ClientIp() ip: string,
   ) {
-    return this.checkout.createCheckout(tenantId, user, body?.themeId, origin || referer, ip);
+    return this.checkout.createCheckout(tenantId, user, body?.themeId, { origin, referer }, ip);
   }
 
   /** → { orderId } for the PayPal / Venmo / Pay Later buttons */
@@ -67,7 +67,7 @@ export class ThemeCheckoutController {
     @Headers('referer') referer: string | undefined,
     @ClientIp() ip: string,
   ) {
-    return this.square.createLink(tenantId, user, body?.themeId, origin || referer, ip);
+    return this.square.createLink(tenantId, user, body?.themeId, { origin, referer }, ip);
   }
 
   /** "I sent the money with Zelle" (multipart: themeId, reference, note, optional "proof" picture) */

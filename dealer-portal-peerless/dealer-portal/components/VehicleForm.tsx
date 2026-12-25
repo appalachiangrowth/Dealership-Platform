@@ -17,6 +17,7 @@ import { PriceInput, rawPrice } from './PriceInput';
 import { useToast } from './toast';
 import { useTenant } from './DealerShell';
 import { ImageUploader } from './ImageUploader';
+import { Spin360Uploader } from './Spin360Uploader';
 import { ChoiceSelect } from './ChoiceSelect';
 import { Button, Modal, cx } from './ui';
 import { vehicleName } from '@/lib/format';
@@ -49,7 +50,7 @@ const TYPES = ['Car', 'Truck', 'SUV'];
 const BODY = BODY_STYLES;
 const FUEL = ['Gasoline', 'Diesel', 'Biodiesel', 'Hybrid', 'Electric'];
 const STATUS_TXT: Record<string, string> = { PUBLISHED: 'For Sale', DRAFT: 'Draft', SOLD: 'Sold' };
-const SERVER_ONLY = ['id', 'tenantId', 'createdAt', 'updatedAt', 'soldAt', 'legacyId', 'cargurus'];
+const SERVER_ONLY = ['id', 'tenantId', 'createdAt', 'updatedAt', 'soldAt', 'legacyId', 'cargurus', 'spin360Status', 'spin360FrameCount', 'spin360Path', 'spin360Error', 'spin360UpdatedAt', 'walkVideoStatus', 'walkVideoPath', 'walkVideoPoster', 'walkVideoSeconds', 'walkVideoError'];
 
 const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 const withOptions = (list: string[], cur: string) => (cur && !list.includes(cur) ? [cur, ...list] : list);
@@ -867,6 +868,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
               <ImageUploader studio value={v.images} onChange={(imgs) => set('images', imgs)} />
             </div>
             {problem('images') && photoN > 0 && <p className="mt-2 text-xs font-medium text-[#B91C1C]">{problem('images')}</p>}
+            <Spin360Uploader vehicleId={initial.id} />
           </Sec>
 
           <Sec id="sec-basics" num={2} title="The Basics" desc="Confirm your vehicle details." chip={chipFor('Basics')}>

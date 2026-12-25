@@ -1,11 +1,13 @@
 import Stripe from 'stripe';
+import { normDomain } from '../common/util.js';
 
 /**
  * Stripe settings, read from the backend's .env only (never sent to a browser, never logged):
  *   STRIPE_SECRET_KEY      sk_test_… (Sandbox) or sk_live_… (Live); a restricted key rk_test_… / rk_live_… also works
  *   STRIPE_WEBHOOK_SECRET  whsec_… of the webhook endpoint (Dashboard › Developers › Webhooks, or `stripe listen`)
- *   FRONTEND_URL           the dealer portal address(es) Stripe sends the dealer back to, comma-separated when there
- *                          are several portals, e.g. https://portal.example.com,https://happymotors1.com/admin
+ *   FRONTEND_URL           the main dealer portal, where a dealer returns after paying, e.g. https://portal.example.com
+ *                          One address is enough: a portal on the dealership's own website domain is found by itself
+ *                          (portalBaseFor). Several addresses, comma-separated, also work.
  * Sandbox and Live are told apart by the key itself: no other switch is needed.
  */
 
@@ -39,23 +41,36 @@ export function portalBases(): string[] {
     .filter(Boolean);
 }
 
+/** where the request came from (browser headers), used only to choose between addresses we already know */
+export type RequestFrom = { origin?: string; referer?: string };
+
+const parsed = (s: string | undefined): URL | null => {
+  try {
+    return s ? new URL(s) : null;
+  } catch {
+    return null;
+  }
+};
+
 /**
- * The portal Stripe returns the dealer to: the FRONTEND_URL entry on the same origin as the portal the request came
- * from (the browser's Origin header), else the first entry. The client can only ever pick one of the configured
- * addresses — never send its own — so the return address cannot be turned into an open redirect.
+ * The portal the dealer returns to after paying:
+ *   1. the FRONTEND_URL entry on the same origin as the portal the request came from
+ *   2. the dealership's own portal, when the request came from one of ITS domains (Platform Admin › domains), over https
+ *   3. the first FRONTEND_URL entry
+ * The headers only pick among these known addresses: any other site gets 3, so it is never an open redirect.
  */
-export function portalBaseFor(origin: string | undefined): string | null {
+export function portalBaseFor(from: RequestFrom, domains: { domain: string }[] = []): string | null {
   const bases = portalBases();
   if (!bases.length) return null;
-  if (origin) {
-    let o = '';
-    try {
-      o = new URL(origin).origin;
-    } catch {
-      o = '';
-    }
-    const hit = o && bases.find((b) => new URL(b).origin === o);
-    if (hit) return hit;
+  const referer = parsed(from.referer);
+  const o = parsed(from.origin) || referer;
+  if (!o) return bases[0];
+  const hit = bases.find((b) => new URL(b).origin === o.origin);
+  if (hit) return hit;
+  if (o.protocol === 'https:' && !o.port && domains.some((d) => normDomain(d.domain) === normDomain(o.hostname))) {
+    // the page's address shows the path the portal runs under; without it: /admin (the domain itself is the website)
+    const path = referer?.origin === o.origin ? /^((?:\/[A-Za-z0-9_-]+)*?)\/dealer(?:\/|$)/.exec(referer.pathname) : null;
+    return `${o.origin}${path ? path[1] : '/admin'}`;
   }
   return bases[0];
 }

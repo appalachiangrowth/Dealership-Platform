@@ -17,7 +17,7 @@ import { TenantsService } from '../tenants/tenants.service.js';
 import { rateLimit } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
 import { themeVisibleTo } from '../themes/themes.service.js';
-import { portalBaseFor, stripeClient, stripeMode, stripeReady } from './stripe.config.js';
+import { portalBaseFor, type RequestFrom, stripeClient, stripeMode, stripeReady } from './stripe.config.js';
 
 /** what a dealer sees when online payment fails: never Stripe's own (detailed) message */
 const SAFE_ERROR = 'Online payment is not available right now. Please try again in a few minutes.';
@@ -49,9 +49,9 @@ export class ThemeCheckoutService {
 
   /**
    * Starts (or reopens) a Stripe Checkout Session for one paid theme. tenantId and user come from the verified login
-   * token (AuthGuard); origin only chooses among the FRONTEND_URL portal addresses.
+   * token (AuthGuard); from only chooses among the known portal addresses (portalBaseFor).
    */
-  async createCheckout(tenantId: string, user: AuthUser, themeIdRaw: unknown, origin: string | undefined, ip: string) {
+  async createCheckout(tenantId: string, user: AuthUser, themeIdRaw: unknown, from: RequestFrom, ip: string) {
     // the dealership's own logins only: a Platform Admin in support mode unlocks a design with "Grant licence"
     if (user.kind !== 'dealer' || user.tenantId !== tenantId) {
       throw new ForbiddenException('Only the dealership’s own logins can buy a design online.');
@@ -81,7 +81,7 @@ export class ThemeCheckoutService {
     const zelle = await this.prisma.themePurchase.findFirst({ where: { tenantId, themeId, provider: 'zelle', status: 'PENDING' }, select: { id: true } });
     if (zelle) throw new ConflictException('We are already checking your Zelle payment for this design. It is unlocked as soon as the payment is confirmed.');
 
-    const base = portalBaseFor(origin);
+    const base = portalBaseFor(from, tenant.domains);
     if (!base) throw new ServiceUnavailableException(SAFE_ERROR);
     const successUrl = `${base}/dealer/design?payment=success&session_id={CHECKOUT_SESSION_ID}`;
     const cancelUrl = `${base}/dealer/design?payment=canceled`;
@@ -188,32 +188,28 @@ export class ThemeCheckoutService {
     }
     const obj = event.data?.object as { id?: unknown } | undefined;
     let unlocked: Unlocked | null = null;
-    let result: 'processed' | 'ignored';
-    try {
-      result = await this.prisma.$transaction(async (tx: Tx) => {
-        await tx.stripeWebhookEvent.create({
-          data: { id: event.id, type: event.type.slice(0, 100), livemode: event.livemode, objectId: String(obj?.id ?? '').slice(0, 200) },
-        });
-        switch (event.type) {
-          case 'checkout.session.completed':
-          case 'checkout.session.async_payment_succeeded':
-            unlocked = await this.fulfil(tx, event.data.object as Stripe.Checkout.Session, event.id);
-            return 'processed';
-          case 'checkout.session.async_payment_failed':
-            await this.close(tx, event.data.object as Stripe.Checkout.Session, 'FAILED');
-            return 'processed';
-          case 'checkout.session.expired':
-            await this.close(tx, event.data.object as Stripe.Checkout.Session, 'EXPIRED');
-            return 'processed';
-          default:
-            // payment_intent.* and everything else: recorded, nothing to do (themes are unlocked from the Session)
-            return 'ignored';
-        }
+    const result = await this.prisma.$transaction(async (tx: Tx): Promise<'processed' | 'duplicate' | 'ignored'> => {
+      const { count } = await tx.stripeWebhookEvent.createMany({
+        data: [{ id: event.id, type: event.type.slice(0, 100), livemode: event.livemode, objectId: String(obj?.id ?? '').slice(0, 200) }],
+        skipDuplicates: true,
       });
-    } catch (e) {
-      if ((e as { code?: string }).code === 'P2002') return 'duplicate';
-      throw e;
-    }
+      if (!count) return 'duplicate';
+      switch (event.type) {
+        case 'checkout.session.completed':
+        case 'checkout.session.async_payment_succeeded':
+          unlocked = await this.fulfil(tx, event.data.object as Stripe.Checkout.Session, event.id);
+          return 'processed';
+        case 'checkout.session.async_payment_failed':
+          await this.close(tx, event.data.object as Stripe.Checkout.Session, 'FAILED');
+          return 'processed';
+        case 'checkout.session.expired':
+          await this.close(tx, event.data.object as Stripe.Checkout.Session, 'EXPIRED');
+          return 'processed';
+        default:
+          // payment_intent.* and everything else: recorded, nothing to do (themes are unlocked from the Session)
+          return 'ignored';
+      }
+    });
     const u = unlocked as Unlocked | null;
     if (u) await this.audit.record('theme.purchase.paid', { tenantId: u.tenantId, actor: 'stripe', detail: { ...u.detail, event: event.id } });
     return result;
@@ -254,14 +250,9 @@ export class ThemeCheckoutService {
       data: { status: 'PAID', paidAt: new Date(), stripePaymentIntentId: idOf(session.payment_intent) },
     });
     if (!first.count) return null; // already unlocked by an earlier event for the same session
-    const owned = await tx.themeLicense.findUnique({ where: { tenantId_themeId: { tenantId: p.tenantId, themeId: p.themeId } } });
-    if (owned) {
-      // bought twice (e.g. unlocked by the platform while the payment page was open): keep the licence, flag a refund
-      this.log.warn(`purchase ${p.id}: ${p.tenantId} already owned ${p.themeId} — paid twice, refund payment ${idOf(session.payment_intent)}`);
-      await tx.themePurchase.update({ where: { id: p.id }, data: { note: 'Already owned when paid: refund this payment' } });
-    } else {
-      await tx.themeLicense.create({
-        data: {
+    const { count } = await tx.themeLicense.createMany({
+      data: [
+        {
           tenantId: p.tenantId,
           themeId: p.themeId,
           amount: p.amountCents / 100,
@@ -270,7 +261,13 @@ export class ThemeCheckoutService {
           note: `Paid online with Stripe (${session.id})`,
           grantedBy: 'stripe',
         },
-      });
+      ],
+      skipDuplicates: true,
+    });
+    if (!count) {
+      // bought twice (e.g. unlocked by the platform, or paid another way at the same moment): keep the licence, flag a refund
+      this.log.warn(`purchase ${p.id}: ${p.tenantId} already owned ${p.themeId} — paid twice, refund payment ${idOf(session.payment_intent)}`);
+      await tx.themePurchase.update({ where: { id: p.id }, data: { note: 'Already owned when paid: refund this payment' } });
     }
     // a manual unlock request for the same design is settled by this payment
     await tx.themeLicenseRequest.updateMany({

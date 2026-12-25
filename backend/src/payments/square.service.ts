@@ -4,7 +4,7 @@ import type { ThemePurchase } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { isEmail } from '../common/util.js';
 import type { AuthUser } from '../common/auth.types.js';
-import { portalBaseFor } from './stripe.config.js';
+import { portalBaseFor, type RequestFrom } from './stripe.config.js';
 import { squareConfig, squareReady } from './providers.config.js';
 import { ThemePaymentsService, type PaidFacts, type Settled } from './theme-payments.service.js';
 
@@ -44,11 +44,11 @@ export class SquareService {
   }
 
   /** the Square payment page for one design; the browser sends only the design id */
-  async createLink(tenantId: string, user: AuthUser, themeId: unknown, origin: string | undefined, ip: string) {
+  async createLink(tenantId: string, user: AuthUser, themeId: unknown, from: RequestFrom, ip: string) {
     const s = await this.payments.sellable('square', tenantId, user, themeId, ip);
     const c = squareConfig();
     const livemode = c.mode === 'live';
-    const base = portalBaseFor(origin);
+    const base = portalBaseFor(from, s.tenant.domains);
     if (!base) this.payments.fail('Square link', new Error('FRONTEND_URL is not set'));
     const back = (id: string) => `${base}/dealer/design?payment=success&provider=square&purchase=${id}`;
 
