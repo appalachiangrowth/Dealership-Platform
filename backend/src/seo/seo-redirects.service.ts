@@ -171,6 +171,11 @@ export class SeoRedirectsService {
     return r;
   }
 
+  /** addresses (no leading "/") a rule moves for good (301) or removes (410): they do not belong in sitemap.xml */
+  async permanentPaths(tenantId: string): Promise<string[]> {
+    return [...(await this.rules(tenantId))].filter(([key, r]) => !key.includes('?') && (r.status === 301 || r.status === 410)).map(([key]) => key);
+  }
+
   /* ───────────────────────── Platform Admin ───────────────────────── */
 
   private async tenantOr404(id: string) {

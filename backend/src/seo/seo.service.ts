@@ -909,6 +909,25 @@ export class SeoService {
     return { type: 'none', links };
   }
 
+  /**
+   * Addresses that answer with a permanent redirect: URL Redirects rules, and the automatic ones of renamed pages.
+   * Same order as resolve(): an address a page uses now is never listed because of an old automatic redirect.
+   */
+  private async redirectedPaths(cfg: TenantCfg): Promise<string[]> {
+    const [manual, renamed] = await Promise.all([
+      this.redirects.permanentPaths(cfg.tenantId),
+      this.prisma.seoRedirect.findMany({ where: { tenantId: cfg.tenantId, manual: false, target: { startsWith: 'page:' } }, select: { fromPath: true, target: true } }),
+    ]);
+    const auto = renamed
+      .filter(({ fromPath: p, target }) => {
+        const bare = p.replace(/\.html$/, '');
+        const inUse = cfg.pathToKey.has(p) || cfg.rows.has(bare) || cfg.rows.has(CUSTOM_PREFIX + bare);
+        return !inUse && this.pathOf(cfg, target.slice(5)) !== p;
+      })
+      .map((r) => r.fromPath);
+    return [...new Set([...manual, ...auto])];
+  }
+
   /** Link map + every clean address (client-side link rewriting and sitemap.xml). */
   async linksFor(tenantId: string) {
     await this.ensureThrottled(tenantId);
@@ -926,6 +945,8 @@ export class SeoService {
       sitemap: {
         pages: [...cfg.rows.entries()].filter(([, r]) => !!r.path).map(([key, r]) => ({ key, path: '/' + r.path })),
         vehicles: vehicles.filter((v) => v.seo).map((v) => ({ path: `/${cfg.base}/${v.seo!.slug}`, updatedAt: v.updatedAt })),
+        /** addresses that redirect for good: the website leaves them out of sitemap.xml */
+        redirected: await this.redirectedPaths(cfg),
       },
     };
   }

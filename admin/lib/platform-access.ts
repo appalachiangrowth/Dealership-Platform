@@ -33,6 +33,7 @@ const ROUTES: [prefix: string, perms: PlatformPerm[]][] = [
   ['/platform/cargurus', ['themes_feeds_integrations']],
   ['/platform/walkaround-music', ['themes_feeds_integrations']],
   ['/platform/themes', ['themes_feeds_integrations', 'billing_manage']],
+  ['/platform/payments', ['billing_manage']],
   ['/platform/pages', ['pages_content']],
   ['/platform/seo', ['seo_urls']],
   ['/platform/features', ['themes_feeds_integrations']],

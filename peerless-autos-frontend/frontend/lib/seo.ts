@@ -65,7 +65,7 @@ export async function resolveSeo(host: string, path: string, id?: string, search
 
 export interface SeoLinkData extends SeoLinks {
   vehicles: Record<string, string>;
-  sitemap: { pages: { key: string; path: string }[]; vehicles: { path: string; updatedAt: string }[] };
+  sitemap: { pages: { key: string; path: string }[]; vehicles: { path: string; updatedAt: string }[]; redirected?: string[] };
 }
 
 export async function seoLinks(host: string): Promise<SeoLinkData | null> {

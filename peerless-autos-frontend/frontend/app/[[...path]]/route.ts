@@ -702,10 +702,13 @@ async function page(req: Request, { params }: Ctx) {
     const seen = new Set<string>();
     // pages of storefront features switched off in Platform Admin (Financing / Trade-In) are left out
     const offPaths = blockedPaths(flagsOf(ctx), ctx, cmap, theme);
+    // addresses that answer with a permanent redirect (URL Redirects, renamed pages) are left out: Google wants only final ones
+    const redirected = new Set(seo?.sitemap.redirected || []);
     let xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n';
     const add = (path: string, lastmod?: string) => {
       const u = t.site_url + '/' + path.replace(/^\/+/, '');
-      if (seen.has(u) || offPaths.has(path.replace(/^\/+/, '').toLowerCase())) return;
+      const key = path.replace(/^\/+/, '').toLowerCase();
+      if (seen.has(u) || offPaths.has(key) || redirected.has(key)) return;
       seen.add(u);
       xml += `  <url><loc>${xmlEsc(u)}</loc>${lastmod ? `<lastmod>${xmlEsc(lastmod.slice(0, 10))}</lastmod>` : ''}</url>\n`;
     };

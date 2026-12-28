@@ -3,7 +3,7 @@
  * the calendar-day period (12:00 AM → 12:00 AM), its query string and labels, countries.
  */
 
-export type RangeKey = 'today' | 'yesterday' | '7' | '30' | '90' | 'custom';
+export type RangeKey = 'today' | 'yesterday' | '7' | '30' | '90' | 'all' | 'custom';
 export type Period = { range: RangeKey; from: string; to: string };
 
 export const PERIODS: { key: RangeKey; label: string }[] = [
@@ -13,6 +13,9 @@ export const PERIODS: { key: RangeKey; label: string }[] = [
   { key: '30', label: 'Last 30 days' },
   { key: 'custom', label: 'Custom' },
 ];
+
+/** Payments: the same periods and "All time" */
+export const PERIODS_WITH_ALL: typeof PERIODS = [...PERIODS.slice(0, -1), { key: 'all', label: 'All time' }, ...PERIODS.slice(-1)];
 
 export const DEFAULT_PERIOD: Period = { range: '7', from: '', to: '' };
 

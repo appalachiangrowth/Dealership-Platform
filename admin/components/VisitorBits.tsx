@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { Calendar, Car, MapPin } from 'lucide-react';
 import { cx } from '@/components/ui';
 import { mediaUrl } from '@/lib/api';
-import { PERIODS, areaLabel, countryName, type Period, type RangeKey } from '@/lib/visitors';
+import { PERIODS, PERIODS_WITH_ALL, areaLabel, countryName, type Period, type RangeKey } from '@/lib/visitors';
 
 const todayLocal = () => {
   const d = new Date();
@@ -16,8 +16,9 @@ const todayLocal = () => {
  * Today · Yesterday · Last 7 days · Last 30 days · Custom — every option is whole days, 12:00 AM → 12:00 AM.
  * Custom shows two dates and applies them with "Apply".
  */
-export function PeriodPicker({ value, onChange, options }: { value: Period; onChange: (p: Period) => void; options?: RangeKey[] }) {
-  const list = options ? PERIODS.filter((p) => options.includes(p.key)) : PERIODS;
+export function PeriodPicker({ value, onChange, options, allTime }: { value: Period; onChange: (p: Period) => void; options?: RangeKey[]; allTime?: boolean }) {
+  const all = allTime ? PERIODS_WITH_ALL : PERIODS;
+  const list = options ? all.filter((p) => options.includes(p.key)) : all;
   const [from, setFrom] = useState(value.from);
   const [to, setTo] = useState(value.to);
   useEffect(() => {
