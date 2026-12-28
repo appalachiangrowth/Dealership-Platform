@@ -315,17 +315,23 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     setV((x) => ({ ...x, [k]: val }));
   };
 
-  // "Studio Background" on the cover photo (one dealership only, null for everyone else): works on photos the server
-  // has on this vehicle, so a photo added just now has to be saved first
+  // "Studio Background" on the cover photo (one dealership only, null for everyone else). A photo the server has on this
+  // vehicle is swapped there too; one added just now is swapped in the form and saved with it
   const [savedPhotos, setSavedPhotos] = useState<string[]>(initial.id ? initial.images || [] : []);
   const swapPhoto = (from: string, to: string) => setV((x) => ({ ...x, images: x.images.map((u) => (u === from ? to : u)) }));
+  const photosNow = useRef<string[]>([]);
+  photosNow.current = v.images || [];
   const background = useStudioBackground({
-    vehicleId: initial.id,
-    cover: savedPhotos.includes(v.images?.[0]) ? v.images[0] : '',
+    vehicleId: savedPhotos.includes(v.images?.[0]) ? initial.id : undefined,
+    cover: v.images?.[0],
     hasPhotos: (v.images || []).length > 0,
-    onApplied: (from, to) => {
-      setSavedPhotos((s) => [...s, to]);
+    disabled: !!saving,
+    onApplied: (from, to, saved) => {
+      if (!photosNow.current.includes(from)) return false;
+      if (saved) setSavedPhotos((s) => [...s, to]);
+      else setDirty(true);
       swapPhoto(from, to);
+      return true;
     },
     onRestore: (from, to) => {
       setDirty(true);

@@ -1,7 +1,9 @@
 'use client';
 
 /**
- * "Studio Background" (Photoroom) for the cover photo of a saved vehicle: POST /dealer/vehicles/:id/studio-background.
+ * "Studio Background" (Photoroom) for the cover photo.
+ *  - saved with the vehicle: POST /dealer/vehicles/:id/studio-background (the server swaps the photo itself)
+ *  - only uploaded so far:   POST /dealer/media/studio-background (the photo is swapped in the form, saved with it)
  * Blue Motors only. For every other dealership useStudioBackground() returns null and the photo grids stay as they are
  * (the backend refuses them too).
  */
@@ -17,7 +19,7 @@ const STUDIO_BACKGROUND_TENANT = 'blue-motors';
 
 type Mode = 'studio' | 'plain';
 type Answer = { ok: true; url: string; original: string; applied: boolean; note?: string } | { ok: false; reason: string };
-type Done = Extract<Answer, { ok: true }>;
+type Done = Extract<Answer, { ok: true }> & { /** swapped on the server already */ saved: boolean };
 
 const MODES: { id: Mode; label: string; title: string }[] = [
   { id: 'studio', label: 'Showroom', title: 'AI showroom background with a soft shadow' },
@@ -34,50 +36,67 @@ export type StudioBackground = {
 };
 
 export function useStudioBackground(o: {
-  /** empty = the vehicle is not saved yet */
+  /** the vehicle this cover photo is saved with; empty = the vehicle, or this photo, is not saved yet */
   vehicleId?: string;
-  /** address of the cover photo; empty = no photo, or not saved with the vehicle yet */
+  /** address of the cover photo; empty = no photo, or not uploaded yet */
   cover?: string;
+  /** uploads the cover photo when it is only in the browser so far, and gives its address */
+  uploadCover?: () => Promise<string>;
   hasPhotos: boolean;
-  /** the cover was replaced on the server: show the new one (nothing to save) */
-  onApplied: (from: string, to: string) => void;
+  /** the page is saving: wait */
+  disabled?: boolean;
+  /** puts the new photo in the form. saved = the server has it already. false = the photo is not in the form anymore */
+  onApplied: (from: string, to: string, saved: boolean) => boolean;
   /** puts the original back in the form */
-  onRestore?: (from: string, to: string) => void;
+  onRestore: (from: string, to: string) => void;
 }): StudioBackground | null {
   const { tenant } = useTenant();
   const toast = useToast();
   const [mode, setMode] = useState<Mode>('studio');
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<Done | null>(null);
+  /** finished picture → the photo it was made from */
+  const [originals, setOriginals] = useState<Record<string, string>>({});
   if (tenant?.id !== STUDIO_BACKGROUND_TENANT) return null;
 
-  const ready = !!o.vehicleId && !!o.cover;
+  const ready = o.hasPhotos && !o.disabled;
+  const original = o.cover ? originals[o.cover] : undefined;
   const hint = busy
     ? 'Photoroom is working on the cover photo. This can take up to 20 seconds.'
-    : ready
-      ? 'Changes the background of the cover photo.'
-      : 'Save the vehicle first, then the cover photo can get a studio background.';
+    : 'Changes the background of the cover photo.';
 
   const run = async () => {
-    const cover = o.cover;
-    if (!o.vehicleId || !cover || busy) return;
+    if (!ready || busy) return;
     setBusy(true);
     try {
-      const r = await api<Answer>(`/dealer/vehicles/${o.vehicleId}/studio-background`, { body: { image: cover, mode } });
+      const cover = o.cover || (await o.uploadCover?.());
+      if (!cover) return;
+      const saved = !!o.vehicleId;
+      const r = await api<Answer>(saved ? `/dealer/vehicles/${o.vehicleId}/studio-background` : '/dealer/media/studio-background', { body: { image: cover, mode } });
       if (!r.ok) {
         toast.error(`${r.reason}. The photo was not changed.`);
         return;
       }
-      if (r.applied) {
-        o.onApplied(cover, r.url);
-        void brandRun(); // the new cover gets the branding bands again (when photo branding is on)
+      if (r.applied && !o.onApplied(cover, r.url, saved)) {
+        setDone({ ...r, saved, applied: false, note: 'The cover photo was changed or removed meanwhile, so the new picture was not used' });
+        return;
       }
-      setDone(r);
+      if (r.applied) {
+        setOriginals((x) => ({ ...x, [r.url]: r.original }));
+        if (saved) void brandRun(); // the new cover gets the branding bands again (when photo branding is on)
+      }
+      setDone({ ...r, saved });
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
       setBusy(false);
     }
+  };
+
+  const restore = (from: string, to: string) => {
+    o.onRestore(from, to);
+    setDone(null);
+    toast.ok('The original photo is back. Save the vehicle to keep it.');
   };
 
   const link = done ? new URL(mediaUrl(done.url), window.location.href).href : '';
@@ -90,15 +109,11 @@ export function useStudioBackground(o: {
         title={done?.applied ? 'The cover photo has a new background' : 'Preview: the vehicle keeps its photo'}
         footer={
           <>
-            {done?.applied && o.onRestore && (
+            {done?.applied && (
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => {
-                  o.onRestore?.(done.url, done.original);
-                  setDone(null);
-                  toast.ok('The original photo is back. Save the vehicle to keep it.');
-                }}
+                onClick={() => restore(done.url, done.original)}
               >
                 Use the original
               </Button>
@@ -110,6 +125,7 @@ export function useStudioBackground(o: {
         {done && (
           <div className="space-y-3">
             {!done.applied && done.note && <p className="rounded-lg bg-amber-50 p-3 font-medium text-amber-900">{done.note}.</p>}
+            {done.applied && !done.saved && <p className="rounded-lg bg-blue-50 p-3 font-medium text-blue-900">Save the vehicle to keep this photo.</p>}
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={mediaUrl(done.url)} alt="With the new background" className="w-full rounded-lg bg-slate-100" />
             <details>
@@ -157,6 +173,11 @@ export function useStudioBackground(o: {
             </button>
           ))}
         </div>
+        {original && !busy && (
+          <button type="button" disabled={o.disabled} onClick={() => restore(o.cover!, original)} className="text-xs font-semibold !text-violet-700 underline disabled:opacity-60">
+            Use the original
+          </button>
+        )}
         <span role="status" className="text-xs text-slate-600">{hint}</span>
       </div>
     ),

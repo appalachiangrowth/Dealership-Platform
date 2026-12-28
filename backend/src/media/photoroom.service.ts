@@ -30,9 +30,14 @@ const apiKey = () => (process.env.PHOTOROOM_API_KEY || '').trim();
 export class PhotoroomService {
   private readonly log = new Logger('Photoroom');
 
+  /** one of the dealerships above (with or without a key) */
+  allowed(tenantId: string): boolean {
+    return PHOTOROOM_TENANTS.has(tenantId);
+  }
+
   /** the key is set AND this is one of the dealerships above */
   enabled(tenantId: string): boolean {
-    return PHOTOROOM_TENANTS.has(tenantId) && !!apiKey();
+    return this.allowed(tenantId) && !!apiKey();
   }
 
   /** a test key: its pictures have a watermark, so they must never go on a website */

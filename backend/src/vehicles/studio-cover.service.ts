@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MediaService } from '../media/media.service.js';
@@ -18,7 +18,7 @@ const MARK = 'photoroom:';
 @Injectable()
 export class StudioCoverService {
   private readonly log = new Logger('StudioCover');
-  /** vehicles being worked on: one photo is never paid for twice at the same time */
+  /** vehicles (and photos that are not on one yet) being worked on: one photo is never paid for twice at the same time */
   private readonly busy = new Set<string>();
 
   constructor(
@@ -49,7 +49,7 @@ export class StudioCoverService {
   /** "Apply Studio Background" by hand: the cover, or another photo of the vehicle ({ image }) */
   async apply(tenantId: string, vehicleId: string, b: { image?: unknown; mode?: unknown }, user: AuthUser): Promise<StudioCoverResult> {
     if (!this.photoroom.enabled(tenantId)) return { ok: false, reason: 'The studio background is not switched on for this dealership' };
-    if (b.mode !== undefined && b.mode !== 'studio' && b.mode !== 'plain') throw new BadRequestException('mode must be "studio" or "plain"');
+    checkMode(b.mode);
     const v = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, tenantId }, select: { id: true, images: true } });
     if (!v) throw new NotFoundException('Vehicle not found');
     const source = b.image === undefined ? v.images[0] : String(b.image);
@@ -61,10 +61,8 @@ export class StudioCoverService {
     try {
       // always made from the dealer's own photo: never from a finished picture, or from the copy with branding bands
       const { original } = photo;
-      const file = await this.media.readSource(tenantId, original);
-      const r = await this.photoroom.replaceBackground(tenantId, file, b.mode as PhotoroomMode | undefined);
-      if (!r.ok) return r;
-      const saved = await this.media.store(tenantId, r.buffer, r, MARK + original, user);
+      const saved = await this.make(tenantId, original, b.mode as PhotoroomMode | undefined, user);
+      if (!saved.ok) return saved;
       const applied = !this.photoroom.sandbox() && (await this.swap(tenantId, v.id, photo, saved.url));
       await this.audit.record('vehicle.studio-background', { tenantId, actor: user.login, detail: { id: v.id, original, url: saved.url, applied } });
       if (applied) return { ok: true, url: saved.url, original, applied };
@@ -72,6 +70,42 @@ export class StudioCoverService {
     } finally {
       this.busy.delete(v.id);
     }
+  }
+
+  /**
+   * An uploaded photo that is not on a saved vehicle yet (Add Vehicle): nothing is swapped here, the page puts the new
+   * address in its form. applied = the picture may be used (false with a test key: preview only).
+   */
+  async photo(tenantId: string, b: { image?: unknown; mode?: unknown }, user: AuthUser): Promise<StudioCoverResult> {
+    if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
+    checkMode(b?.mode);
+    const own = `/uploads/${tenantId}/`;
+    const image = String(b?.image || '');
+    const at = image.indexOf(own);
+    if (at < 0) throw new BadRequestException('Upload the photo first');
+    if (!this.photoroom.enabled(tenantId)) return { ok: false, reason: 'The studio background is not switched on for this dealership' };
+    const [{ original }] = await this.trace(tenantId, [image.slice(at).split(/[?#]/)[0]]);
+    const key = `${tenantId}|${original}`;
+    if (this.busy.has(key)) return { ok: false, reason: 'This photo is being worked on. Try again in a moment' };
+    this.busy.add(key);
+    try {
+      const saved = await this.make(tenantId, original, b.mode as PhotoroomMode | undefined, user);
+      if (!saved.ok) return saved;
+      const applied = !this.photoroom.sandbox();
+      await this.audit.record('media.studio-background', { tenantId, actor: user.login, detail: { original, url: saved.url, applied } });
+      return { ok: true, url: saved.url, original, applied, ...(applied ? {} : { note: 'Test key: the picture has a watermark, so the vehicle keeps its photo' }) };
+    } finally {
+      this.busy.delete(key);
+    }
+  }
+
+  /** Photoroom's picture of one of the dealer's photos, saved as a new photo that remembers its original */
+  private async make(tenantId: string, original: string, mode: PhotoroomMode | undefined, user: AuthUser): Promise<{ ok: true; url: string } | { ok: false; reason: string }> {
+    const file = await this.media.readSource(tenantId, original);
+    const r = await this.photoroom.replaceBackground(tenantId, file, mode);
+    if (!r.ok) return r;
+    const { url } = await this.media.store(tenantId, r.buffer, r, MARK + original, user);
+    return { ok: true, url };
   }
 
   /**
@@ -103,6 +137,10 @@ export class StudioCoverService {
     return false;
   }
 }
+
+const checkMode = (mode: unknown) => {
+  if (mode !== undefined && mode !== 'studio' && mode !== 'plain') throw new BadRequestException('mode must be "studio" or "plain"');
+};
 
 type Photo = { shown: string; clean: string; original: string };
 
