@@ -19,6 +19,7 @@ import { useRouter } from 'next/navigation';
 import { useTenant } from '@/components/DealerShell';
 import { useToast } from '@/components/toast';
 import { PHOTO_ACCEPT, uploadFiles, uploadPhoto } from '@/components/ImageUploader';
+import { useStudioBackground } from '@/components/StudioBackground';
 import { UploadProgress } from '@/components/UploadProgress';
 import { UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { FbPostModal } from '@/components/fb/FbPostModal';
@@ -271,12 +272,15 @@ function Thumbs({
   pending,
   busy,
   onRotated,
+  coverButton,
 }: {
   photos: Photo[];
   onChange: (p: Photo[]) => void;
   pending?: PendingPhoto[];
   busy?: (p: Photo) => boolean;
   onRotated?: (id: number) => void;
+  /** "Studio Background" on photo 1 (components/StudioBackground.tsx) */
+  coverButton?: React.ReactNode;
 }) {
   const [rotatingId, setRotatingId] = useState<number | null>(null);
   const rotateOne = async (p: Photo) => {
@@ -306,7 +310,9 @@ function Thumbs({
         onChange(photos.filter((x) => x.id !== p.id));
       }}
       badge={(p) => (p.angle ? `${ANGLE_LABEL[p.angle] || p.angle}${p.quality && p.quality <= 2 ? ' · blurry?' : ''}` : null)}
-      actions={(p) => (
+      actions={(p, i) => (
+        <>
+        {i === 0 && coverButton}
         <button
           type="button"
           onClick={() => void rotateOne(p)}
@@ -331,6 +337,7 @@ function Thumbs({
         >
           {rotatingId === p.id ? '…' : '↻'}
         </button>
+        </>
       )}
     />
   );
@@ -1664,6 +1671,16 @@ export default function AiAddVehiclePage() {
     return list.map((p) => uploadedRef.current.get(p.id)).filter((u): u is string => !!u);
   };
 
+  // "Studio Background" on the cover photo (one dealership only, null for everyone else): once a draft is saved. The
+  // new photo is on the server; the next save keeps the server's copy (see save() below), so only the picture changes here.
+  const coverUrl = photos[0] ? uploadedRef.current.get(photos[0].id) || '' : '';
+  const background = useStudioBackground({
+    vehicleId: savedDraft || undefined,
+    cover: sentImages.current.includes(coverUrl) ? coverUrl : '',
+    hasPhotos: photos.length > 0,
+    onApplied: (from, to) => setPhotos(photosRef.current.map((p) => (uploadedRef.current.get(p.id) === from ? { ...p, url: mediaUrl(to) } : p))),
+  });
+
   const save = async (st: 'PUBLISHED' | 'DRAFT') => {
     // nothing is required to save or publish (no CarGurus checks): the details marked "Needs you" and photos can be
     // added later. Only something to recognise the vehicle by is needed.
@@ -1702,6 +1719,8 @@ export default function AiAddVehiclePage() {
         if (server.length === sentImages.current.length) {
           const copy = new Map(sentImages.current.map((u, k) => [u, server[k]] as [string, string]));
           images = images.map((u) => copy.get(u) || u);
+          // so the studio photo also survives the next "Update draft"
+          if (background) photosRef.current.forEach((p, k) => uploadedRef.current.set(p.id, images[k]));
         }
       }
       setSaving(st === 'PUBLISHED' ? 'Publishing…' : 'Saving draft…');
@@ -1956,7 +1975,9 @@ export default function AiAddVehiclePage() {
                       </label>
                       <span className="hint">{manual ? 'Upload multiple photos at once.' : 'Upload multiple photos at once. AI puts them in the best order.'}</span>
                     </div>
+                    {background?.bar}
                     <Thumbs
+                      coverButton={background?.coverButton}
                       photos={photos}
                       onChange={changePhotos}
                       pending={pendingPhotos}
@@ -2558,6 +2579,7 @@ export default function AiAddVehiclePage() {
         </section>
 
       <VinScannerModal open={scanOpen} onClose={() => setScanOpen(false)} onVin={onScanned} aiOn={!!status?.hasKey} />
+      {background?.dialog}
 
 
       <FbPostModal

@@ -17,6 +17,7 @@ import { PriceInput, rawPrice } from './PriceInput';
 import { useToast } from './toast';
 import { useTenant } from './DealerShell';
 import { ImageUploader } from './ImageUploader';
+import { useStudioBackground } from './StudioBackground';
 import { Spin360Uploader } from './Spin360Uploader';
 import { ChoiceSelect } from './ChoiceSelect';
 import { Button, Modal, cx } from './ui';
@@ -313,6 +314,24 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     setDirty(true);
     setV((x) => ({ ...x, [k]: val }));
   };
+
+  // "Studio Background" on the cover photo (one dealership only, null for everyone else): works on photos the server
+  // has on this vehicle, so a photo added just now has to be saved first
+  const [savedPhotos, setSavedPhotos] = useState<string[]>(initial.id ? initial.images || [] : []);
+  const swapPhoto = (from: string, to: string) => setV((x) => ({ ...x, images: x.images.map((u) => (u === from ? to : u)) }));
+  const background = useStudioBackground({
+    vehicleId: initial.id,
+    cover: savedPhotos.includes(v.images?.[0]) ? v.images[0] : '',
+    hasPhotos: (v.images || []).length > 0,
+    onApplied: (from, to) => {
+      setSavedPhotos((s) => [...s, to]);
+      swapPhoto(from, to);
+    },
+    onRestore: (from, to) => {
+      setDirty(true);
+      swapPhoto(from, to);
+    },
+  });
 
   // Business details: the default processing fee (pre-filled in a NEW vehicle) and the dealership for the description
   const [dealerInfo, setDealerInfo] = useState<{ name?: string; city?: string; state?: string; phone?: string; fee?: number | null }>({});
@@ -865,7 +884,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
             chip={photoN ? { text: `✓ ${photoN} photo${photoN === 1 ? '' : 's'}`, tone: 'ok' } : { text: 'At least 1 needed', tone: isReq('images') ? 'todo' : 'opt' }}
           >
             <div data-f="images" className={cx('scroll-mt-20 rounded-xl md:scroll-mt-28 transition', hot === 'images' && 'ring-2 ring-amber-400 ring-offset-4')}>
-              <ImageUploader studio value={v.images} onChange={(imgs) => set('images', imgs)} />
+              <ImageUploader studio value={v.images} onChange={(imgs) => set('images', imgs)} background={background} />
             </div>
             {problem('images') && photoN > 0 && <p className="mt-2 text-xs font-medium text-[#B91C1C]">{problem('images')}</p>}
             <Spin360Uploader vehicleId={initial.id} />

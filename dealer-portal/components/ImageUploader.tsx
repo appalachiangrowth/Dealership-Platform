@@ -9,6 +9,7 @@ import { UploadProgress } from './UploadProgress';
 import { STUDIO_CONCURRENCY, UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { type StudioChoice, studioUploadQuery, useStudioChoice, useStudioInfo, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
 import { PhotoStudio, type StudioResult } from './PhotoStudio';
+import type { StudioBackground } from './StudioBackground';
 import { useToast } from './toast';
 import { Button, Input, Spinner, Toggle, cx } from './ui';
 
@@ -105,8 +106,9 @@ export async function uploadStudioPhoto(file: File, choice?: StudioChoice): Prom
 /**
  * Ordered photo list for a vehicle or post. First photo = cover.
  * studio: show the "Auto White Studio Background" switch (vehicle photos) — on by default, remembered in this browser.
+ * background: the "Studio Background" buttons of StudioBackground.tsx (one dealership only; null = nothing is shown).
  */
-export function ImageUploader({ value, onChange, max = 60, studio = false }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean }) {
+export function ImageUploader({ value, onChange, max = 60, studio = false, background }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean; background?: StudioBackground | null }) {
   const ref = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [url, setUrl] = useState('');
@@ -300,13 +302,16 @@ export function ImageUploader({ value, onChange, max = 60, studio = false }: { v
             <span className="text-xs text-slate-500">Tick photos to enhance several at once.</span>
           </div>
         )}
+        {background?.bar}
+        {background?.dialog}
         {(value.length > 0 || pending.length > 0) && (
           <>
           {/* shared PhotoGrid: same look and drag-and-drop as Add Vehicle (drag a photo anywhere; slot 1 = Cover Photo) */}
           <div className="mb-4">
             <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending}
-              actions={(u) => (
+              actions={(u, i) => (
                 <>
+                  {i === 0 && background?.coverButton}
                   <button
                     type="button"
                     onClick={() => void rotateOne(u)}

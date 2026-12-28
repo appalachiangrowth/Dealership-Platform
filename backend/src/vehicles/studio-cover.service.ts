@@ -37,12 +37,11 @@ export class StudioCoverService {
     if (!this.photoroom.enabled(tenantId) || this.photoroom.sandbox()) return;
     if (vehicle.status === 'SOLD' || cover === previousCover || !cover.startsWith(`/uploads/${tenantId}/`)) return;
     void (async () => {
-      const seen = await this.prisma.mediaFile.findFirst({
-        where: { tenantId, OR: [{ originalName: MARK + cover }, { url: cover, originalName: { startsWith: MARK } }] },
-        select: { id: true },
-      });
-      if (seen) return; // already made from this photo, or the cover is a finished picture itself
-      const r = await this.apply(tenantId, vehicle.id, {}, user);
+      const [photo] = await this.trace(tenantId, [cover]);
+      // the cover is a finished picture itself, or one was already made from this photo
+      if (photo.original !== photo.clean) return;
+      if (await this.prisma.mediaFile.findFirst({ where: { tenantId, originalName: MARK + photo.original }, select: { id: true } })) return;
+      const r = await this.apply(tenantId, vehicle.id, { image: cover }, user);
       if (r.ok && r.applied) await onDone();
     })().catch((e: Error) => this.log.warn(`vehicle ${vehicle.id}: cover kept as it is: ${e.message}`));
   }
@@ -55,18 +54,18 @@ export class StudioCoverService {
     if (!v) throw new NotFoundException('Vehicle not found');
     const source = b.image === undefined ? v.images[0] : String(b.image);
     if (!source) throw new BadRequestException('This vehicle has no photo yet');
-    if (!v.images.includes(source)) throw new BadRequestException('That photo is not on this vehicle');
+    const photo = pick(await this.trace(tenantId, v.images), source);
+    if (!photo) throw new BadRequestException('That photo is not on this vehicle. Save the vehicle first.');
     if (this.busy.has(v.id)) return { ok: false, reason: 'This vehicle is being worked on. Try again in a moment.' };
     this.busy.add(v.id);
     try {
-      // a finished picture is made again from its original, never from itself
-      const done = await this.prisma.mediaFile.findFirst({ where: { tenantId, url: source, originalName: { startsWith: MARK } }, select: { originalName: true } });
-      const original = done ? done.originalName.slice(MARK.length) : source;
-      const photo = await this.media.readSource(tenantId, original);
-      const r = await this.photoroom.replaceBackground(tenantId, photo, b.mode as PhotoroomMode | undefined);
+      // always made from the dealer's own photo: never from a finished picture, or from the copy with branding bands
+      const { original } = photo;
+      const file = await this.media.readSource(tenantId, original);
+      const r = await this.photoroom.replaceBackground(tenantId, file, b.mode as PhotoroomMode | undefined);
       if (!r.ok) return r;
       const saved = await this.media.store(tenantId, r.buffer, r, MARK + original, user);
-      const applied = !this.photoroom.sandbox() && (await this.swap(tenantId, v.id, source, saved.url));
+      const applied = !this.photoroom.sandbox() && (await this.swap(tenantId, v.id, photo, saved.url));
       await this.audit.record('vehicle.studio-background', { tenantId, actor: user.login, detail: { id: v.id, original, url: saved.url, applied } });
       if (applied) return { ok: true, url: saved.url, original, applied };
       return { ok: true, url: saved.url, original, applied, note: this.photoroom.sandbox() ? 'Test key: the picture has a watermark, so the vehicle keeps its photo' : 'The vehicle was changed meanwhile, so it keeps its photo' };
@@ -75,14 +74,37 @@ export class StudioCoverService {
     }
   }
 
-  /** on the vehicle as it is NOW (the dealer may have edited it meanwhile), same place in the photo order */
-  private async swap(tenantId: string, id: string, from: string, to: string): Promise<boolean> {
+  /**
+   * Where the photos of a vehicle come from. shown = as it is in the list; clean = without the branding bands (Photo
+   * branding puts a copy with bands in the place of the cover after every save); original = the dealer's own photo.
+   */
+  private async trace(tenantId: string, images: string[]): Promise<Photo[]> {
+    const s = await this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { brandMap: true } });
+    const bands = (s?.brandMap && typeof s.brandMap === 'object' ? s.brandMap : {}) as Record<string, { orig?: string; src?: string } | undefined>;
+    const list = images.map((shown) => {
+      // src = the photo the bands were put on; orig = a stored copy of it (needed when src is a web link)
+      const { src, orig } = bands[shown] || {};
+      return { shown, clean: (src?.startsWith('/uploads/') ? src : orig || src) || shown };
+    });
+    const made = await this.prisma.mediaFile.findMany({ where: { tenantId, url: { in: list.map((x) => x.clean) }, originalName: { startsWith: MARK } }, select: { url: true, originalName: true } });
+    const from = new Map(made.map((m) => [m.url, m.originalName.slice(MARK.length)]));
+    return list.map((x) => ({ ...x, original: from.get(x.clean) || x.clean }));
+  }
+
+  /** on the vehicle as it is NOW (edited, or given its branding bands, meanwhile), same place in the photo order */
+  private async swap(tenantId: string, id: string, photo: Photo, to: string): Promise<boolean> {
     for (let i = 0; i < 3; i++) {
       const v = await this.prisma.vehicle.findFirst({ where: { id, tenantId }, select: { images: true } });
-      if (!v?.images.includes(from)) return false;
-      const { count } = await this.prisma.vehicle.updateMany({ where: { id, tenantId, images: { equals: v.images } }, data: { images: v.images.map((x) => (x === from ? to : x)) } });
+      const now = v && pick(await this.trace(tenantId, v.images), photo.shown, photo.original);
+      if (!now) return false;
+      const { count } = await this.prisma.vehicle.updateMany({ where: { id, tenantId, images: { equals: v.images } }, data: { images: v.images.map((x) => (x === now.shown ? to : x)) } });
       if (count) return true;
     }
     return false;
   }
 }
+
+type Photo = { shown: string; clean: string; original: string };
+
+/** the photo with this address; else the one it became (branded copy, finished picture) */
+const pick = (list: Photo[], url: string, original = url): Photo | undefined => list.find((p) => p.shown === url) || list.find((p) => p.clean === url) || list.find((p) => p.original === original);
