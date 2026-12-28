@@ -15,6 +15,7 @@ export const stockInUse = (stock: string, v: { year?: unknown; make?: unknown; m
 };
 import { CargurusService } from '../cargurus/cargurus.service.js';
 import { PhotoJobsService } from './photo-jobs.service.js';
+import { StudioCoverService } from './studio-cover.service.js';
 import { Spin360Service } from './spin360.service.js';
 import type { PhotoJob } from './photo-jobs.service.js';
 import type { Prisma, Vehicle, VehicleStatus } from '../generated/prisma/client.js';
@@ -105,6 +106,7 @@ export class VehiclesService {
     private readonly cargurus: CargurusService,
     private readonly photoJobs: PhotoJobsService,
     private readonly spin360: Spin360Service,
+    private readonly studioCover: StudioCoverService,
   ) {}
 
   /**
@@ -336,8 +338,16 @@ export class VehiclesService {
     if (v.status === 'PUBLISHED') await this.tenants.setOnboarding(tenantId, 'first_vehicle');
     await this.changed(tenantId, user);
     await this.convertLinks(tenantId, [{ vehicleId: v.id, urls: v.images }], user);
+    this.studioCover.auto(tenantId, v, '', user, () => this.changed(tenantId, user));
     if (body.walkaroundId) await this.spin360.attach(tenantId, v.id, body.walkaroundId, user);
     return this.serialize(v);
+  }
+
+  /** Photoroom studio background on the cover (or { image }) of one vehicle, by hand */
+  async studioBackground(tenantId: string, id: string, body: { image?: unknown; mode?: unknown }, user: AuthUser) {
+    const r = await this.studioCover.apply(tenantId, id, body || {}, user);
+    if (r.ok && r.applied) await this.changed(tenantId, user);
+    return r;
   }
 
   /**
@@ -366,7 +376,10 @@ export class VehiclesService {
     await this.audit.record('vehicle.update', { tenantId, actor: user.login, detail: { id, name: vehicleName(v), fields: Object.keys(data) } });
     if (v.status === 'PUBLISHED') await this.tenants.setOnboarding(tenantId, 'first_vehicle');
     await this.changed(tenantId, user);
-    if ('images' in data) await this.convertLinks(tenantId, [{ vehicleId: v.id, urls: v.images }], user);
+    if ('images' in data) {
+      await this.convertLinks(tenantId, [{ vehicleId: v.id, urls: v.images }], user);
+      this.studioCover.auto(tenantId, v, cur.images[0] || '', user, () => this.changed(tenantId, user));
+    }
     if (body.walkaroundId) await this.spin360.attach(tenantId, v.id, body.walkaroundId, user);
     return this.serialize(v);
   }

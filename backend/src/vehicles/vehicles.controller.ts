@@ -104,6 +104,12 @@ export class VehiclesController {
     return this.spin360.remove(t, id, u);
   }
 
+  /** Photoroom studio background: { image?: a photo of this vehicle (default: the cover), mode?: studio | plain } */
+  @Post(':id/studio-background')
+  studioBackground(@TenantId() t: string, @Param('id') id: string, @Body() body: { image?: unknown; mode?: unknown }, @CurrentUser() u: AuthUser) {
+    return this.vehicles.studioBackground(t, id, body, u);
+  }
+
   @Get(':id')
   get(@TenantId() t: string, @Param('id') id: string) {
     return this.vehicles.get(t, id);
