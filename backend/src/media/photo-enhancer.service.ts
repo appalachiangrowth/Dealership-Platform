@@ -122,7 +122,7 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
     const p = process.env.PHOTO_MODEL_PATH || join('models', 'isnet-general-use.onnx');
     return isAbsolute(p) ? p : join(process.cwd(), p);
   })();
-  private readonly threads = Math.max(1, Number(process.env.PHOTO_ENHANCER_THREADS) || Math.min(4, Math.floor(cpus().length / 2) || 1));
+  readonly threads = Math.max(1, Number(process.env.PHOTO_ENHANCER_THREADS) || Math.min(4, Math.floor(cpus().length / 2) || 1));
   private readonly timeoutMs = Math.max(5000, Number(process.env.PHOTO_ENHANCER_TIMEOUT_MS) || 45_000);
 
   onModuleDestroy() {
@@ -568,7 +568,7 @@ export function distInside(m: Mask, W: number, H: number): Float32Array {
 }
 
 /** pixels within r px of m (dilation) */
-function dilate(m: Mask, W: number, H: number, r: number): Mask {
+export function dilate(m: Mask, W: number, H: number, r: number): Mask {
   const inv = new Uint8Array(W * H);
   for (let i = 0; i < inv.length; i++) inv[i] = m[i] ? 0 : 1;
   const d = distInside(inv, W, H);
@@ -580,7 +580,7 @@ function dilate(m: Mask, W: number, H: number, r: number): Mask {
 type Piece = { id: number; area: number; x0: number; y0: number; x1: number; y1: number; sx: number; sy: number; border: boolean };
 
 /** 4-connected pieces of m: label per pixel (-1 = none) and their stats */
-function pieces(m: Mask, W: number, H: number): { label: Int32Array; list: Piece[] } {
+export function pieces(m: Mask, W: number, H: number): { label: Int32Array; list: Piece[] } {
   const n = W * H;
   const label = new Int32Array(n).fill(-1);
   const stack = new Int32Array(n);
@@ -614,7 +614,7 @@ function pieces(m: Mask, W: number, H: number): { label: Int32Array; list: Piece
 }
 
 /** closed holes of m (not reachable from the image border) up to maxArea px each are filled (windows, gaps) */
-function fillHoles(m: Mask, W: number, H: number, maxArea: number): Mask {
+export function fillHoles(m: Mask, W: number, H: number, maxArea: number): Mask {
   const inv = new Uint8Array(W * H);
   for (let i = 0; i < inv.length; i++) inv[i] = m[i] ? 0 : 1;
   const { label, list } = pieces(inv, W, H);

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { createHash } from 'crypto';
-import { VehiclePhotoEnhancerService, groundLine, isExteriorShot, refineMask, subjectBox } from './photo-enhancer.service.js';
+import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine, isExteriorShot, pieces, refineMask, subjectBox } from './photo-enhancer.service.js';
+import { VehicleFinderService } from './vehicle-finder.service.js';
 import { PRESET_MAP } from './studio-backgrounds.js';
 
 /**
@@ -8,7 +9,8 @@ import { PRESET_MAP } from './studio-backgrounds.js';
  * It uses the packages and the segmentation model Photo Studio already has (photo-enhancer.service.ts, one queue, one
  * loaded model); Photo Studio itself is not changed. What is different here:
  *  1. CUT-OUT IN TWO LOOKS: the vehicle is found in the whole photo (or by the box the AI gave), then the model looks a
- *     second time at that part only. It gets far more pixels for mirrors, rails and tyres, and cars next to it are out.
+ *     second time at that part only. It gets far more pixels for mirrors, rails and tyres. vehicle-finder.service.ts says
+ *     which car it is, so the roof of a car parked behind does not stick to it (see oneVehicle).
  *  2. NOTHING IS REPAINTED: inside its edge every pixel is the dealer's photo (no exposure curve, no AI drawing). Only the
  *     ~2 px edge band takes its colour from just inside, so no old sky or asphalt shows.
  *  3. GROUND SHADOW under the whole vehicle: dark below the sills, tight at the tyres, soft around, so it stands on the
@@ -21,11 +23,16 @@ export type OwnStudioResult = { ok: true; buffer: Buffer; ext: 'jpeg'; mime: 'im
 /** the vehicle's place in the photo, 0 … 1 */
 export type VehicleBox = { x0: number; y0: number; x1: number; y1: number };
 
-type Cut = { rgba: Buffer; bw: number; bh: number; cutLeft: boolean; cutRight: boolean; cutBottom: boolean };
+/** zoom = how much the photo was enlarged */
+type Cut = { zoom: number; rgba: Buffer; bw: number; bh: number; cutLeft: boolean; cutRight: boolean; cutBottom: boolean };
 type Sharp = NonNullable<Awaited<ReturnType<VehiclePhotoEnhancerService['loadSharp']>>>;
 
 const WORK_MAX = 2400;
+const WORK_MIN = 1400;
 const OUT_MIN = 1600;
+/** a small photo is not blown up more than this: the picture gets smaller instead, the vehicle still fills it */
+const MAX_ZOOM = 2;
+const OUT_SMALL = 1024;
 const OUT_MAX = 2400;
 const CACHE = 12;
 const SCENES: Record<OwnStudioMode, { id: string; ground: number; maxW: number; maxH: number; reflection: number; shadow: number }> = {
@@ -38,7 +45,10 @@ export class OwnStudioService {
   /** cut-outs, so the other background is quick */
   private readonly cache = new Map<string, Cut>();
 
-  constructor(private readonly enhancer: VehiclePhotoEnhancerService) {}
+  constructor(
+    private readonly enhancer: VehiclePhotoEnhancerService,
+    private readonly finder: VehicleFinderService,
+  ) {}
 
   /** Never throws: { ok: false, reason } and the photo stays as it is. */
   async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'studio', box?: VehicleBox | null): Promise<OwnStudioResult> {
@@ -64,9 +74,13 @@ export class OwnStudioService {
 
   private async cutOut(photo: Buffer, hint: VehicleBox | null): Promise<{ ok: true; cut: Cut } | { ok: false; reason: string }> {
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
+    const meta = await sharp(photo, { failOn: 'none' }).metadata();
+    const long = Math.max(meta.width || 0, meta.height || 0);
+    // a small photo is enlarged first: thin parts and the edge are found better
+    const size = Math.max(WORK_MIN, Math.min(WORK_MAX, long));
     const work = await sharp(photo, { failOn: 'none' })
       .rotate()
-      .resize(WORK_MAX, WORK_MAX, { fit: 'inside', withoutEnlargement: true })
+      .resize(size, size, { fit: 'inside', kernel: 'lanczos3' })
       .removeAlpha()
       .toColourspace('srgb')
       .raw()
@@ -74,7 +88,7 @@ export class OwnStudioService {
     const { width: W, height: H, channels } = work.info;
     const rgb = work.data;
     if (channels !== 3) return { ok: false, reason: 'unsupported color format' };
-    if (Math.min(W, H) < 200) return { ok: false, reason: 'the photo is too small' };
+    if (Math.min(meta.width || 0, meta.height || 0) < 200) return { ok: false, reason: 'the photo is too small' };
     const none = { ok: false as const, reason: 'no whole vehicle was found in the photo' };
 
     // first look: where is the vehicle?
@@ -99,15 +113,21 @@ export class OwnStudioService {
     const ch = c.y1 - c.y0;
     let raw = raw1;
     let m = m1;
-    if (cw * ch < W * H * 0.9) {
+    const at = (b: Buffer | Uint8Array, to: Buffer | Uint8Array) => {
+      for (let y = 0; y < ch; y++) to.set(b.subarray(y * cw, (y + 1) * cw), (c.y0 + y) * W + c.x0);
+      return to;
+    };
+    {
       const part = await sharp(rgb, { raw: { width: W, height: H, channels: 3 } }).extract({ left: c.x0, top: c.y0, width: cw, height: ch }).raw().toBuffer();
       const p2 = await this.enhancer.predictMask(part, cw, ch);
       if (p2) {
-        const raw2 = Buffer.alloc(W * H);
-        for (let y = 0; y < ch; y++) p2.copy(raw2, (c.y0 + y) * W + c.x0, y * cw, (y + 1) * cw);
-        const m2 = await refineMask(sharp, raw2, W, H);
+        const near = hint ? grow(hint, W, H, 0.01) : b1;
+        const found = await this.finder.find(part, cw, ch, { x0: Math.max(0, near.x0 - c.x0), y0: Math.max(0, near.y0 - c.y0), x1: Math.min(cw, near.x1 - c.x0), y1: Math.min(ch, near.y1 - c.y0) });
+        const one = found && (await oneVehicle(sharp, p2, found, cw, ch));
+        const raw2 = at(one || p2, Buffer.alloc(W * H)) as Buffer;
+        const m2 = one ? outline(raw2, W, H) : await refineMask(sharp, raw2, W, H);
         // the two looks must agree on the vehicle, or the second one is not used
-        if (m2 && overlap(m1.alpha, m2.alpha) > 0.85) {
+        if (m2 && overlap(m1.alpha, m2.alpha) > (one ? 0.6 : 0.85)) {
           raw = raw2;
           m = m2;
         }
@@ -144,6 +164,7 @@ export class OwnStudioService {
     return {
       ok: true,
       cut: {
+        zoom: Math.max(1, size / Math.max(1, long)),
         rgba,
         bw,
         bh,
@@ -161,9 +182,9 @@ export class OwnStudioService {
     // a picture big enough that the vehicle keeps its own size
     const maxW = c.cutLeft && c.cutRight ? 1 : L.maxW;
     const fit = (w: number) => Math.min((w * maxW) / c.bw, ((w / aspect) * L.maxH) / c.bh);
-    const OW = Math.round(Math.min(OUT_MAX, Math.max(OUT_MIN, 1 / fit(1))));
+    const OW = Math.round(Math.min(OUT_MAX, Math.max(OUT_SMALL, Math.min(OUT_MIN, MAX_ZOOM / fit(1) / c.zoom), 1 / fit(1) / c.zoom)));
     const OH = Math.round(OW / aspect);
-    const k = Math.min(fit(OW), 1.8);
+    const k = fit(OW);
     const sw = Math.max(1, Math.round(c.bw * k));
     const sh = Math.max(1, Math.round(c.bh * k));
     const groundY = c.cutBottom ? OH : Math.round(OH * L.ground);
@@ -210,6 +231,87 @@ function keepBox(m: Buffer, W: number, H: number, b: { x0: number; y0: number; x
       m.fill(0, y * W + b.x1, (y + 1) * W);
     }
   }
+}
+
+/** a finished mask as refineMask returns it */
+function outline(raw: Buffer, W: number, H: number): { alpha: Buffer; dist: Float32Array } {
+  const m = Uint8Array.from(raw, (v) => (v >= 128 ? 1 : 0));
+  return { alpha: Buffer.from(m.map((v) => v * 255)), dist: distInside(m, W, H) };
+}
+
+/**
+ * raw = the cut-out model's mask (fine edge, but other cars stick to it); found = the finder's outline (the right car,
+ * coarser edge, sometimes without its mirrors). Together, 0 … 255:
+ *  - inside / outside the outline: as the outline says;
+ *  - in a narrow band along it: the cut-out model's edge, except where something else sticks to the vehicle or the model
+ *    left a part out: there the smoothed outline itself;
+ *  - mirrors come back: small, compact parts at window height that stick out sideways. What lies along the roof or the
+ *    trunk (the car behind) is a long, thin strip and stays out.
+ * null = the two do not show the same thing.
+ */
+async function oneVehicle(sharp: Sharp, raw: Buffer, found: Uint8Array, W: number, H: number): Promise<Buffer | null> {
+  const n = W * H;
+  const all = pieces(found, W, H);
+  const main = all.list.sort((a, b) => b.area - a.area)[0];
+  if (!main || main.area < n * 0.05) return null;
+  let car: Uint8Array = new Uint8Array(n);
+  for (let i = 0; i < n; i++) car[i] = all.label[i] === main.id ? 1 : 0;
+  car = fillHoles(car, W, H, main.area * 0.1);
+  let both = 0;
+  let model = 0;
+  for (let i = 0; i < n; i++)
+    if (raw[i] >= 128) {
+      model++;
+      if (car[i]) both++;
+    }
+  if (both < main.area * 0.8 || both < model * 0.55) return null;
+
+  const bw = main.x1 - main.x0 + 1;
+  const bh = main.y1 - main.y0 + 1;
+  const r = Math.max(3, Math.round(bw * 0.004));
+  const inside = distInside(car, W, H);
+  const outside = distInside(car.map((v) => 1 - v), W, H);
+
+  // mirrors. Looked for at growing distances from the outline: close to it a thin strip may join a mirror to other things
+  const mirror = new Uint8Array(n);
+  for (const q of [r * 0.6, r * 1.3, r * 2.2]) {
+    const part = new Uint8Array(n);
+    for (let i = 0; i < n; i++) part[i] = raw[i] > 110 && outside[i] > q ? 1 : 0;
+    const ps = pieces(part, W, H);
+    const isMirror = ps.list.map((p) => {
+      const w = p.x1 - p.x0 + 1;
+      const h = p.y1 - p.y0 + 1;
+      const cy = (p.sy / p.area - main.y0) / bh;
+      return p.area > main.area * 0.0015 && p.area < main.area * 0.02 && w < bw * 0.14 && h < bh * 0.16 && p.area > w * h * 0.5 && cy > 0.08 && cy < 0.5;
+    });
+    const m = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (ps.label[i] >= 0 && isMirror[ps.label[i]]) m[i] = 1;
+    if (!isMirror.some(Boolean)) continue;
+    const back = dilate(m, W, H, q + 1); // the part of it between that distance and the outline
+    for (let i = 0; i < n; i++) if (back[i] && raw[i] > 110 && !car[i]) mirror[i] = 1;
+  }
+  // everything else the model has outside the outline is not the vehicle; and what it left out inside
+  const other = new Uint8Array(n);
+  for (let i = 0; i < n; i++) other[i] = (raw[i] > 110 && outside[i] > r * 0.6 && !mirror[i]) || (raw[i] < 110 && inside[i] > r) ? 1 : 0;
+  const mirrorArea = dilate(mirror, W, H, r * 1.6);
+  const unsure = dilate(other, W, H, r * 5);
+
+  const hard = Buffer.alloc(n);
+  for (let i = 0; i < n; i++) hard[i] = car[i] * 255;
+  const smooth = await sharp(hard, { raw: { width: W, height: H, channels: 1 } }).blur(Math.max(1.2, bw * 0.0022)).toColourspace('b-w').raw().toBuffer();
+  const out = Buffer.alloc(n);
+  for (let i = 0; i < n; i++) {
+    if (inside[i] > r) out[i] = 255;
+    else if (outside[i] > r) out[i] = mirrorArea[i] ? raw[i] : 0;
+    else out[i] = unsure[i] && !mirrorArea[i] ? smooth[i] : raw[i];
+  }
+  // nothing loose
+  const solid = pieces(Uint8Array.from(out, (v) => (v >= 110 ? 1 : 0)), W, H);
+  const keep = solid.list.sort((a, b) => b.area - a.area)[0];
+  if (!keep) return null;
+  const near = dilate(Uint8Array.from(solid.label, (v) => (v === keep.id ? 1 : 0)), W, H, 3);
+  for (let i = 0; i < n; i++) if (!near[i] || (solid.label[i] >= 0 && solid.label[i] !== keep.id)) out[i] = 0;
+  return out;
 }
 
 /** intersection over union */
@@ -322,9 +424,11 @@ async function shadow(sharp: Sharp, f: Floor, sw: number, sh: number, left: numb
     const g = top + f.ground[x];
     // from well inside the vehicle (covered by it) down to the floor line: darkest deep under the sill
     const y0 = top + Math.min(f.low[xi], f.ground[x]) - sh * 0.05;
+    // far from the floor line (the far side of a 3/4 view) more light gets in
+    const open = Math.exp(-Math.max(0, (f.ground[x] - f.low[xi]) / sh - 0.06) / 0.3);
     for (let y = Math.max(0, Math.floor(y0 / S)); y <= Math.min(h - 1, Math.ceil(g / S)); y++) {
       const t = Math.max(0, Math.min(1, (g - y * S) / (sh * 0.09)));
-      under[y * w + cx] = Math.round(255 * end * (0.62 + 0.38 * t));
+      under[y * w + cx] = Math.round(255 * end * open * (0.62 + 0.38 * t));
     }
     const gap = f.ground[x] - f.low[xi];
     const c = Math.exp(-gap / (sh * 0.012));
