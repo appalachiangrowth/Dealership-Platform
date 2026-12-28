@@ -1,16 +1,19 @@
 'use client';
 
 /**
- * "Studio Background" (Photoroom) for the photos of a vehicle, on Add Vehicle and Edit Vehicle.
- *  - ✨ on a photo: that photo (also to do it again)
- *  - the button above the photos: every photo that has none yet, a few at a time, with progress and Cancel
- * POST /dealer/media/studio-background makes the picture; it takes the place of the photo in the form and is saved with
- * the vehicle. With a test key nothing is replaced: the pictures are only shown.
+ * "Studio Background" for the photos of a vehicle, on Add Vehicle and Edit Vehicle. Two makers, to compare them:
+ *  - Photoroom (purple ✨):  POST /dealer/media/studio-background; also the button above the photos (every exterior photo
+ *    that has none yet, a few at a time, with progress and Cancel). With a test key nothing is replaced, only shown.
+ *  - Our Studio (green):    POST /dealer/media/custom-studio-background
+ * A picture takes the place of the photo in the form and is saved with the vehicle. The Compare window switches a photo
+ * between Original, Photoroom and Our Studio.
+ * Only EXTERIOR photos have these buttons: POST /dealer/media/classify-photos looks at each photo once. A photo that was
+ * not checked (yet) has none.
  * Blue Motors only. For every other dealership useStudioBackground() returns null and the photo grids stay as they are
  * (the backend refuses them too).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, ExternalLink, Loader2, Sparkles, Undo2 } from 'lucide-react';
+import { Aperture, Columns2, Copy, ExternalLink, Loader2, Sparkles, Undo2 } from 'lucide-react';
 import { api, mediaUrl } from '@/lib/api';
 import { runPool } from '@/lib/photo-upload';
 import { useTenant } from './DealerShell';
@@ -22,15 +25,29 @@ const STUDIO_BACKGROUND_TENANT = 'blue-motors';
 const CONCURRENCY = 2;
 /** the batch stops by itself after this many failures in a row */
 const MAX_FAILS = 3;
+/** photos per exterior check */
+const CHECK_SIZE = 8;
 
 export const BUSY_MESSAGE = 'Studio Background is still working. Wait until it is done, or press Cancel.';
 
 type Mode = 'studio' | 'plain';
 type Answer = { ok: true; url: string; original: string; applied: boolean; note?: string } | { ok: false; reason: string; fatal?: boolean };
 type Picture = Extract<Answer, { ok: true }>;
-/** url: '' = the photo is only in the browser so far */
-type FormPhoto = { key: string; url: string };
-type Result = { pictures: Picture[]; /** empty for a single photo */ summary: string; single: boolean };
+/** url: '' = the photo is only in the browser so far; data = a small base64 JPEG of it, for the exterior check */
+type FormPhoto = { key: string; url: string; data?: string };
+type Engine = 'photoroom' | 'custom';
+type Kind = 'exterior' | 'non_exterior';
+type Result = { pictures: Picture[]; summary: string };
+/** the pictures made from one photo; preview = only to look at (test key) */
+type Variants = Partial<Record<Engine, { url: string; preview?: boolean }>>;
+
+const ENGINES: Record<Engine, { label: string; path: string }> = {
+  photoroom: { label: 'Photoroom', path: '/dealer/media/studio-background' },
+  custom: { label: 'Our Studio', path: '/dealer/media/custom-studio-background' },
+};
+
+/** exterior or not, by address: kept while the portal is open, so no photo is checked twice */
+const kindOf = new Map<string, Kind>();
 type Batch = { finished: number; total: number; stopping: boolean };
 
 const MODES: { id: Mode; label: string; title: string }[] = [
@@ -42,8 +59,10 @@ export type StudioBackground = {
   busy: boolean;
   /** above the photos */
   bar: React.ReactNode;
-  /** on every photo */
-  photoButtons: (key: string) => React.ReactNode;
+  /** on every exterior photo. inRow = they have a row of their own */
+  photoButtons: (key: string, inRow?: boolean) => React.ReactNode;
+  /** checked, and it shows the outside of the vehicle */
+  isExterior: (key: string) => boolean;
   /** the result (rendered once per page) */
   dialog: React.ReactNode;
   /** a finished picture was rotated: it still counts as done, and still knows its original */
@@ -77,6 +96,18 @@ export function useStudioBackground(o: {
   const restored = useRef(new Set<string>());
   /** addresses the server was asked about */
   const asked = useRef(new Set<string>());
+  /** pictures per original photo */
+  const variants = useRef<Record<string, Variants>>({});
+  /** finished picture → who made it */
+  const engineOf = useRef<Record<string, Engine>>({});
+  /** address in the form (a copy with branding bands) → the photo it was made from */
+  const alias = useRef<Record<string, string>>({});
+  /** exterior or not, for photos that are only in the browser (by key) */
+  const localKind = useRef(new Map<string, Kind>());
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState('');
+  /** the original photo shown in the Compare window */
+  const [compare, setCompare] = useState('');
   const [, redraw] = useState(0);
   const running = useRef(false);
   const stop = useRef(false);
@@ -87,9 +118,14 @@ export function useStudioBackground(o: {
   const lookUp = useCallback(async (urls: string[]) => {
     const images = urls.filter((u) => u && !asked.current.has(u));
     if (!images.length) return;
-    const r = await api<{ originals: Record<string, string> }>('/dealer/media/studio-background/originals', { body: { images } });
+    const r = await api<{ originals: Record<string, string>; engines?: Record<string, Engine>; variants?: Record<string, Partial<Record<Engine, string>>> }>('/dealer/media/studio-background/originals', { body: { images } });
     images.forEach((u) => asked.current.add(u));
     originals.current = { ...r.originals, ...originals.current };
+    engineOf.current = { ...r.engines, ...engineOf.current };
+    for (const [original, v] of Object.entries(r.variants || {})) {
+      const known = variants.current[original] || {};
+      variants.current[original] = { ...(v.photoroom ? { photoroom: { url: v.photoroom } } : {}), ...(v.custom ? { custom: { url: v.custom } } : {}), ...known };
+    }
     redraw((n) => n + 1);
   }, []);
   const urls = o.photos.map((p) => p.url).filter(Boolean).join('\n');
@@ -97,23 +133,72 @@ export function useStudioBackground(o: {
     if (on && urls) void lookUp(urls.split('\n')).catch(() => {}); // asked again before a batch starts
   }, [on, urls, lookUp]);
 
+  const kind = (p: FormPhoto) => (p.url && kindOf.get(p.url)) || localKind.current.get(p.key);
+  const unchecked = on ? o.photos.filter((p) => (p.url || p.data) && !kind(p)) : [];
+  const uncheckedKeys = unchecked.map((p) => p.key).join('\n');
+  /** photos that wait for the check, a few per request */
+  const check = async () => {
+    setChecking(true);
+    try {
+      const tried = new Set<string>();
+      let error = '';
+      for (;;) {
+        // read again every time: photos may be added meanwhile
+        const group = now.current.photos.filter((p) => (p.url || p.data) && !kind(p) && !tried.has(p.key)).slice(0, CHECK_SIZE);
+        if (!group.length) break;
+        group.forEach((p) => tried.add(p.key));
+        const r = await api<{ photos: { key: string; type: Kind }[]; error: string }>('/dealer/media/classify-photos', {
+          body: { photos: group.map((p) => (p.url ? { key: p.key, image: p.url } : { key: p.key, data: p.data })) },
+        });
+        for (const x of r.photos) {
+          const p = group.find((g) => g.key === x.key);
+          if (p?.url) kindOf.set(p.url, x.type);
+          localKind.current.set(x.key, x.type);
+        }
+        redraw((n) => n + 1);
+        error ||= r.error;
+        if (r.error && !r.photos.length) break; // the AI does not answer: not once more for every photo
+      }
+      if (error) throw new Error(error);
+    } catch (e) {
+      setCheckError((e as Error).message.replace(/\.$/, ''));
+    } finally {
+      setChecking(false);
+    }
+  };
+  const checkRef = useRef(check);
+  checkRef.current = check;
+  useEffect(() => {
+    if (!uncheckedKeys || checking || checkError) return;
+    const t = setTimeout(() => void checkRef.current(), 300); // photos often come in together
+    return () => clearTimeout(t);
+  }, [uncheckedKeys, checking, checkError]);
+
   if (!on) return null;
 
   const busy = !!batch || working.length > 0;
-  const todo = (photos: FormPhoto[]) => photos.filter((p) => !p.url || (!originals.current[p.url] && !restored.current.has(p.url)));
+  const exterior = (p: FormPhoto) => kind(p) === 'exterior';
+  const todo = (photos: FormPhoto[]) => photos.filter((p) => exterior(p) && (!p.url || (!originals.current[p.url] && !restored.current.has(p.url))));
+  const originOf = (url: string) => originals.current[url] || alias.current[url] || url;
+  const exteriorCount = o.photos.filter(exterior).length;
   const left = todo(o.photos).length;
   const finishedPhotos = o.photos.filter((p) => originals.current[p.url]).length;
 
   /** one photo; null = it left the form before it was sent */
-  const make = async (key: string): Promise<Answer | null> => {
+  const make = async (key: string, engine: Engine): Promise<Answer | null> => {
     setWorking((x) => [...x, key]);
     try {
       const p = now.current.photos.find((x) => x.key === key);
       if (!p) return null;
       const from = p.url || (await now.current.upload?.(key));
       if (!from) return null;
-      const r = await api<Answer>('/dealer/media/studio-background', { body: { image: from, mode } });
-      if (!r.ok || !r.applied) return r;
+      const r = await api<Answer>(ENGINES[engine].path, { body: { image: from, mode } });
+      if (!r.ok) return r;
+      if (r.original !== from && !originals.current[from]) alias.current[from] = r.original;
+      variants.current[r.original] = { ...variants.current[r.original], [engine]: { url: r.url, preview: !r.applied } };
+      engineOf.current[r.url] = engine;
+      kindOf.set(r.original, 'exterior').set(r.url, 'exterior');
+      if (!r.applied) return r;
       originals.current = { ...originals.current, [r.url]: r.original };
       asked.current.add(r.url);
       if (!now.current.swap(from, r.url)) return { ...r, applied: false, note: 'The photo was changed or removed meanwhile, so the new picture was not used' };
@@ -125,12 +210,15 @@ export function useStudioBackground(o: {
     }
   };
 
-  const one = async (key: string) => {
+  const one = async (key: string, engine: Engine) => {
     if (running.current || o.disabled) return;
     running.current = true;
     try {
-      const r = await make(key);
-      if (r?.ok) setResult({ pictures: [r], summary: '', single: true });
+      const r = await make(key, engine);
+      if (r?.ok) {
+        setCompare(r.original);
+        if (!r.applied && !variants.current[r.original][engine]?.preview) toast.error(`${r.note}.`);
+      }
       else if (r) toast.error(`${r.reason}. The photo was not changed.`);
     } finally {
       running.current = false;
@@ -154,13 +242,13 @@ export function useStudioBackground(o: {
       const list = todo(photos);
       setBatch((b) => b && { ...b, total: list.length });
       if (!list.length) {
-        toast.ok('Every photo has a studio background already.');
+        toast.ok('Every exterior photo has a studio background already.');
         return;
       }
       await runPool(list, CONCURRENCY, async (p) => {
         if (stop.current) return;
         sent++;
-        const r = await make(p.key);
+        const r = await make(p.key, 'photoroom');
         if (r?.ok) {
           pictures.push(r);
           inARow = 0;
@@ -177,7 +265,7 @@ export function useStudioBackground(o: {
         failed ? `${count(failed)} could not be done: ${reason}.` : '',
         skipped ? `${gaveUp ? 'Stopped' : 'Cancelled'}: ${count(skipped)} not sent to Photoroom.` : '',
       ].filter(Boolean).join(' ');
-      if (pictures.length) setResult({ pictures, summary, single: false });
+      if (pictures.length) setResult({ pictures, summary });
       else if (failed) toast.error(`${summary} No photo was changed.`);
       else if (skipped) toast.ok('Cancelled. No photo was changed.');
     } catch (e) {
@@ -197,6 +285,7 @@ export function useStudioBackground(o: {
     }
     restored.current.add(original);
     asked.current.add(original);
+    kindOf.set(original, 'exterior');
     setResult((r) => {
       const pictures = r?.pictures.filter((p) => p.url !== from) || [];
       return r && pictures.length ? { ...r, pictures } : null;
@@ -204,79 +293,124 @@ export function useStudioBackground(o: {
     toast.ok('The original photo is back. Save the vehicle to keep it.');
   };
 
+  /** the photo in the form that comes from this original */
+  const inForm = (original: string) => o.photos.find((p) => p.url && originOf(p.url) === original);
+  /** Compare window: another version of the photo goes in the form (nothing is made again) */
+  const choose = (original: string, to: string) => {
+    const p = inForm(original);
+    if (!p || running.current || p.url === to) return;
+    if (to === original) {
+      if (originals.current[p.url]) restore(p.url);
+      return;
+    }
+    originals.current = { ...originals.current, [to]: original };
+    asked.current.add(to);
+    kindOf.set(to, 'exterior');
+    if (now.current.swap(p.url, to)) toast.ok('Photo changed. Save the vehicle to keep it.');
+  };
+
   const hint = batch
     ? batch.stopping
       ? 'The photos already sent are being finished.'
       : 'Each photo can take up to 20 seconds. Keep this page open.'
     : working.length
-      ? 'Photoroom is working on the photo. This can take up to 20 seconds.'
-      : [
-          finishedPhotos ? `${count(finishedPhotos)} done.` : '',
-          left ? 'Use ✨ on a photo to change only that one.' : 'Use ✨ on a photo to do it again.',
-        ].filter(Boolean).join(' ');
+      ? 'The new background is being made. This can take up to 30 seconds.'
+      : checkError
+        ? `The photos could not be checked: ${checkError}.`
+        : checking || unchecked.length
+          ? 'Checking which photos show the outside of the vehicle…'
+          : [
+              `${exteriorCount} of ${count(o.photos.length)} ${exteriorCount === 1 ? 'is' : 'are'} exterior.`,
+              finishedPhotos ? `${finishedPhotos} done.` : '',
+            ].filter(Boolean).join(' ');
 
   const applied = !!result?.pictures.some((p) => p.applied);
   const first = result?.pictures[0];
+  const shown = compare ? inForm(compare) : undefined;
+  const made = variants.current[compare] || {};
   const href = (u: string) => new URL(mediaUrl(u), window.location.href).href;
 
   return {
     busy,
     rotated: (from, to) => {
+      const k = kindOf.get(from);
+      if (k) kindOf.set(to, k);
+      if (engineOf.current[from]) engineOf.current[to] = engineOf.current[from];
       const original = originals.current[from];
       if (original) originals.current = { ...originals.current, [to]: original };
       if (restored.current.has(from)) restored.current.add(to);
       asked.current.add(to);
     },
     dialog: (
-      <Modal
-        open={!!result}
-        onClose={() => setResult(null)}
-        size="lg"
-        title={!result ? '' : applied ? (result.single ? 'The photo has a new background' : `${count(result.pictures.filter((p) => p.applied).length)} with a new background`) : 'Preview: the vehicle keeps its photos'}
-        footer={
-          <>
-            {result?.single && first?.applied && (
-              <Button type="button" variant="secondary" onClick={() => restore(first.url)}>Use the original</Button>
-            )}
-            <Button type="button" className="!text-white" onClick={() => setResult(null)}>Done</Button>
-          </>
-        }
-      >
-        {result && first && (
-          <div className="space-y-3">
-            {result.summary && <p className="rounded-lg bg-amber-50 p-3 font-medium text-amber-900">{result.summary}</p>}
-            {!applied && first.note && <p className="rounded-lg bg-amber-50 p-3 font-medium text-amber-900">{first.note}.</p>}
-            {applied && (
-              <p className="rounded-lg bg-blue-50 p-3 font-medium text-blue-900">
-                {result.single ? 'Save the vehicle to keep this photo.' : 'Check the interior and close-up photos, and put the original back where the new one looks wrong. Then save the vehicle.'}
-              </p>
-            )}
-            {result.single ? (
-              <>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={mediaUrl(first.url)} alt="With the new background" className="w-full rounded-lg bg-slate-100" />
-                <details>
-                  <summary className="cursor-pointer text-xs font-semibold text-slate-600">Show the original photo</summary>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={mediaUrl(first.original)} alt="Original" className="mt-2 w-full rounded-lg bg-slate-100" />
-                </details>
-                <div className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2">
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs" title={href(first.url)}>{href(first.url)}</span>
-                  <button
-                    type="button"
-                    title="Copy the address"
-                    aria-label="Copy the address"
-                    className="rounded p-1 text-slate-500 hover:bg-slate-100"
-                    onClick={() => navigator.clipboard.writeText(href(first.url)).then(() => toast.ok('Copied'), () => toast.error('Could not copy the address.'))}
-                  >
-                    <Copy className="h-4 w-4" />
-                  </button>
-                  <a href={href(first.url)} target="_blank" rel="noopener noreferrer" title="Open the photo" aria-label="Open the photo" className="rounded p-1 text-slate-500 hover:bg-slate-100">
-                    <ExternalLink className="h-4 w-4" />
-                  </a>
-                </div>
-              </>
-            ) : (
+      <>
+        <Modal
+          open={!!compare}
+          onClose={() => setCompare('')}
+          size="xl"
+          title="Compare the backgrounds"
+          footer={<Button type="button" className="!text-white" onClick={() => setCompare('')}>Done</Button>}
+        >
+          {compare && (
+            <div className="space-y-3">
+              <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))' }}>
+                {([['original', 'Original', { url: compare }], ['photoroom', ENGINES.photoroom.label, made.photoroom], ['custom', ENGINES.custom.label, made.custom]] as [string, string, Variants[Engine]][]).map(([id, label, v]) => {
+                  const used = !!shown && (originals.current[shown.url] ? engineOf.current[shown.url] === id : id === 'original');
+                  return (
+                    <div key={id} className={cx('space-y-2 rounded-lg border p-2', used ? 'border-violet-600 ring-1 ring-violet-600' : 'border-slate-200')} data-variant={id}>
+                      <div className="flex items-center gap-1 text-xs font-semibold text-slate-700">
+                        <span className="min-w-0 flex-1 truncate">{label}</span>
+                        {v && (
+                          <>
+                            <button
+                              type="button"
+                              title="Copy the address"
+                              aria-label={`Copy the address: ${label}`}
+                              className="rounded p-1 text-slate-500 hover:bg-slate-100"
+                              onClick={() => navigator.clipboard.writeText(href(v.url)).then(() => toast.ok('Copied'), () => toast.error('Could not copy the address.'))}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                            <a href={href(v.url)} target="_blank" rel="noopener noreferrer" title="Open the photo in full size" aria-label={`Open in full size: ${label}`} className="rounded p-1 text-slate-500 hover:bg-slate-100">
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </a>
+                          </>
+                        )}
+                      </div>
+                      {v ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={mediaUrl(v.url)} alt={label} className="aspect-[4/3] w-full rounded bg-slate-100 object-contain" />
+                      ) : (
+                        <div className="flex aspect-[4/3] items-center justify-center rounded bg-slate-100 text-xs text-slate-500">Not made yet</div>
+                      )}
+                      {used ? (
+                        <p className="py-1.5 text-center text-xs font-semibold text-violet-700">In use</p>
+                      ) : v?.preview ? (
+                        <p className="py-1.5 text-center text-xs text-amber-800">Preview only (test key, watermark)</p>
+                      ) : v ? (
+                        <Button type="button" size="sm" variant="secondary" className="w-full" disabled={busy || o.disabled || !shown} onClick={() => choose(compare, v.url)}>Use this</Button>
+                      ) : (
+                        <Button type="button" size="sm" variant="secondary" className="w-full" loading={busy} disabled={busy || o.disabled || !shown || !exterior(shown)} onClick={() => shown && void one(shown.key, id as Engine)}>Make it</Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-slate-600">{shown ? 'The photo marked "In use" is in the form. Save the vehicle to keep it.' : 'This photo is not in the form anymore.'}</p>
+            </div>
+          )}
+        </Modal>
+        <Modal
+          open={!!result}
+          onClose={() => setResult(null)}
+          size="lg"
+          title={!result ? '' : applied ? `${count(result.pictures.filter((p) => p.applied).length)} with a new background` : 'Preview: the vehicle keeps its photos'}
+          footer={<Button type="button" className="!text-white" onClick={() => setResult(null)}>Done</Button>}
+        >
+          {result && first && (
+            <div className="space-y-3">
+              {result.summary && <p className="rounded-lg bg-amber-50 p-3 font-medium text-amber-900">{result.summary}</p>}
+              {!applied && first.note && <p className="rounded-lg bg-amber-50 p-3 font-medium text-amber-900">{first.note}.</p>}
+              {applied && <p className="rounded-lg bg-blue-50 p-3 font-medium text-blue-900">Put the original back where the new picture looks wrong. Then save the vehicle.</p>}
               <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                 {result.pictures.map((p) => (
                   <li key={p.url} className="space-y-1 text-xs">
@@ -292,16 +426,16 @@ export function useStudioBackground(o: {
                   </li>
                 ))}
               </ul>
-            )}
-          </div>
-        )}
-      </Modal>
+            </div>
+          )}
+        </Modal>
+      </>
     ),
     bar: !o.photos.length ? null : (
       <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2">
         <Button type="button" size="sm" className="!text-white" onClick={() => void all()} disabled={busy || !left || o.disabled} loading={!!batch}>
           {!batch && <Sparkles className="h-4 w-4" />}{' '}
-          {batch ? (batch.stopping ? 'Stopping…' : `Processing ${Math.min(batch.finished + 1, batch.total)} of ${batch.total}…`) : left ? `Studio Background (${count(left)})` : 'Studio Background: all done'}
+          {batch ? (batch.stopping ? 'Stopping…' : `Processing ${Math.min(batch.finished + 1, batch.total)} of ${batch.total}…`) : left ? `Studio Background (${count(left)})` : exteriorCount ? 'Studio Background: all done' : 'Studio Background'}
         </Button>
         {batch && (
           <Button
@@ -334,35 +468,68 @@ export function useStudioBackground(o: {
           ))}
         </div>
         <span role="status" className="text-xs text-slate-600">{hint}</span>
+        {checkError && !busy && (
+          <button type="button" onClick={() => setCheckError('')} className="text-xs font-semibold !text-violet-700 underline">Check again</button>
+        )}
+        {exteriorCount > 0 && !batch && (
+          <span className="flex items-center gap-3 text-xs text-slate-600">
+            <span className="inline-flex items-center gap-1"><Sparkles className="h-3.5 w-3.5 text-violet-700" /> Photoroom</span>
+            <span className="inline-flex items-center gap-1"><Aperture className="h-3.5 w-3.5 text-emerald-700" /> Our Studio</span>
+          </span>
+        )}
       </div>
     ),
-    photoButtons: (key) => {
-      const url = o.photos.find((p) => p.key === key)?.url || '';
+    isExterior: (key) => o.photos.some((p) => p.key === key && exterior(p)),
+    photoButtons: (key, inRow) => {
+      const p = o.photos.find((x) => x.key === key);
+      if (!p) return null;
+      const finished = !!originals.current[p.url];
+      const isExterior = exterior(p);
       const spinning = working.includes(key);
+      const off = busy || o.disabled;
+      const round = 'flex h-7 w-7 items-center justify-center rounded-full shadow transition';
+      const small = 'h-3.5 w-3.5';
+      const has = p.url && Object.keys(variants.current[originOf(p.url)] || {}).length > 0;
       return (
         <>
-          {originals.current[url] && (
-            <button
-              type="button"
-              onClick={() => restore(url)}
-              disabled={busy || o.disabled}
-              title="Use the original photo"
-              aria-label="Use the original photo"
-              className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 !text-violet-700 shadow transition hover:bg-violet-50 disabled:opacity-60"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-            </button>
+          {/* a finished photo that is not an exterior one (made before the check) can still go back to its original */}
+          {(isExterior ? has : finished) && (
+            <span className={inRow ? 'contents' : 'absolute bottom-full right-0 mb-1'}>
+              {isExterior ? (
+                <button type="button" onClick={() => setCompare(originOf(p.url))} title="Compare: Original, Photoroom, Our Studio" aria-label="Compare the backgrounds" className={cx(round, 'bg-white/95 !text-slate-700 hover:bg-slate-100')}>
+                  <Columns2 className={small} />
+                </button>
+              ) : (
+                <button type="button" onClick={() => restore(p.url)} disabled={off} title="Use the original photo" aria-label="Use the original photo" className={cx(round, 'bg-white/95 !text-violet-700 hover:bg-violet-50 disabled:opacity-60')}>
+                  <Undo2 className={small} />
+                </button>
+              )}
+            </span>
           )}
-          <button
-            type="button"
-            onClick={() => void one(key)}
-            disabled={busy || o.disabled}
-            title={`Studio Background on this photo: ${mode === 'studio' ? 'showroom' : 'white'}`}
-            aria-label="Studio Background on this photo"
-            className={cx('flex h-7 w-7 items-center justify-center rounded-full bg-violet-700 !text-white shadow transition hover:bg-violet-800', busy && !spinning && 'opacity-60')}
-          >
-            {spinning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-          </button>
+          {isExterior && (
+            <>
+              <button
+                type="button"
+                onClick={() => void one(key, 'photoroom')}
+                disabled={off}
+                title={`Photoroom: ${mode === 'studio' ? 'showroom' : 'white'} background on this photo`}
+                aria-label="Studio Background on this photo"
+                className={cx(round, 'bg-violet-700 !text-white hover:bg-violet-800', busy && !spinning && 'opacity-60')}
+              >
+                {spinning ? <Loader2 className={cx(small, 'animate-spin')} /> : <Sparkles className={small} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => void one(key, 'custom')}
+                disabled={off}
+                title={`Our Studio: ${mode === 'studio' ? 'showroom' : 'white'} background on this photo`}
+                aria-label="Our Studio on this photo"
+                className={cx(round, 'bg-emerald-700 !text-white hover:bg-emerald-800', busy && !spinning && 'opacity-60')}
+              >
+                {spinning ? <Loader2 className={cx(small, 'animate-spin')} /> : <Aperture className={small} />}
+              </button>
+            </>
+          )}
         </>
       );
     },

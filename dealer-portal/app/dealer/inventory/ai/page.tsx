@@ -1673,7 +1673,7 @@ export default function AiAddVehiclePage() {
 
   // "Studio Background" on the photos (one dealership only, null for everyone else). A photo that is only in the browser
   // is uploaded for it; the new address is saved with the vehicle.
-  const studioPhotos = () => photosRef.current.map((p) => ({ key: String(p.id), url: uploadedRef.current.get(p.id) || '' }));
+  const studioPhotos = () => photosRef.current.map((p) => ({ key: String(p.id), url: uploadedRef.current.get(p.id) || '', data: p.data }));
   const background = useStudioBackground({
     photos: studioPhotos(),
     disabled: !!saving,

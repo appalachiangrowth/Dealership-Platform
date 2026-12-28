@@ -1,0 +1,157 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { createHash } from 'crypto';
+import { mkdir, readFile, writeFile } from 'fs/promises';
+import { join } from 'path';
+import { aiAllowed, aiConfig, claudeCall, claudeText, extractJson, oaiCall } from '../ai/ai.provider.js';
+import { VehiclePhotoEnhancerService } from './photo-enhancer.service.js';
+import type { VehicleBox } from './own-studio.service.js';
+
+/**
+ * EXTERIOR OR NOT: the AI already set up for this server (ai.provider.ts, Gemini by default) looks at small copies of
+ * the photos. Several photos go in one request, and the answer is kept per photo (by its bytes, in memory and in
+ * storage/ai-cache/photos, which is git-ignored), so no photo is paid for twice. Anything the AI is not sure of counts as
+ * non_exterior.
+ */
+export type PhotoKind = { type: 'exterior' | 'non_exterior'; view: string; box: VehicleBox | null };
+
+const VERSION = 'v1'; // change it with the prompt: old answers are not used anymore
+const DIR = join(process.cwd(), 'storage', 'ai-cache', 'photos');
+const PER_REQUEST = 8;
+const PARALLEL = 3;
+const MAX_PER_HOUR = 200; // requests per dealership
+const MEM_MAX = 3000;
+
+const VIEWS = ['exterior', 'interior', 'dashboard', 'seats', 'steering_wheel', 'odometer', 'engine', 'trunk', 'wheel', 'door_panel', 'sticker', 'detail', 'other'];
+const PROMPT = `You sort the photos of a used-car listing. For EACH numbered photo decide what it mainly shows.
+
+"exterior": the vehicle seen from OUTSIDE, with its body as the subject: front, rear, side or 3/4 view, all of it or at least about half of it in the picture. An open door, hood or tailgate does not matter as long as the whole vehicle is the subject.
+Every other photo is NOT exterior:
+"interior", "dashboard", "seats", "steering_wheel", "odometer" (gauges, screen, radio), "engine" (engine bay under an open hood, also when some fender is visible), "trunk" (open trunk, cargo area or truck bed), "wheel" (close-up of a wheel or tire), "door_panel", "sticker" (VIN plate, window sticker, papers), "detail" (close-up of a badge, light, scratch or other part), "other" (no vehicle, a logo, a screenshot).
+If you are not sure that it is an exterior photo, do not call it exterior.
+
+For exterior photos also give "box": [ymin, xmin, ymax, xmax] around the ONE vehicle that is for sale (the main one, not cars parked behind it), tight, with mirrors, wheels and antenna inside, in 0-1000 of the picture's height and width.
+
+Reply with ONLY this JSON: {"photos":[{"n":1,"view":"exterior","box":[120,80,910,960]},{"n":2,"view":"dashboard"}]}`;
+
+@Injectable()
+export class PhotoClassifierService {
+  private readonly log = new Logger('PhotoClassifier');
+  private readonly mem = new Map<string, PhotoKind>();
+
+  constructor(private readonly enhancer: VehiclePhotoEnhancerService) {}
+
+  /** one answer per photo, in the same order; null = could not be checked (reason in error). Never throws. */
+  async classify(tenantId: string, photos: (Buffer | null)[]): Promise<{ kinds: (PhotoKind | null)[]; error: string }> {
+    const kinds: (PhotoKind | null)[] = photos.map(() => null);
+    let error = '';
+    const ask: { i: number; key: string; photo: Buffer }[] = [];
+    for (let i = 0; i < photos.length; i++) {
+      const photo = photos[i];
+      if (!photo) {
+        error ||= 'a photo could not be read';
+        continue;
+      }
+      const key = createHash('sha256').update(VERSION).update(photo).digest('hex');
+      kinds[i] = await this.known(key);
+      if (!kinds[i]) ask.push({ i, key, photo });
+    }
+    const groups: (typeof ask)[] = [];
+    for (let k = 0; k < ask.length; k += PER_REQUEST) groups.push(ask.slice(k, k + PER_REQUEST));
+    let next = 0;
+    const worker = async () => {
+      while (next < groups.length) {
+        const g = groups[next++];
+        try {
+          const got = await this.request(tenantId, g.map((x) => x.photo));
+          for (let k = 0; k < g.length; k++) {
+            const kind = got[k];
+            if (!kind) error ||= 'the AI left out a photo';
+            else {
+              kinds[g[k].i] = kind;
+              await this.remember(g[k].key, kind);
+            }
+          }
+        } catch (e) {
+          error ||= (e as Error).message;
+          this.log.warn(`${tenantId}: ${g.length} photos not checked: ${(e as Error).message}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PARALLEL, groups.length) }, worker));
+    return { kinds, error: kinds.every(Boolean) ? '' : error };
+  }
+
+  private async request(tenantId: string, photos: Buffer[]): Promise<(PhotoKind | null)[]> {
+    const c = aiConfig();
+    if (!c.key) throw new Error(`AI is not set up yet: add ${c.keyEnv} to the backend .env file`);
+    if (!aiAllowed(`${tenantId}|photo-kinds`, MAX_PER_HOUR)) throw new Error('The hourly limit of photo checks has been reached. Try again later');
+    const sharp = await this.enhancer.loadSharp();
+    if (!sharp) throw new Error('the "sharp" package is not installed on the server');
+    const small = await Promise.all(photos.map(async (p) => (await sharp(p, { failOn: 'none' }).rotate().resize(640, 640, { fit: 'inside', withoutEnlargement: true }).removeAlpha().jpeg({ quality: 78 }).toBuffer()).toString('base64')));
+    const maxTokens = 200 + 70 * photos.length;
+    let text: string;
+    if (c.oai) {
+      const parts = small.flatMap((data, i) => [
+        { type: 'text', text: `Photo ${i + 1}` },
+        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data}` } },
+      ]) as unknown[];
+      parts.push({ type: 'text', text: PROMPT });
+      text = (await oaiCall([{ role: 'user', content: parts }], maxTokens, true, { deterministic: true, tag: `photo-kinds (${photos.length} photos)` })).text;
+    } else {
+      const parts = small.flatMap((data, i) => [
+        { type: 'text', text: `Photo ${i + 1}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
+      ]) as unknown[];
+      parts.push({ type: 'text', text: PROMPT });
+      text = claudeText(await claudeCall({ max_tokens: maxTokens, messages: [{ role: 'user', content: parts }] }));
+    }
+    return readAnswer(extractJson(text), photos.length);
+  }
+
+  private async known(key: string): Promise<PhotoKind | null> {
+    const hit = this.mem.get(key);
+    if (hit) return hit;
+    try {
+      const k = JSON.parse(await readFile(join(DIR, `${key}.json`), 'utf8')) as PhotoKind;
+      this.keep(key, k);
+      return k;
+    } catch {
+      return null;
+    }
+  }
+
+  private keep(key: string, k: PhotoKind) {
+    this.mem.set(key, k);
+    while (this.mem.size > MEM_MAX) this.mem.delete(this.mem.keys().next().value as string);
+  }
+
+  private async remember(key: string, k: PhotoKind) {
+    this.keep(key, k);
+    try {
+      await mkdir(DIR, { recursive: true });
+      await writeFile(join(DIR, `${key}.json`), JSON.stringify(k), 'utf8');
+    } catch {
+      /* the copy in memory works until the next restart */
+    }
+  }
+}
+
+/** the AI's JSON → one entry per photo; a view it made up counts as non_exterior, a photo it left out is null */
+export function readAnswer(raw: unknown, count: number): (PhotoKind | null)[] {
+  const out: (PhotoKind | null)[] = Array.from({ length: count }, () => null);
+  const list = (raw as { photos?: unknown })?.photos;
+  for (const x of Array.isArray(list) ? (list as { n?: unknown; view?: unknown; box?: unknown }[]) : []) {
+    const n = Math.trunc(Number(x?.n));
+    if (!(n >= 1 && n <= count)) continue;
+    const v = String(x.view ?? '').trim().toLowerCase();
+    const view = VIEWS.includes(v) ? v : 'other';
+    out[n - 1] = { type: view === 'exterior' ? 'exterior' : 'non_exterior', view, box: view === 'exterior' ? readBox(x.box) : null };
+  }
+  return out;
+}
+
+function readBox(b: unknown): VehicleBox | null {
+  if (!Array.isArray(b) || b.length !== 4) return null;
+  const [y0, x0, y1, x1] = b.map((v) => Math.max(0, Math.min(1, Number(v) / 1000)));
+  return [y0, x0, y1, x1].every(Number.isFinite) && x1 - x0 > 0.15 && y1 - y0 > 0.1 ? { x0, y0, x1, y1 } : null;
+}

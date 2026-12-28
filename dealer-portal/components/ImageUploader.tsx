@@ -313,7 +313,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
               actions={(u) => (
                 <>
                   {/* the Photo Studio buttons fill the row: these go above it */}
-                  {background && <span className={studioReady ? 'absolute bottom-full right-8 mb-1 flex gap-1' : 'contents'}>{background.photoButtons(u)}</span>}
+                  {background && <span className={studioReady ? 'absolute bottom-full right-8 mb-1 flex gap-1' : 'contents'}>{background.photoButtons(u, !!studioReady)}</span>}
                   <button
                     type="button"
                     onClick={() => void rotateOne(u)}
@@ -324,7 +324,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
                   >
                     <RotateCw className={cx('h-3.5 w-3.5', rotatingUrl === u && 'animate-spin')} />
                   </button>
-                  {studioReady && (
+                  {studioReady && (!background || background.isExterior(u)) && (
                     <>
                       <button
                         type="button"

@@ -195,10 +195,15 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
 
   /* ---------------- queue: one photo at a time (the model already uses several CPU threads) ---------------- */
 
-  private schedule(job: () => Promise<CutoutResult>, high: boolean, maxWaitMs: number): Promise<CutoutResult> {
-    return new Promise<CutoutResult>((resolve) => {
+  /** other work with the model (own-studio.service.ts): same queue, same time limits, never two photos at once */
+  exclusive<T>(job: () => Promise<T>): Promise<T | { ok: false; reason: string }> {
+    return this.schedule(job, true, 90_000);
+  }
+
+  private schedule<T>(job: () => Promise<T>, high: boolean, maxWaitMs: number): Promise<T | { ok: false; reason: string }> {
+    return new Promise<T | { ok: false; reason: string }>((resolve) => {
       let settled = false;
-      const finish = (r: CutoutResult) => {
+      const finish = (r: T | { ok: false; reason: string }) => {
         if (!settled) {
           settled = true;
           resolve(r);
@@ -253,7 +258,7 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
 
   /* ---------------- loading ---------------- */
 
-  protected async loadSharp(): Promise<SharpFn | null> {
+  async loadSharp(): Promise<SharpFn | null> {
     if (this.sharp) return this.sharp;
     try {
       const m = (await import(SHARP)) as { default?: SharpFn };
@@ -307,7 +312,7 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
   /* ---------------- 1. cut-out ---------------- */
 
   /** the model's foreground mask (0…255, W × H) for the processed photo — replaceable in tests */
-  protected async predictMask(rgb: Buffer, W: number, H: number): Promise<Buffer | null> {
+  async predictMask(rgb: Buffer, W: number, H: number): Promise<Buffer | null> {
     const sharp = this.sharp!;
     const small = await sharp(rgb, { raw: { width: W, height: H, channels: 3 } })
       .resize(SIZE, SIZE, { fit: 'fill', kernel: 'lanczos3' })
@@ -399,7 +404,7 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
   /* ---------------- 2. composite ---------------- */
 
   /** the scene at w × h as a PNG (cached; outdoor scenes with their depth-of-field blur) */
-  private async sceneRaw(p: StudioPreset, w: number, h: number): Promise<Buffer> {
+  async sceneRaw(p: StudioPreset, w: number, h: number): Promise<Buffer> {
     const k = `${p.id}:${w}x${h}`;
     const hit = this.bgCache.get(k);
     if (hit) return hit;

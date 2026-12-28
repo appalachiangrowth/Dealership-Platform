@@ -250,13 +250,13 @@ export function Drawer({ open, onClose, title, children, footer, wide }: { open:
   );
 }
 
-export function Modal({ open, onClose, title, children, footer, size = 'md' }: { open: boolean; onClose: () => void; title: React.ReactNode; children: React.ReactNode; footer?: React.ReactNode; size?: 'md' | 'lg' }) {
+export function Modal({ open, onClose, title, children, footer, size = 'md' }: { open: boolean; onClose: () => void; title: React.ReactNode; children: React.ReactNode; footer?: React.ReactNode; size?: 'md' | 'lg' | 'xl' }) {
   useEscape(open, onClose);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-slate-900/40" onClick={onClose} />
-      <div className={cx('relative flex max-h-[calc(100dvh-2rem)] w-full flex-col rounded-2xl bg-white shadow-2xl', size === 'lg' ? 'max-w-lg' : 'max-w-md')}>
+      <div className={cx('relative flex max-h-[calc(100dvh-2rem)] w-full flex-col rounded-2xl bg-white shadow-2xl', size === 'xl' ? 'max-w-5xl' : size === 'lg' ? 'max-w-lg' : 'max-w-md')}>
         <header className="flex shrink-0 items-center justify-between px-5 pt-4">
           <h2 className="text-base font-bold text-slate-900">{title}</h2>
           <button onClick={onClose} className="rounded-lg p-1 text-slate-500 hover:bg-slate-100" aria-label="Close">
