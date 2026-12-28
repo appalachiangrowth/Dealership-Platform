@@ -129,7 +129,8 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
       const r = await rotateImageSource(mediaUrl(u), 90);
       URL.revokeObjectURL(r.url);
       const nextUrl = await uploadPhoto(new File([r.blob], 'rotated.jpg', { type: 'image/jpeg' }), { optimize: false });
-      onChange(value.map((x) => (x === u ? nextUrl : x)));
+      background?.rotated(u, nextUrl);
+      onChange(valueRef.current.map((x) => (x === u ? nextUrl : x)));
     } catch (e) {
       toast.error((e as Error)?.message || 'Could not rotate photo.');
     } finally {
@@ -309,13 +310,14 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
           {/* shared PhotoGrid: same look and drag-and-drop as Add Vehicle (drag a photo anywhere; slot 1 = Cover Photo) */}
           <div className="mb-4">
             <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending}
-              actions={(u, i) => (
+              actions={(u) => (
                 <>
-                  {i === 0 && background?.coverButton}
+                  {/* the Photo Studio buttons fill the row: these go above it */}
+                  {background && <span className={studioReady ? 'absolute bottom-full right-8 mb-1 flex gap-1' : 'contents'}>{background.photoButtons(u)}</span>}
                   <button
                     type="button"
                     onClick={() => void rotateOne(u)}
-                    disabled={rotatingUrl === u}
+                    disabled={rotatingUrl === u || !!background?.busy}
                     className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-slate-700 shadow transition hover:bg-slate-100 disabled:opacity-50"
                     title="Rotate 90° clockwise"
                     aria-label="Rotate photo 90° clockwise"
@@ -409,7 +411,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
               if (enhance) setProgress({ done: 0, total: 1 });
               try {
                 const r = await photoFromLink(link, enhance, choice.id === 'custom' ? undefined : choice.id);
-                onChange([...value, r.url].slice(0, max));
+                onChange([...valueRef.current, r.url].slice(0, max));
                 setUrl('');
                 if (r.enhanced) toast.ok(`Photo put on ${bgName}`);
                 else if (enhance && r.note) toast.ok(`Photo saved as JPEG (kept as it is: ${r.note})`);

@@ -19,7 +19,7 @@ import { useRouter } from 'next/navigation';
 import { useTenant } from '@/components/DealerShell';
 import { useToast } from '@/components/toast';
 import { PHOTO_ACCEPT, uploadFiles, uploadPhoto } from '@/components/ImageUploader';
-import { useStudioBackground } from '@/components/StudioBackground';
+import { BUSY_MESSAGE, useStudioBackground, type StudioBackground } from '@/components/StudioBackground';
 import { UploadProgress } from '@/components/UploadProgress';
 import { UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { FbPostModal } from '@/components/fb/FbPostModal';
@@ -272,15 +272,15 @@ function Thumbs({
   pending,
   busy,
   onRotated,
-  coverButton,
+  background,
 }: {
   photos: Photo[];
   onChange: (p: Photo[]) => void;
   pending?: PendingPhoto[];
   busy?: (p: Photo) => boolean;
   onRotated?: (id: number) => void;
-  /** "Studio Background" on photo 1 (components/StudioBackground.tsx) */
-  coverButton?: React.ReactNode;
+  /** "Studio Background" buttons (components/StudioBackground.tsx) */
+  background?: StudioBackground | null;
 }) {
   const [rotatingId, setRotatingId] = useState<number | null>(null);
   const rotateOne = async (p: Photo) => {
@@ -310,13 +310,13 @@ function Thumbs({
         onChange(photos.filter((x) => x.id !== p.id));
       }}
       badge={(p) => (p.angle ? `${ANGLE_LABEL[p.angle] || p.angle}${p.quality && p.quality <= 2 ? ' · blurry?' : ''}` : null)}
-      actions={(p, i) => (
+      actions={(p) => (
         <>
-        {i === 0 && coverButton}
+        {background?.photoButtons(String(p.id))}
         <button
           type="button"
           onClick={() => void rotateOne(p)}
-          disabled={rotatingId === p.id}
+          disabled={rotatingId === p.id || !!background?.busy}
           title="Rotate 90° clockwise"
           aria-label="Rotate photo 90° clockwise"
           style={{
@@ -1671,43 +1671,55 @@ export default function AiAddVehiclePage() {
     return list.map((p) => uploadedRef.current.get(p.id)).filter((u): u is string => !!u);
   };
 
-  // "Studio Background" on the cover photo (one dealership only, null for everyone else). Before the first save the
-  // cover is uploaded for it and the new address is saved with the vehicle. On a saved draft the server swaps the photo
-  // itself; sentImages follows, so the next save keeps the server's copy (see save() below).
-  const coverUrl = photos[0] ? uploadedRef.current.get(photos[0].id) || '' : '';
-  const swapPhoto = (from: string, to: string) => {
-    const hit = photosRef.current.find((p) => uploadedRef.current.get(p.id) === from);
-    if (!hit) return false;
-    uploadedRef.current.set(hit.id, to);
-    setPhotos(photosRef.current.map((p) => (p.id === hit.id ? { ...p, url: mediaUrl(to) } : p)));
-    return true;
-  };
+  // "Studio Background" on the photos (one dealership only, null for everyone else). A photo that is only in the browser
+  // is uploaded for it; the new address is saved with the vehicle.
+  const studioPhotos = () => photosRef.current.map((p) => ({ key: String(p.id), url: uploadedRef.current.get(p.id) || '' }));
   const background = useStudioBackground({
-    vehicleId: savedDraft && sentImages.current.includes(coverUrl) ? savedDraft : undefined,
-    cover: coverUrl,
-    uploadCover: async () => {
-      const p = photosRef.current[0];
+    photos: studioPhotos(),
+    disabled: !!saving,
+    upload: async (key) => {
+      const p = photosRef.current.find((x) => String(x.id) === key);
       if (!p) return '';
-      const file = p.file instanceof File ? p.file : new File([p.file], 'photo-1.jpg', { type: 'image/jpeg' });
+      const file = p.file instanceof File ? p.file : new File([p.file], 'photo.jpg', { type: 'image/jpeg' });
       const url = await uploadPhoto(file, { optimize: false });
       // rotated or removed while it was uploading: not this photo anymore
-      if (photosRef.current.some((x) => x.id === p.id && x.file === p.file)) uploadedRef.current.set(p.id, url);
+      if (!photosRef.current.some((x) => x.id === p.id && x.file === p.file)) return '';
+      uploadedRef.current.set(p.id, url);
       return url;
     },
-    hasPhotos: photos.length > 0,
-    disabled: !!saving,
-    onApplied: (from, to, saved) => {
-      if (saved) sentImages.current = sentImages.current.map((u) => (u === from ? to : u));
-      return swapPhoto(from, to);
+    swap: (from, to) => {
+      const hit = photosRef.current.find((p) => uploadedRef.current.get(p.id) === from);
+      if (!hit) return false;
+      uploadedRef.current.set(hit.id, to);
+      setPhotos(photosRef.current.map((p) => (p.id === hit.id ? { ...p, url: mediaUrl(to) } : p)));
+      return true;
     },
-    onRestore: (from, to) => {
-      // not the server's copy anymore: the next save sends the original
-      sentImages.current = sentImages.current.map((u) => (u === from ? '' : u));
-      swapPhoto(from, to);
+    // a saved draft: the server may have made the studio cover itself after the save. Use it, never pay for it again
+    sync: async () => {
+      if (savedDraft) {
+        const server: string[] = (await api(`/dealer/vehicles/${savedDraft}`)).images || [];
+        if (server.length === sentImages.current.length) {
+          const copy = new Map(sentImages.current.map((u, k) => [u, server[k]] as [string, string]));
+          const changed = photosRef.current.filter((p) => {
+            const now = uploadedRef.current.get(p.id) || '';
+            const next = copy.get(now);
+            if (!next || next === now) return false;
+            uploadedRef.current.set(p.id, next);
+            return true;
+          });
+          sentImages.current = server;
+          if (changed.length) setPhotos(photosRef.current.map((p) => (changed.includes(p) ? { ...p, url: mediaUrl(uploadedRef.current.get(p.id) || '') } : p)));
+        }
+      }
+      return studioPhotos();
     },
   });
 
   const save = async (st: 'PUBLISHED' | 'DRAFT') => {
+    if (background?.busy) {
+      toast.error(BUSY_MESSAGE);
+      return;
+    }
     // nothing is required to save or publish (no CarGurus checks): the details marked "Needs you" and photos can be
     // added later. Only something to recognise the vehicle by is needed.
     if (!res.v.make && !res.v.model && !res.v.vin) {
@@ -2003,7 +2015,7 @@ export default function AiAddVehiclePage() {
                     </div>
                     {background?.bar}
                     <Thumbs
-                      coverButton={background?.coverButton}
+                      background={background}
                       photos={photos}
                       onChange={changePhotos}
                       pending={pendingPhotos}

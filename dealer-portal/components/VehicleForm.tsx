@@ -17,7 +17,7 @@ import { PriceInput, rawPrice } from './PriceInput';
 import { useToast } from './toast';
 import { useTenant } from './DealerShell';
 import { ImageUploader } from './ImageUploader';
-import { useStudioBackground } from './StudioBackground';
+import { BUSY_MESSAGE, useStudioBackground } from './StudioBackground';
 import { Spin360Uploader } from './Spin360Uploader';
 import { ChoiceSelect } from './ChoiceSelect';
 import { Button, Modal, cx } from './ui';
@@ -315,27 +315,17 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     setV((x) => ({ ...x, [k]: val }));
   };
 
-  // "Studio Background" on the cover photo (one dealership only, null for everyone else). A photo the server has on this
-  // vehicle is swapped there too; one added just now is swapped in the form and saved with it
-  const [savedPhotos, setSavedPhotos] = useState<string[]>(initial.id ? initial.images || [] : []);
-  const swapPhoto = (from: string, to: string) => setV((x) => ({ ...x, images: x.images.map((u) => (u === from ? to : u)) }));
+  // "Studio Background" on the photos (one dealership only, null for everyone else): swapped in the form, saved with it
   const photosNow = useRef<string[]>([]);
   photosNow.current = v.images || [];
   const background = useStudioBackground({
-    vehicleId: savedPhotos.includes(v.images?.[0]) ? initial.id : undefined,
-    cover: v.images?.[0],
-    hasPhotos: (v.images || []).length > 0,
+    photos: (v.images || []).map((u) => ({ key: u, url: u })),
     disabled: !!saving,
-    onApplied: (from, to, saved) => {
+    swap: (from, to) => {
       if (!photosNow.current.includes(from)) return false;
-      if (saved) setSavedPhotos((s) => [...s, to]);
-      else setDirty(true);
-      swapPhoto(from, to);
-      return true;
-    },
-    onRestore: (from, to) => {
       setDirty(true);
-      swapPhoto(from, to);
+      setV((x) => ({ ...x, images: x.images.map((u) => (u === from ? to : u)) }));
+      return true;
     },
   });
 
@@ -471,6 +461,10 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
   }
 
   async function save(status: string, msg: string) {
+    if (background?.busy) {
+      toast.error(BUSY_MESSAGE);
+      return;
+    }
     // only something to recognise the vehicle by; photos and every other detail can be added later
     // (CarGurus never blocks a save: with CarGurus on in Business details every vehicle is sent as it is)
     if (!String(v.make || '').trim() && !String(v.model || '').trim() && !String(v.vin || '').trim()) {

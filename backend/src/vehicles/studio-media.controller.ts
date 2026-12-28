@@ -3,7 +3,7 @@ import { StudioCoverService } from './studio-cover.service.js';
 import { CurrentUser, Perms, TenantId } from '../common/decorators.js';
 import type { AuthUser } from '../common/auth.types.js';
 
-/** Photoroom studio background for an uploaded photo that is not on a saved vehicle yet. 403 for other dealerships. */
+/** Photoroom studio background for the photos of the vehicle form (saved or not). 403 for other dealerships. */
 @Controller('dealer/media')
 @Perms('inventory')
 export class StudioMediaController {
@@ -13,5 +13,11 @@ export class StudioMediaController {
   @Post('studio-background')
   studioBackground(@TenantId() t: string, @Body() body: { image?: unknown; mode?: unknown }, @CurrentUser() u: AuthUser) {
     return this.studio.photo(t, body, u);
+  }
+
+  /** POST /dealer/media/studio-background/originals { images } → { originals: { finished picture: original photo } } */
+  @Post('studio-background/originals')
+  originals(@TenantId() t: string, @Body() body: { images?: unknown }) {
+    return this.studio.originals(t, body?.images);
   }
 }

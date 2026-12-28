@@ -5,7 +5,7 @@ import { MediaService } from '../media/media.service.js';
 import { PhotoroomService, type PhotoroomMode } from '../media/photoroom.service.js';
 import type { AuthUser } from '../common/auth.types.js';
 
-export type StudioCoverResult = { ok: true; url: string; original: string; applied: boolean; note?: string } | { ok: false; reason: string };
+export type StudioCoverResult = { ok: true; url: string; original: string; applied: boolean; note?: string } | { ok: false; reason: string; fatal?: boolean };
 
 /** a finished picture is saved as "photoroom:<address of the photo it was made from>": the link back to the original */
 const MARK = 'photoroom:';
@@ -73,18 +73,19 @@ export class StudioCoverService {
   }
 
   /**
-   * An uploaded photo that is not on a saved vehicle yet (Add Vehicle): nothing is swapped here, the page puts the new
-   * address in its form. applied = the picture may be used (false with a test key: preview only).
+   * Any photo in the form of a vehicle (cover, interior, details), saved or not: nothing is swapped here, the page puts
+   * the new address in its form. applied = the picture may be used (false with a test key: preview only).
    */
   async photo(tenantId: string, b: { image?: unknown; mode?: unknown }, user: AuthUser): Promise<StudioCoverResult> {
     if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
     checkMode(b?.mode);
-    const own = `/uploads/${tenantId}/`;
-    const image = String(b?.image || '');
-    const at = image.indexOf(own);
-    if (at < 0) throw new BadRequestException('Upload the photo first');
-    if (!this.photoroom.enabled(tenantId)) return { ok: false, reason: 'The studio background is not switched on for this dealership' };
-    const [{ original }] = await this.trace(tenantId, [image.slice(at).split(/[?#]/)[0]]);
+    const image = address(tenantId, b?.image);
+    // imported vehicles have photos that are web links
+    if (!image.startsWith(`/uploads/${tenantId}/`) && !/^https?:\/\//i.test(image)) throw new BadRequestException('Upload the photo first');
+    if (!this.photoroom.enabled(tenantId)) return { ok: false, reason: 'The studio background is not switched on for this dealership', fatal: true };
+    const [{ original }] = await this.trace(tenantId, [image]);
+    // the link back to the original has to fit in the media record
+    if ((MARK + original).length > 200) return { ok: false, reason: 'The web link of this photo is too long. Upload the photo itself' };
     const key = `${tenantId}|${original}`;
     if (this.busy.has(key)) return { ok: false, reason: 'This photo is being worked on. Try again in a moment' };
     this.busy.add(key);
@@ -99,8 +100,17 @@ export class StudioCoverService {
     }
   }
 
+  /** Which of these photos are finished pictures already, and the photo each one was made from: { finished: original } */
+  async originals(tenantId: string, images: unknown): Promise<{ originals: Record<string, string> }> {
+    if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
+    if (!Array.isArray(images)) throw new BadRequestException('images must be a list');
+    const list = images.slice(0, 200).filter((u): u is string => typeof u === 'string' && !!u);
+    const photos = await this.trace(tenantId, list.map((u) => address(tenantId, u)));
+    return { originals: Object.fromEntries(photos.flatMap((p, i) => (p.original === p.clean ? [] : [[list[i], p.original]]))) };
+  }
+
   /** Photoroom's picture of one of the dealer's photos, saved as a new photo that remembers its original */
-  private async make(tenantId: string, original: string, mode: PhotoroomMode | undefined, user: AuthUser): Promise<{ ok: true; url: string } | { ok: false; reason: string }> {
+  private async make(tenantId: string, original: string, mode: PhotoroomMode | undefined, user: AuthUser): Promise<{ ok: true; url: string } | { ok: false; reason: string; fatal?: boolean }> {
     const file = await this.media.readSource(tenantId, original);
     const r = await this.photoroom.replaceBackground(tenantId, file, mode);
     if (!r.ok) return r;
@@ -137,6 +147,13 @@ export class StudioCoverService {
     return false;
   }
 }
+
+/** "https://…/uploads/<dealership>/x.jpeg?w=600" → "/uploads/<dealership>/x.jpeg"; everything else as it is */
+const address = (tenantId: string, image: unknown): string => {
+  const s = String(image || '').trim();
+  const at = s.indexOf(`/uploads/${tenantId}/`);
+  return at < 0 ? s : s.slice(at).split(/[?#]/)[0];
+};
 
 const checkMode = (mode: unknown) => {
   if (mode !== undefined && mode !== 'studio' && mode !== 'plain') throw new BadRequestException('mode must be "studio" or "plain"');

@@ -22,7 +22,7 @@ const MAX_INPUT_BYTES = 30 * 1024 * 1024;
 const STUDIO_PROMPT = 'clean modern automotive dealership showroom studio, neutral light grey floor, soft overhead studio lighting, realistic reflections';
 
 export type PhotoroomMode = 'studio' | 'plain';
-export type PhotoroomResult = { ok: true; buffer: Buffer; ext: 'jpeg'; mime: 'image/jpeg'; width?: number; height?: number } | { ok: false; reason: string };
+export type PhotoroomResult = { ok: true; buffer: Buffer; ext: 'jpeg'; mime: 'image/jpeg'; width?: number; height?: number } | { ok: false; reason: string; /** key, plan, credits or rate limit: the next photo would fail too */ fatal?: boolean };
 
 const apiKey = () => (process.env.PHOTOROOM_API_KEY || '').trim();
 
@@ -60,7 +60,7 @@ export class PhotoroomService {
       if (!res.ok) {
         const detail = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300);
         this.log.warn(`${tenantId}: ${mode} answered ${res.status}: ${detail}`);
-        return { ok: false, reason: res.status === 402 ? 'The Photoroom account has no credits left, or its plan does not include this' : `Photoroom answered with an error (${res.status})` };
+        return { ok: false, reason: res.status === 402 ? 'The Photoroom account has no credits left, or its plan does not include this' : `Photoroom answered with an error (${res.status})`, fatal: [401, 402, 403, 429].includes(res.status) };
       }
       const buffer = Buffer.from(await res.arrayBuffer());
       const kind = sniffImage(buffer);
