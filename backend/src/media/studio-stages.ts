@@ -38,6 +38,8 @@ export type Stage = {
   lights: boolean;
   /** the vehicle in the shiny floor in front of the stage */
   floor: number;
+  /** a plain part of the stage's top: the floor of close-up photos (open doors) */
+  close: { x: number; y: number; w: number; h: number };
 };
 
 const round = (x: number, cx: number, a: number, b: number) => b * Math.sqrt(Math.max(0, 1 - ((x - cx) / a) ** 2));
@@ -71,6 +73,7 @@ export const STAGES: Record<StageId, Stage> = {
     reflection: 0.4,
     lights: false,
     floor: 0.36,
+    close: { x: 330, y: 690, w: 800, h: 110 },
   },
   stage: {
     file: 'blue-stage.jpg',
@@ -93,6 +96,7 @@ export const STAGES: Record<StageId, Stage> = {
     reflection: 0.38,
     lights: true,
     floor: 0.1,
+    close: { x: 260, y: 568, w: 900, h: 125 },
   },
 };
 

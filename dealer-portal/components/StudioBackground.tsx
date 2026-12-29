@@ -7,7 +7,7 @@
  *  - Our Studio (green):    POST /dealer/media/custom-studio-background; the dealer picks one of its backgrounds (BACKDROPS)
  * A picture takes the place of the photo in the form and is saved with the vehicle. The Compare window switches a photo
  * between Original, Photoroom and Our Studio.
- * Only EXTERIOR photos have these buttons: POST /dealer/media/classify-photos looks at each photo once. A photo that was
+ * Only EXTERIOR photos (and open doors photographed from outside) have these buttons: POST /dealer/media/classify-photos looks at each photo once. A photo that was
  * not checked (yet) has none.
  * Blue Motors only. For every other dealership useStudioBackground() returns null and the photo grids stay as they are
  * (the backend refuses them too).
@@ -41,7 +41,8 @@ type Picture = Extract<Answer, { ok: true }>;
 /** url: '' = the photo is only in the browser so far; data = a small base64 JPEG of it, for the exterior check */
 type FormPhoto = { key: string; url: string; data?: string };
 type Engine = 'photoroom' | 'custom';
-type Kind = 'exterior' | 'non_exterior';
+/** door = an open door photographed from outside: has the buttons like an exterior photo */
+type Kind = 'exterior' | 'door' | 'non_exterior';
 type Result = { pictures: Picture[]; summary: string };
 /** the pictures made from one photo; preview = only to look at (test key) */
 type Variants = Partial<Record<Engine, { url: string; preview?: boolean }>>;
@@ -73,7 +74,7 @@ export type StudioBackground = {
   bar: React.ReactNode;
   /** on every exterior photo. inRow = they have a row of their own */
   photoButtons: (key: string, inRow?: boolean) => React.ReactNode;
-  /** checked, and it shows the outside of the vehicle */
+  /** checked, and it shows the outside of the vehicle (not an open door) */
   isExterior: (key: string) => boolean;
   /** the result (rendered once per page) */
   dialog: React.ReactNode;
@@ -184,13 +185,14 @@ export function useStudioBackground(o: {
         const group = now.current.photos.filter((p) => (p.url || p.data) && !kind(p) && !tried.has(p.key)).slice(0, CHECK_SIZE);
         if (!group.length) break;
         group.forEach((p) => tried.add(p.key));
-        const r = await api<{ photos: { key: string; type: Kind }[]; error: string }>('/dealer/media/classify-photos', {
+        const r = await api<{ photos: { key: string; type: 'exterior' | 'non_exterior'; view?: string }[]; error: string }>('/dealer/media/classify-photos', {
           body: { photos: group.map((p) => (p.url ? { key: p.key, image: p.url } : { key: p.key, data: p.data })) },
         });
         for (const x of r.photos) {
           const p = group.find((g) => g.key === x.key);
-          if (p?.url) kindOf.set(p.url, x.type);
-          localKind.current.set(x.key, x.type);
+          const k: Kind = x.view === 'open_door' ? 'door' : x.type;
+          if (p?.url) kindOf.set(p.url, k);
+          localKind.current.set(x.key, k);
         }
         redraw((n) => n + 1);
         error ||= r.error;
@@ -214,7 +216,7 @@ export function useStudioBackground(o: {
   if (!on) return null;
 
   const busy = !!batch || working.length > 0;
-  const exterior = (p: FormPhoto) => kind(p) === 'exterior';
+  const exterior = (p: FormPhoto) => kind(p) === 'exterior' || kind(p) === 'door';
   const todo = (photos: FormPhoto[]) => photos.filter((p) => exterior(p) && (!p.url || (!originals.current[p.url] && !restored.current.has(p.url))));
   const originOf = (url: string) => originals.current[url] || alias.current[url] || url;
   const exteriorCount = o.photos.filter(exterior).length;
@@ -235,7 +237,8 @@ export function useStudioBackground(o: {
       variants.current[r.original] = { ...variants.current[r.original], [engine]: { url: r.url, preview: !r.applied } };
       if (engine === 'custom') looks.current[r.original] = { ...looks.current[r.original], [look]: r.url };
       engineOf.current[r.url] = engine;
-      kindOf.set(r.original, 'exterior').set(r.url, 'exterior');
+      const k = kind(p) || 'exterior';
+      kindOf.set(r.original, k).set(r.url, k);
       if (!r.applied) return r;
       originals.current = { ...originals.current, [r.url]: r.original };
       asked.current.add(r.url);
@@ -323,7 +326,7 @@ export function useStudioBackground(o: {
     }
     restored.current.add(original);
     asked.current.add(original);
-    kindOf.set(original, 'exterior');
+    kindOf.set(original, kindOf.get(from) || 'exterior');
     setResult((r) => {
       const pictures = r?.pictures.filter((p) => p.url !== from) || [];
       return r && pictures.length ? { ...r, pictures } : null;
@@ -343,7 +346,7 @@ export function useStudioBackground(o: {
     }
     originals.current = { ...originals.current, [to]: original };
     asked.current.add(to);
-    kindOf.set(to, 'exterior');
+    kindOf.set(to, kindOf.get(original) || 'exterior');
     if (now.current.swap(p.url, to)) toast.ok('Photo changed. Save the vehicle to keep it.');
   };
 
@@ -568,7 +571,7 @@ export function useStudioBackground(o: {
         )}
       </div>
     ),
-    isExterior: (key) => o.photos.some((p) => p.key === key && exterior(p)),
+    isExterior: (key) => o.photos.some((p) => p.key === key && kind(p) === 'exterior'),
     photoButtons: (key, inRow) => {
       const p = o.photos.find((x) => x.key === key);
       if (!p) return null;

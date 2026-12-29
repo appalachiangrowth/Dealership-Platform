@@ -22,6 +22,7 @@ import { STAGES, planStage, stageEdge, stageTop, tiltStage, type Stage, type Sta
  *     floor. A bumper corner hangs above the floor, so the shadow runs below it, not beside it.
  *  4. FRAMING: the vehicle fills the picture and is not made smaller than in the photo. A side that was cut off by the
  *     photo's edge stays at the picture's edge.
+ * An OPEN DOOR photographed from outside is different: see cutDoor.
  * Backgrounds: hall and stage = a picture with a stage the vehicle stands on (studio-stages.ts); plain = white studio.
  */
 export const OWN_STUDIO_MODES = ['hall', 'stage', 'plain'] as const;
@@ -30,6 +31,8 @@ export type OwnStudioResult = { ok: true; buffer: Buffer; ext: 'jpeg'; mime: 'im
 /** the vehicle's place in the photo, 0 … 1 */
 export type VehicleBox = { x0: number; y0: number; x1: number; y1: number };
 
+/** an open door: the photo (w × h) and what stays of it; the rest is ground */
+type Door = { rgb: Buffer; keep: Buffer; w: number; h: number };
 /** zoom = how much the photo was enlarged */
 type Cut = { zoom: number; rgba: Buffer; bw: number; bh: number; cutLeft: boolean; cutRight: boolean; cutBottom: boolean };
 type Sharp = NonNullable<Awaited<ReturnType<VehiclePhotoEnhancerService['loadSharp']>>>;
@@ -54,6 +57,7 @@ export class OwnStudioService {
   private readonly log = new Logger('OwnStudio');
   /** cut-outs, so the other background is quick */
   private readonly cache = new Map<string, Cut>();
+  private readonly doors = new Map<string, Door>();
 
   constructor(
     private readonly enhancer: VehiclePhotoEnhancerService,
@@ -62,12 +66,24 @@ export class OwnStudioService {
   ) {}
 
   /** Never throws: { ok: false, reason } and the photo stays as it is. */
-  async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'hall', box?: VehicleBox | null): Promise<OwnStudioResult> {
+  async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'hall', box?: VehicleBox | null, openDoor = false): Promise<OwnStudioResult> {
     const t0 = Date.now();
     try {
       const st = await this.enhancer.status();
       if (!st.available) return { ok: false, reason: `Our Studio is not ready on this server: ${st.reason}` };
       const key = createHash('sha1').update(photo).update(JSON.stringify(box || '')).digest('hex');
+      if (openDoor) {
+        let door = this.doors.get(key);
+        if (!door) {
+          const r = await this.enhancer.exclusive(() => this.cutDoor(photo), TIMEOUT_MS);
+          if (!r.ok) return r;
+          door = r.door;
+          this.doors.set(key, door);
+          while (this.doors.size > CACHE / 3) this.doors.delete(this.doors.keys().next().value as string);
+        }
+        const out = await this.composeDoor(door, mode);
+        return { ok: true, ext: 'jpeg', mime: 'image/jpeg', ms: Date.now() - t0, ...out };
+      }
       let cut = this.cache.get(key);
       if (!cut) {
         const r = await this.enhancer.exclusive(() => this.cutOut(photo, box || null), TIMEOUT_MS);
@@ -204,6 +220,74 @@ export class OwnStudioService {
     } finally {
       await cutter.close();
     }
+  }
+
+  /**
+   * An open door photographed from outside: there is no whole vehicle to put on a stage. The photo stays as it is, framing
+   * too; only the ground is cut out. The edge comes from the fine cut-out, WHAT is ground from the finder.
+   */
+  private async cutDoor(photo: Buffer): Promise<{ ok: true; door: Door } | { ok: false; reason: string }> {
+    const sharp = (await this.enhancer.loadSharp()) as Sharp;
+    const { data: rgb, info } = await sharp(photo, { failOn: 'none' }).rotate().resize(OUT_MAX, OUT_MAX, { fit: 'inside', withoutEnlargement: true }).removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
+    const { width: w, height: h, channels } = info;
+    if (channels !== 3) return { ok: false, reason: 'unsupported color format' };
+    if (Math.min(w, h) < 200) return { ok: false, reason: 'the photo is too small' };
+    const cutter = await this.fine.open();
+    if (!cutter) return { ok: false, reason: 'The server has not enough free memory for a door photo now. Try again later' };
+    let car: Buffer;
+    try {
+      car = await cutter.mask(rgb, w, h);
+    } finally {
+      await cutter.close();
+    }
+    const ground = await this.finder.ground(rgb, w, h, car);
+    if (!ground) return { ok: false, reason: 'the ground around the door was not found in the photo' };
+    const n = w * h;
+    const r = Math.max(4, Math.round(w * 0.012));
+    const near = dilate(ground, w, h, r);
+    // up to r beyond the finder's ground the fine cut-out decides; small specks in the ground belong to it
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = near[i] && car[i] < 128 ? 1 : 0;
+    const deep = distInside(ground, w, h);
+    for (let i = 0; i < n; i++) if (deep[i] > r * 2 && car[i] < 200) out[i] = 1;
+    const ps = pieces(out, w, h);
+    const all = ps.list.reduce((s, p) => s + p.area, 0);
+    if (all < n * 0.04) return { ok: false, reason: 'too little ground is visible around the door' };
+    const large = new Set(ps.list.filter((p) => p.area > n * 0.002).map((p) => p.id));
+    let floor: Uint8Array = Uint8Array.from(ps.label, (v) => (v >= 0 && large.has(v) ? 1 : 0));
+    floor = fillHoles(floor, w, h, n * 0.004);
+    const hard = Buffer.from(floor.map((v) => (v ? 0 : 255)));
+    const smooth = await sharp(hard, { raw: { width: w, height: h, channels: 1 } }).blur(Math.max(0.8, w * 0.0009)).toColourspace('b-w').raw().toBuffer();
+    // the ~1 px next to the ground still has its colour: the edge moves a little inwards
+    const keep = Buffer.from(smooth.map((v) => Math.max(0, Math.min(255, Math.round((v - 110) * 1.9)))));
+    return { ok: true, door: { rgb: await edgeColour(sharp, rgb, keep, w, h), keep, w, h } };
+  }
+
+  /** new floor in the place of the ground: the top of the stage (or the white studio's floor), seen from close by */
+  private async composeDoor(d: Door, mode: OwnStudioMode): Promise<{ buffer: Buffer; width: number; height: number }> {
+    const sharp = (await this.enhancer.loadSharp()) as Sharp;
+    const { w, h, keep } = d;
+    const s = mode === 'plain' ? null : STAGES[mode];
+    const floor = s
+      ? await sharp(await readFile(join(STAGE_FILES, s.file))).extract({ left: s.close.x, top: s.close.y, width: s.close.w, height: s.close.h }).resize(w, h, { fit: 'fill', kernel: 'cubic' }).blur(w * 0.014).removeAlpha().toColourspace('srgb').raw().toBuffer()
+      : Buffer.alloc(w * h * 3, 236);
+    const colour = s ? s.shadow.colour : [20, 22, 26];
+    // the vehicle's shadow on it: soft and wide, dark right below the sill and the door
+    const soft = (px: number) => sharp(keep, { raw: { width: w, height: h, channels: 1 } }).blur(px).toColourspace('b-w').raw().toBuffer();
+    const [wide, tight] = [await soft(w * 0.035), await soft(w * 0.008)];
+    const down = Math.round(h * 0.012);
+    const out = Buffer.alloc(w * h * 3);
+    for (let i = 0; i < w * h; i++) {
+      const up = i - down * w < 0 ? i : i - down * w;
+      const dark = 1 - (1 - 0.6 * (wide[up] / 255)) * (1 - 0.55 * (tight[up] / 255));
+      const a = keep[i] / 255;
+      for (let c = 0; c < 3; c++) {
+        const f = floor[i * 3 + c] + (colour[c] - floor[i * 3 + c]) * dark;
+        out[i * 3 + c] = Math.round(f + (d.rgb[i * 3 + c] - f) * a);
+      }
+    }
+    const buffer = await sharp(out, { raw: { width: w, height: h, channels: 3 } }).jpeg({ quality: 93, mozjpeg: true, chromaSubsampling: '4:4:4' }).toBuffer();
+    return { buffer, width: w, height: h };
   }
 
   /** the vehicle on a stage. The background keeps its own shape (not 4:3) */

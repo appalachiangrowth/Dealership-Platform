@@ -10,26 +10,27 @@ import type { VehicleBox } from './own-studio.service.js';
  * EXTERIOR OR NOT: the AI already set up for this server (ai.provider.ts, Gemini by default) looks at small copies of
  * the photos. Several photos go in one request, and the answer is kept per photo (by its bytes, in memory and in
  * storage/ai-cache/photos, which is git-ignored), so no photo is paid for twice. Anything the AI is not sure of counts as
- * non_exterior.
+ * non_exterior. An open door photographed from outside, with the ground around it, counts as exterior (view open_door).
  */
 export type PhotoKind = { type: 'exterior' | 'non_exterior'; view: string; box: VehicleBox | null };
 
-const VERSION = 'v1'; // change it with the prompt: old answers are not used anymore
+const VERSION = 'v2'; // change it with the prompt: old answers are not used anymore
 const DIR = join(process.cwd(), 'storage', 'ai-cache', 'photos');
 const PER_REQUEST = 8;
 const PARALLEL = 3;
 const MAX_PER_HOUR = 200; // requests per dealership
 const MEM_MAX = 3000;
 
-const VIEWS = ['exterior', 'interior', 'dashboard', 'seats', 'steering_wheel', 'odometer', 'engine', 'trunk', 'wheel', 'door_panel', 'sticker', 'detail', 'other'];
+const VIEWS = ['exterior', 'open_door', 'interior', 'dashboard', 'seats', 'steering_wheel', 'odometer', 'engine', 'trunk', 'wheel', 'door_panel', 'sticker', 'detail', 'other'];
 const PROMPT = `You sort the photos of a used-car listing. For EACH numbered photo decide what it mainly shows.
 
 "exterior": the vehicle seen from OUTSIDE, with its body as the subject: front, rear, side or 3/4 view, all of it or at least about half of it in the picture. An open door, hood or tailgate does not matter as long as the whole vehicle is the subject.
-Every other photo is NOT exterior:
-"interior", "dashboard", "seats", "steering_wheel", "odometer" (gauges, screen, radio), "engine" (engine bay under an open hood, also when some fender is visible), "trunk" (open trunk, cargo area or truck bed), "wheel" (close-up of a wheel or tire), "door_panel", "sticker" (VIN plate, window sticker, papers), "detail" (close-up of a badge, light, scratch or other part), "other" (no vehicle, a logo, a screenshot).
-If you are not sure that it is an exterior photo, do not call it exterior.
+"open_door": an OPEN DOOR of the vehicle photographed from outside: the inner side of the door is a main subject, and the ground or parking lot OUTSIDE the vehicle is clearly visible beside or below it (at least about a tenth of the picture). Parts of the cabin seen through the door opening do not matter.
+Every other photo is neither of the two:
+"interior", "dashboard", "seats" (also when they are photographed through an open door: the seat is the subject and hardly any ground outside is visible), "steering_wheel", "odometer" (gauges, screen, radio), "engine" (engine bay under an open hood, also when some fender is visible), "trunk" (open trunk, cargo area or truck bed), "wheel" (close-up of a wheel or tire), "door_panel" (close-up of a door's inner side without the ground outside), "sticker" (VIN plate, window sticker, papers), "detail" (close-up of a badge, light, scratch or other part), "other" (no vehicle, a logo, a screenshot).
+If you are not sure that it is an exterior or open_door photo, do not call it that.
 
-For exterior photos also give "box": [ymin, xmin, ymax, xmax] around the ONE vehicle that is for sale (the main one, not cars parked behind it), tight, with mirrors, wheels and antenna inside, in 0-1000 of the picture's height and width.
+For "exterior" photos (not for open_door) also give "box": [ymin, xmin, ymax, xmax] around the ONE vehicle that is for sale (the main one, not cars parked behind it), tight, with mirrors, wheels and antenna inside, in 0-1000 of the picture's height and width.
 
 Reply with ONLY this JSON: {"photos":[{"n":1,"view":"exterior","box":[120,80,910,960]},{"n":2,"view":"dashboard"}]}`;
 
@@ -145,7 +146,7 @@ export function readAnswer(raw: unknown, count: number): (PhotoKind | null)[] {
     if (!(n >= 1 && n <= count)) continue;
     const v = String(x.view ?? '').trim().toLowerCase();
     const view = VIEWS.includes(v) ? v : 'other';
-    out[n - 1] = { type: view === 'exterior' ? 'exterior' : 'non_exterior', view, box: view === 'exterior' ? readBox(x.box) : null };
+    out[n - 1] = { type: view === 'exterior' || view === 'open_door' ? 'exterior' : 'non_exterior', view, box: view === 'exterior' ? readBox(x.box) : null };
   }
   return out;
 }
