@@ -106,9 +106,11 @@ export async function uploadStudioPhoto(file: File, choice?: StudioChoice): Prom
 /**
  * Ordered photo list for a vehicle or post. First photo = cover.
  * studio: show the "Auto White Studio Background" switch (vehicle photos) — on by default, remembered in this browser.
- * background: the "Studio Background" buttons of StudioBackground.tsx (one dealership only; null = nothing is shown).
+ * background: the "Studio Background" buttons of StudioBackground.tsx (some dealerships; null = nothing is shown). They
+ * take the place of the old Photo Studio: its buttons and the "Studio background on upload" switch are off then.
  */
-export function ImageUploader({ value, onChange, max = 60, studio = false, background }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean; background?: StudioBackground | null }) {
+export function ImageUploader({ value, onChange, max = 60, studio: studioProp = false, background }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean; background?: StudioBackground | null }) {
+  const studio = studioProp && !background;
   const ref = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [url, setUrl] = useState('');
@@ -312,8 +314,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
             <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending}
               actions={(u) => (
                 <>
-                  {/* the Photo Studio buttons fill the row: these go above it */}
-                  {background && <span className={studioReady ? 'absolute bottom-full right-8 mb-1 flex gap-1' : 'contents'}>{background.photoButtons(u, !!studioReady)}</span>}
+                  {background?.photoButtons(u)}
                   <button
                     type="button"
                     onClick={() => void rotateOne(u)}
@@ -324,7 +325,7 @@ export function ImageUploader({ value, onChange, max = 60, studio = false, backg
                   >
                     <RotateCw className={cx('h-3.5 w-3.5', rotatingUrl === u && 'animate-spin')} />
                   </button>
-                  {studioReady && (!background || background.isExterior(u)) && (
+                  {studioReady && (
                     <>
                       <button
                         type="button"

@@ -1,16 +1,18 @@
 'use client';
 
 /**
- * "Studio Background" for the photos of a vehicle, on Add Vehicle and Edit Vehicle. Two makers, to compare them:
- *  - Photoroom (purple ✨):  POST /dealer/media/studio-background; also the button above the photos (every exterior photo
- *    that has none yet, a few at a time, with progress and Cancel). With a test key nothing is replaced, only shown.
+ * "Studio Background" for the photos of a vehicle, on Add Vehicle and Edit Vehicle. Two makers:
+ *  - Photoroom (purple ✨):  POST /dealer/media/studio-background. Blue Motors only. With a test key nothing is replaced,
+ *    only shown.
  *  - Our Studio (green):    POST /dealer/media/custom-studio-background; the dealer picks one of its backgrounds (BACKDROPS)
  * A picture takes the place of the photo in the form and is saved with the vehicle. The Compare window switches a photo
  * between Original, Photoroom and Our Studio.
  * Only EXTERIOR photos (and open doors photographed from outside) have these buttons: POST /dealer/media/classify-photos looks at each photo once. A photo that was
  * not checked (yet) has none.
- * Blue Motors only. For every other dealership useStudioBackground() returns null and the photo grids stay as they are
- * (the backend refuses them too).
+ * The button above the photos makes every exterior photo that has none yet, with progress and Cancel: with Photoroom where
+ * the dealership has it, else with Our Studio.
+ * Only for the dealerships in STUDIO_TENANTS: they do not have the old Photo Studio (ImageUploader.tsx). For every other
+ * dealership useStudioBackground() returns null and the photo grids stay as they are (the backend refuses them too).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Aperture, Columns2, Copy, ExternalLink, Loader2, Sparkles, Undo2 } from 'lucide-react';
@@ -22,9 +24,10 @@ import { Button, Modal, cx } from './ui';
 import whiteHall from './studio/white-hall.jpg';
 import blueStage from './studio/blue-stage.jpg';
 
-const STUDIO_BACKGROUND_TENANT = 'blue-motors';
-/** photos at Photoroom at the same time */
-const CONCURRENCY = 2;
+const STUDIO_TENANTS: readonly string[] = ['blue-motors', 'happymotors1'];
+const PHOTOROOM_TENANT = 'blue-motors';
+/** photos made at the same time (Our Studio makes one after the other on the server) */
+const CONCURRENCY: Record<Engine, number> = { photoroom: 2, custom: 1 };
 /** the batch stops by itself after this many failures in a row */
 const MAX_FAILS = 3;
 /** photos per exterior check */
@@ -41,8 +44,7 @@ type Picture = Extract<Answer, { ok: true }>;
 /** url: '' = the photo is only in the browser so far; data = a small base64 JPEG of it, for the exterior check */
 type FormPhoto = { key: string; url: string; data?: string };
 type Engine = 'photoroom' | 'custom';
-/** door = an open door photographed from outside: has the buttons like an exterior photo */
-type Kind = 'exterior' | 'door' | 'non_exterior';
+type Kind = 'exterior' | 'non_exterior';
 type Result = { pictures: Picture[]; summary: string };
 /** the pictures made from one photo; preview = only to look at (test key) */
 type Variants = Partial<Record<Engine, { url: string; preview?: boolean }>>;
@@ -72,10 +74,8 @@ export type StudioBackground = {
   busy: boolean;
   /** above the photos */
   bar: React.ReactNode;
-  /** on every exterior photo. inRow = they have a row of their own */
-  photoButtons: (key: string, inRow?: boolean) => React.ReactNode;
-  /** checked, and it shows the outside of the vehicle (not an open door) */
-  isExterior: (key: string) => boolean;
+  /** on every exterior photo */
+  photoButtons: (key: string) => React.ReactNode;
   /** the result (rendered once per page) */
   dialog: React.ReactNode;
   /** a finished picture was rotated: it still counts as done, and still knows its original */
@@ -102,7 +102,10 @@ export function useStudioBackground(o: {
 }): StudioBackground | null {
   const { tenant } = useTenant();
   const toast = useToast();
-  const on = tenant?.id === STUDIO_BACKGROUND_TENANT;
+  const on = !!tenant && STUDIO_TENANTS.includes(tenant.id);
+  const photoroom = tenant?.id === PHOTOROOM_TENANT;
+  /** the maker of the button above the photos */
+  const batchEngine: Engine = photoroom ? 'photoroom' : 'custom';
   const [mode, setMode] = useState<Mode>('studio');
   const [backdrop, setBackdrop] = useState<Backdrop>('hall');
   // the last choice on this computer
@@ -122,7 +125,7 @@ export function useStudioBackground(o: {
       /* private window */
     }
   };
-  /** keys of the photos at Photoroom now */
+  /** keys of the photos being made now */
   const [working, setWorking] = useState<string[]>([]);
   const [batch, setBatch] = useState<Batch | null>(null);
   const [result, setResult] = useState<Result | null>(null);
@@ -185,14 +188,13 @@ export function useStudioBackground(o: {
         const group = now.current.photos.filter((p) => (p.url || p.data) && !kind(p) && !tried.has(p.key)).slice(0, CHECK_SIZE);
         if (!group.length) break;
         group.forEach((p) => tried.add(p.key));
-        const r = await api<{ photos: { key: string; type: 'exterior' | 'non_exterior'; view?: string }[]; error: string }>('/dealer/media/classify-photos', {
+        const r = await api<{ photos: { key: string; type: Kind }[]; error: string }>('/dealer/media/classify-photos', {
           body: { photos: group.map((p) => (p.url ? { key: p.key, image: p.url } : { key: p.key, data: p.data })) },
         });
         for (const x of r.photos) {
           const p = group.find((g) => g.key === x.key);
-          const k: Kind = x.view === 'open_door' ? 'door' : x.type;
-          if (p?.url) kindOf.set(p.url, k);
-          localKind.current.set(x.key, k);
+          if (p?.url) kindOf.set(p.url, x.type);
+          localKind.current.set(x.key, x.type);
         }
         redraw((n) => n + 1);
         error ||= r.error;
@@ -216,7 +218,7 @@ export function useStudioBackground(o: {
   if (!on) return null;
 
   const busy = !!batch || working.length > 0;
-  const exterior = (p: FormPhoto) => kind(p) === 'exterior' || kind(p) === 'door';
+  const exterior = (p: FormPhoto) => kind(p) === 'exterior';
   const todo = (photos: FormPhoto[]) => photos.filter((p) => exterior(p) && (!p.url || (!originals.current[p.url] && !restored.current.has(p.url))));
   const originOf = (url: string) => originals.current[url] || alias.current[url] || url;
   const exteriorCount = o.photos.filter(exterior).length;
@@ -237,8 +239,7 @@ export function useStudioBackground(o: {
       variants.current[r.original] = { ...variants.current[r.original], [engine]: { url: r.url, preview: !r.applied } };
       if (engine === 'custom') looks.current[r.original] = { ...looks.current[r.original], [look]: r.url };
       engineOf.current[r.url] = engine;
-      const k = kind(p) || 'exterior';
-      kindOf.set(r.original, k).set(r.url, k);
+      kindOf.set(r.original, 'exterior').set(r.url, 'exterior');
       if (!r.applied) return r;
       originals.current = { ...originals.current, [r.url]: r.original };
       asked.current.add(r.url);
@@ -286,10 +287,10 @@ export function useStudioBackground(o: {
         toast.ok('Every exterior photo has a studio background already.');
         return;
       }
-      await runPool(list, CONCURRENCY, async (p) => {
+      await runPool(list, CONCURRENCY[batchEngine], async (p) => {
         if (stop.current) return;
         sent++;
-        const r = await make(p.key, 'photoroom');
+        const r = await make(p.key, batchEngine);
         if (r?.ok) {
           pictures.push(r);
           inARow = 0;
@@ -304,7 +305,7 @@ export function useStudioBackground(o: {
       const skipped = list.length - sent;
       const summary = [
         failed ? `${count(failed)} could not be done: ${reason}.` : '',
-        skipped ? `${gaveUp ? 'Stopped' : 'Cancelled'}: ${count(skipped)} not sent to Photoroom.` : '',
+        skipped ? `${gaveUp ? 'Stopped' : 'Cancelled'}: ${count(skipped)} left as ${skipped === 1 ? 'it was' : 'they were'}.` : '',
       ].filter(Boolean).join(' ');
       if (pictures.length) setResult({ pictures, summary });
       else if (failed) toast.error(`${summary} No photo was changed.`);
@@ -326,7 +327,7 @@ export function useStudioBackground(o: {
     }
     restored.current.add(original);
     asked.current.add(original);
-    kindOf.set(original, kindOf.get(from) || 'exterior');
+    kindOf.set(original, 'exterior');
     setResult((r) => {
       const pictures = r?.pictures.filter((p) => p.url !== from) || [];
       return r && pictures.length ? { ...r, pictures } : null;
@@ -346,7 +347,7 @@ export function useStudioBackground(o: {
     }
     originals.current = { ...originals.current, [to]: original };
     asked.current.add(to);
-    kindOf.set(to, kindOf.get(original) || 'exterior');
+    kindOf.set(to, 'exterior');
     if (now.current.swap(p.url, to)) toast.ok('Photo changed. Save the vehicle to keep it.');
   };
 
@@ -363,7 +364,7 @@ export function useStudioBackground(o: {
   const hint = batch
     ? batch.stopping
       ? 'The photos already sent are being finished.'
-      : 'Each photo can take up to 20 seconds. Keep this page open.'
+      : `Each photo can take up to ${photoroom ? '20 seconds' : 'a minute'}. Keep this page open.`
     : working.length
       ? 'The new background is being made. This can take up to a minute.'
       : checkError
@@ -404,7 +405,7 @@ export function useStudioBackground(o: {
           {compare && (
             <div className="space-y-3">
               <div style={{ display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))' }}>
-                {([['original', 'Original', { url: compare }], ['photoroom', ENGINES.photoroom.label, made.photoroom], ['custom', ENGINES.custom.label, made.custom]] as [string, string, Variants[Engine]][]).map(([id, label, v]) => {
+                {([['original', 'Original', { url: compare }], ...(photoroom ? [['photoroom', ENGINES.photoroom.label, made.photoroom]] : []), ['custom', ENGINES.custom.label, made.custom]] as [string, string, Variants[Engine]][]).map(([id, label, v]) => {
                   const used = !!shown && (originals.current[shown.url] ? engineOf.current[shown.url] === id : id === 'original');
                   return (
                     <div key={id} className={cx('space-y-2 rounded-lg border p-2', used ? 'border-violet-600 ring-1 ring-violet-600' : 'border-slate-200')} data-variant={id}>
@@ -526,25 +527,27 @@ export function useStudioBackground(o: {
             Cancel
           </Button>
         )}
-        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-          <Sparkles className="h-3.5 w-3.5 text-violet-700" /> Photoroom
-          <span role="radiogroup" aria-label="Photoroom background" className="inline-flex rounded-lg border border-violet-200 bg-white p-0.5">
-            {MODES.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                role="radio"
-                aria-checked={mode === m.id}
-                title={m.title}
-                disabled={busy}
-                onClick={() => setMode(m.id)}
-                className={cx('rounded-md px-2.5 py-1 text-xs font-semibold transition disabled:opacity-60', mode === m.id ? 'bg-violet-700 !text-white' : 'text-slate-600 hover:bg-violet-50')}
-              >
-                {m.label}
-              </button>
-            ))}
+        {photoroom && (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+            <Sparkles className="h-3.5 w-3.5 text-violet-700" /> Photoroom
+            <span role="radiogroup" aria-label="Photoroom background" className="inline-flex rounded-lg border border-violet-200 bg-white p-0.5">
+              {MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === m.id}
+                  title={m.title}
+                  disabled={busy}
+                  onClick={() => setMode(m.id)}
+                  className={cx('rounded-md px-2.5 py-1 text-xs font-semibold transition disabled:opacity-60', mode === m.id ? 'bg-violet-700 !text-white' : 'text-slate-600 hover:bg-violet-50')}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </span>
           </span>
-        </span>
+        )}
         <span className="inline-flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-700">
           <Aperture className="h-3.5 w-3.5 text-emerald-700" /> Our Studio
           <span role="radiogroup" aria-label="Our Studio background" className="inline-flex flex-wrap gap-1">
@@ -571,8 +574,7 @@ export function useStudioBackground(o: {
         )}
       </div>
     ),
-    isExterior: (key) => o.photos.some((p) => p.key === key && kind(p) === 'exterior'),
-    photoButtons: (key, inRow) => {
+    photoButtons: (key) => {
       const p = o.photos.find((x) => x.key === key);
       if (!p) return null;
       const finished = !!originals.current[p.url];
@@ -586,9 +588,9 @@ export function useStudioBackground(o: {
         <>
           {/* a finished photo that is not an exterior one (made before the check) can still go back to its original */}
           {(isExterior ? has : finished) && (
-            <span className={inRow ? 'contents' : 'absolute bottom-full right-0 mb-1'}>
+            <span className="absolute bottom-full right-0 mb-1">
               {isExterior ? (
-                <button type="button" onClick={() => setCompare(originOf(p.url))} title="Compare: Original, Photoroom, Our Studio" aria-label="Compare the backgrounds" className={cx(round, 'bg-white/95 !text-slate-700 hover:bg-slate-100')}>
+                <button type="button" onClick={() => setCompare(originOf(p.url))} title={photoroom ? 'Compare: Original, Photoroom, Our Studio' : 'Compare with the original, or try another background'} aria-label="Compare the backgrounds" className={cx(round, 'bg-white/95 !text-slate-700 hover:bg-slate-100')}>
                   <Columns2 className={small} />
                 </button>
               ) : (
@@ -600,16 +602,18 @@ export function useStudioBackground(o: {
           )}
           {isExterior && (
             <>
-              <button
-                type="button"
-                onClick={() => void one(key, 'photoroom')}
-                disabled={off}
-                title={`Photoroom: ${mode === 'studio' ? 'showroom' : 'white'} background on this photo`}
-                aria-label="Studio Background on this photo"
-                className={cx(round, 'bg-violet-700 !text-white hover:bg-violet-800', busy && !spinning && 'opacity-60')}
-              >
-                {spinning ? <Loader2 className={cx(small, 'animate-spin')} /> : <Sparkles className={small} />}
-              </button>
+              {photoroom && (
+                <button
+                  type="button"
+                  onClick={() => void one(key, 'photoroom')}
+                  disabled={off}
+                  title={`Photoroom: ${mode === 'studio' ? 'showroom' : 'white'} background on this photo`}
+                  aria-label="Studio Background on this photo"
+                  className={cx(round, 'bg-violet-700 !text-white hover:bg-violet-800', busy && !spinning && 'opacity-60')}
+                >
+                  {spinning ? <Loader2 className={cx(small, 'animate-spin')} /> : <Sparkles className={small} />}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void one(key, 'custom')}

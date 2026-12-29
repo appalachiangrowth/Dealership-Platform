@@ -37,6 +37,9 @@ type Door = { rgb: Buffer; keep: Buffer; w: number; h: number };
 type Cut = { zoom: number; rgba: Buffer; bw: number; bh: number; cutLeft: boolean; cutRight: boolean; cutBottom: boolean };
 type Sharp = NonNullable<Awaited<ReturnType<VehiclePhotoEnhancerService['loadSharp']>>>;
 
+/** exact tenant ids of the dealerships that have Our Studio. Photoroom has its own list (photoroom.service.ts) */
+const OWN_STUDIO_TENANTS: ReadonlySet<string> = new Set(['blue-motors', 'happymotors1']);
+
 const WORK_MAX = 2400;
 const WORK_MIN = 1400;
 const OUT_MIN = 1600;
@@ -64,6 +67,11 @@ export class OwnStudioService {
     private readonly finder: VehicleFinderService,
     private readonly fine: FineCutoutService,
   ) {}
+
+  /** one of the dealerships that have Our Studio */
+  allowed(tenantId: string): boolean {
+    return OWN_STUDIO_TENANTS.has(tenantId);
+  }
 
   /** Never throws: { ok: false, reason } and the photo stays as it is. */
   async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'hall', box?: VehicleBox | null, openDoor = false): Promise<OwnStudioResult> {

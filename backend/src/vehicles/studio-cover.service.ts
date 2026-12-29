@@ -116,7 +116,7 @@ export class StudioCoverService {
    * variants = the newest usable picture of each engine per original photo (to switch between them).
    */
   async originals(tenantId: string, images: unknown): Promise<{ originals: Record<string, string>; engines: Record<string, StudioEngine>; variants: Record<string, Variants> }> {
-    if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
+    if (!this.own.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
     if (!Array.isArray(images)) throw new BadRequestException('images must be a list');
     const list = images.slice(0, 200).filter((u): u is string => typeof u === 'string' && !!u);
     const photos = await this.trace(tenantId, list.map((u) => address(tenantId, u)));
@@ -155,7 +155,7 @@ export class StudioCoverService {
    * Photoroom. Nothing is swapped here; there is no test mode, so the picture may always be used.
    */
   async custom(tenantId: string, b: { image?: unknown; mode?: unknown }, user: AuthUser): Promise<StudioCoverResult> {
-    if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
+    if (!this.own.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
     const mode = ownMode(b?.mode);
     const image = address(tenantId, b?.image);
     if (!image.startsWith(`/uploads/${tenantId}/`) && !/^https?:\/\//i.test(image)) throw new BadRequestException('Upload the photo first');
@@ -184,7 +184,7 @@ export class StudioCoverService {
    * base64 JPEG) for one that is only in the browser. A finished picture is judged by its original.
    */
   async classify(tenantId: string, photos: unknown): Promise<{ photos: { key: string; type: 'exterior' | 'non_exterior'; view: string }[]; error: string }> {
-    if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The photo check is not available for this dealership');
+    if (!this.own.allowed(tenantId)) throw new ForbiddenException('The photo check is not available for this dealership');
     if (!Array.isArray(photos)) throw new BadRequestException('photos must be a list');
     const list = (photos as ({ key?: unknown; image?: unknown; data?: unknown } | null)[]).slice(0, 16).map((p) => ({ key: String(p?.key ?? ''), image: address(tenantId, p?.image), data: typeof p?.data === 'string' ? p.data : '' }));
     const from = await this.trace(tenantId, list.map((p) => p.image));
