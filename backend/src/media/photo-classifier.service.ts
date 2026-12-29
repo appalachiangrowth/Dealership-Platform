@@ -14,8 +14,10 @@ import type { VehicleBox } from './own-studio.service.js';
  */
 export type PhotoKind = { type: 'exterior' | 'non_exterior'; view: string; box: VehicleBox | null };
 
-const VERSION = 'v2'; // change it with the prompt: old answers are not used anymore
+const VERSION = 'v3'; // change it with the prompt: old answers are not used anymore
 const DIR = join(process.cwd(), 'storage', 'ai-cache', 'photos');
+/** an open door needs at least this much ground in the picture, in % (seats seen through a door opening have almost none) */
+const DOOR_GROUND = 10;
 const PER_REQUEST = 8;
 const PARALLEL = 3;
 const MAX_PER_HOUR = 200; // requests per dealership
@@ -25,14 +27,16 @@ const VIEWS = ['exterior', 'open_door', 'interior', 'dashboard', 'seats', 'steer
 const PROMPT = `You sort the photos of a used-car listing. For EACH numbered photo decide what it mainly shows.
 
 "exterior": the vehicle seen from OUTSIDE, with its body as the subject: front, rear, side or 3/4 view, all of it or at least about half of it in the picture. An open door, hood or tailgate does not matter as long as the whole vehicle is the subject.
-"open_door": an OPEN DOOR of the vehicle photographed from outside: the inner side of the door is a main subject, and the ground or parking lot OUTSIDE the vehicle is clearly visible beside or below it (at least about a tenth of the picture). Parts of the cabin seen through the door opening do not matter.
+"open_door": an OPEN DOOR of the vehicle photographed from outside: the opened door itself, with its inner side (armrest, handle, pocket), is the MAIN subject, it swings out over the ground, and a large area of the ground or parking lot OUTSIDE the vehicle is visible beside and below it. A part of a seat or the floor mat may be visible at the side.
+NOT open_door: a view through the door opening into the cabin, where a seat, the footwell or the dashboard fills most of the picture. That is "seats" or "interior", even when the door frame, the sill, the edge of a door or the inner side of the door on the OTHER side of the car is visible.
 Every other photo is neither of the two:
-"interior", "dashboard", "seats" (also when they are photographed through an open door: the seat is the subject and hardly any ground outside is visible), "steering_wheel", "odometer" (gauges, screen, radio), "engine" (engine bay under an open hood, also when some fender is visible), "trunk" (open trunk, cargo area or truck bed), "wheel" (close-up of a wheel or tire), "door_panel" (close-up of a door's inner side without the ground outside), "sticker" (VIN plate, window sticker, papers), "detail" (close-up of a badge, light, scratch or other part), "other" (no vehicle, a logo, a screenshot).
+"interior", "dashboard", "seats" (also when they are photographed through a door opening), "steering_wheel", "odometer" (gauges, screen, radio), "engine" (engine bay under an open hood, also when some fender is visible), "trunk" (open trunk, cargo area or truck bed), "wheel" (close-up of a wheel or tire), "door_panel" (close-up of a door's inner side without the ground outside), "sticker" (VIN plate, window sticker, papers), "detail" (close-up of a badge, light, scratch or other part), "other" (no vehicle, a logo, a screenshot).
 If you are not sure that it is an exterior or open_door photo, do not call it that.
 
 For "exterior" photos (not for open_door) also give "box": [ymin, xmin, ymax, xmax] around the ONE vehicle that is for sale (the main one, not cars parked behind it), tight, with mirrors, wheels and antenna inside, in 0-1000 of the picture's height and width.
+For "open_door" photos also give "ground": how much of the whole picture is ground or pavement outside the vehicle, in percent (0-100). Only count what you really see.
 
-Reply with ONLY this JSON: {"photos":[{"n":1,"view":"exterior","box":[120,80,910,960]},{"n":2,"view":"dashboard"}]}`;
+Reply with ONLY this JSON: {"photos":[{"n":1,"view":"exterior","box":[120,80,910,960]},{"n":2,"view":"dashboard"},{"n":3,"view":"open_door","ground":30}]}`;
 
 @Injectable()
 export class PhotoClassifierService {
@@ -141,11 +145,12 @@ export class PhotoClassifierService {
 export function readAnswer(raw: unknown, count: number): (PhotoKind | null)[] {
   const out: (PhotoKind | null)[] = Array.from({ length: count }, () => null);
   const list = (raw as { photos?: unknown })?.photos;
-  for (const x of Array.isArray(list) ? (list as { n?: unknown; view?: unknown; box?: unknown }[]) : []) {
+  for (const x of Array.isArray(list) ? (list as { n?: unknown; view?: unknown; box?: unknown; ground?: unknown }[]) : []) {
     const n = Math.trunc(Number(x?.n));
     if (!(n >= 1 && n <= count)) continue;
     const v = String(x.view ?? '').trim().toLowerCase();
-    const view = VIEWS.includes(v) ? v : 'other';
+    let view = VIEWS.includes(v) ? v : 'other';
+    if (view === 'open_door' && !(Number(x.ground) >= DOOR_GROUND)) view = 'interior';
     out[n - 1] = { type: view === 'exterior' || view === 'open_door' ? 'exterior' : 'non_exterior', view, box: view === 'exterior' ? readBox(x.box) : null };
   }
   return out;
