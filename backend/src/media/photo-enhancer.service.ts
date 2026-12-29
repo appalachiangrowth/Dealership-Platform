@@ -196,11 +196,11 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
   /* ---------------- queue: one photo at a time (the model already uses several CPU threads) ---------------- */
 
   /** other work with the model (own-studio.service.ts): same queue, same time limits, never two photos at once */
-  exclusive<T>(job: () => Promise<T>): Promise<T | { ok: false; reason: string }> {
-    return this.schedule(job, true, 90_000);
+  exclusive<T>(job: () => Promise<T>, timeoutMs = this.timeoutMs): Promise<T | { ok: false; reason: string }> {
+    return this.schedule(job, true, 90_000, timeoutMs);
   }
 
-  private schedule<T>(job: () => Promise<T>, high: boolean, maxWaitMs: number): Promise<T | { ok: false; reason: string }> {
+  private schedule<T>(job: () => Promise<T>, high: boolean, maxWaitMs: number, timeoutMs = this.timeoutMs): Promise<T | { ok: false; reason: string }> {
     return new Promise<T | { ok: false; reason: string }>((resolve) => {
       let settled = false;
       const finish = (r: T | { ok: false; reason: string }) => {
@@ -216,7 +216,7 @@ export class VehiclePhotoEnhancerService implements OnModuleDestroy {
           if (waitTimer) clearTimeout(waitTimer);
           if (settled) return; // gave up waiting
           // the photo keeps running when the time is up (the CPU cannot be interrupted), but the caller is answered
-          const timer = setTimeout(() => finish({ ok: false, reason: `took longer than ${Math.round(this.timeoutMs / 1000)} s` }), this.timeoutMs);
+          const timer = setTimeout(() => finish({ ok: false, reason: `took longer than ${Math.round(timeoutMs / 1000)} s` }), timeoutMs);
           try {
             finish(await job());
           } catch (e) {

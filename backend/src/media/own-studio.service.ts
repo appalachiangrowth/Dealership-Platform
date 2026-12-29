@@ -1,13 +1,15 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine, isExteriorShot, pieces, refineMask, subjectBox } from './photo-enhancer.service.js';
 import { VehicleFinderService } from './vehicle-finder.service.js';
+import { FineCutoutService } from './fine-cutout.service.js';
 import { PRESET_MAP } from './studio-backgrounds.js';
 
 /**
  * OUR STUDIO: our own background replacement for vehicle photos, next to Photoroom (for comparing the two).
- * It uses the packages and the segmentation model Photo Studio already has (photo-enhancer.service.ts, one queue, one
- * loaded model); Photo Studio itself is not changed. What is different here:
+ * It uses the packages and the queue Photo Studio already has (photo-enhancer.service.ts); Photo Studio itself is not
+ * changed. What is different here:
+ *  0. THE FINE CUT-OUT (fine-cutout.service.ts, a newer model) gives the edge; see fineVehicle. Without it:
  *  1. CUT-OUT IN TWO LOOKS: the vehicle is found in the whole photo (or by the box the AI gave), then the model looks a
  *     second time at that part only. It gets far more pixels for mirrors, rails and tyres. vehicle-finder.service.ts says
  *     which car it is, so the roof of a car parked behind does not stick to it (see oneVehicle).
@@ -35,6 +37,9 @@ const MAX_ZOOM = 2;
 const OUT_SMALL = 1024;
 const OUT_MAX = 2400;
 const CACHE = 12;
+const TIMEOUT_MS = 120_000;
+/** a vehicle that fills less than this of the photo's width gets a look of its own by the fine cut-out */
+const ZOOM_BELOW = 0.62;
 const SCENES: Record<OwnStudioMode, { id: string; ground: number; maxW: number; maxH: number; reflection: number; shadow: number }> = {
   studio: { id: 'showroom', ground: 0.875, maxW: 0.88, maxH: 0.68, reflection: 0.24, shadow: 0.92 },
   plain: { id: 'cyclorama', ground: 0.865, maxW: 0.9, maxH: 0.72, reflection: 0.07, shadow: 0.66 },
@@ -42,12 +47,14 @@ const SCENES: Record<OwnStudioMode, { id: string; ground: number; maxW: number; 
 
 @Injectable()
 export class OwnStudioService {
+  private readonly log = new Logger('OwnStudio');
   /** cut-outs, so the other background is quick */
   private readonly cache = new Map<string, Cut>();
 
   constructor(
     private readonly enhancer: VehiclePhotoEnhancerService,
     private readonly finder: VehicleFinderService,
+    private readonly fine: FineCutoutService,
   ) {}
 
   /** Never throws: { ok: false, reason } and the photo stays as it is. */
@@ -59,7 +66,7 @@ export class OwnStudioService {
       const key = createHash('sha1').update(photo).update(JSON.stringify(box || '')).digest('hex');
       let cut = this.cache.get(key);
       if (!cut) {
-        const r = await this.enhancer.exclusive(() => this.cutOut(photo, box || null));
+        const r = await this.enhancer.exclusive(() => this.cutOut(photo, box || null), TIMEOUT_MS);
         if (!r.ok) return r;
         cut = r.cut;
         this.cache.set(key, cut);
@@ -123,7 +130,7 @@ export class OwnStudioService {
       if (p2) {
         const near = hint ? grow(hint, W, H, 0.01) : b1;
         const found = await this.finder.find(part, cw, ch, { x0: Math.max(0, near.x0 - c.x0), y0: Math.max(0, near.y0 - c.y0), x1: Math.min(cw, near.x1 - c.x0), y1: Math.min(ch, near.y1 - c.y0) });
-        const one = found && (await oneVehicle(sharp, p2, found, cw, ch));
+        const one = (await this.fineMask(sharp, rgb, W, H, c, part, found, p2)) || (found && (await oneVehicle(sharp, p2, found, cw, ch)));
         const raw2 = at(one || p2, Buffer.alloc(W * H)) as Buffer;
         const m2 = one ? outline(raw2, W, H) : await refineMask(sharp, raw2, W, H);
         // the two looks must agree on the vehicle, or the second one is not used
@@ -173,6 +180,26 @@ export class OwnStudioService {
         cutBottom: box.y1 >= H - 1 - e && edge(bw, (x) => (bh - 6) * bw + x) > 0.3,
       },
     };
+  }
+
+  /** the vehicle's part of the photo (c, part) cut out by the fine model, corrected by the other two; null = use those alone */
+  private async fineMask(sharp: Sharp, rgb: Buffer, W: number, H: number, c: { x0: number; y0: number; x1: number; y1: number }, part: Buffer, found: Uint8Array | null, raw: Buffer): Promise<Buffer | null> {
+    const cutter = await this.fine.open();
+    if (!cutter) return null;
+    try {
+      const cw = c.x1 - c.x0;
+      const ch = c.y1 - c.y0;
+      const whole = await cutter.mask(rgb, W, H);
+      const fine = Buffer.alloc(cw * ch);
+      for (let y = 0; y < ch; y++) whole.copy(fine, y * cw, (c.y0 + y) * W + c.x0, (c.y0 + y) * W + c.x1);
+      const zoom = cw < W * ZOOM_BELOW ? await cutter.mask(part, cw, ch) : null;
+      return await fineVehicle(sharp, fine, zoom, found, raw, cw, ch);
+    } catch (e) {
+      this.log.warn(`fine cut-out not used: ${(e as Error).message}`);
+      return null;
+    } finally {
+      await cutter.close();
+    }
   }
 
   private async compose(c: Cut, mode: OwnStudioMode): Promise<{ buffer: Buffer; width: number; height: number }> {
@@ -240,6 +267,100 @@ function outline(raw: Buffer, W: number, H: number): { alpha: Buffer; dist: Floa
 }
 
 /**
+ * The side mirrors that raw (ISNet's mask) has and the vehicle's outline (car) has not: small, compact parts at window
+ * height that stick out. Looked for at growing distances from the outline: close to it a thin strip may join a mirror to
+ * other things.
+ */
+function mirrors(raw: Buffer, car: Uint8Array, outside: Float32Array, main: { area: number; y0: number; x0: number; x1: number; y1: number }, r: number, W: number, H: number): Uint8Array {
+  const n = W * H;
+  const bw = main.x1 - main.x0 + 1;
+  const bh = main.y1 - main.y0 + 1;
+  const mirror = new Uint8Array(n);
+  for (const q of [r * 0.6, r * 1.3, r * 2.2]) {
+    const part = new Uint8Array(n);
+    for (let i = 0; i < n; i++) part[i] = raw[i] > 110 && outside[i] > q ? 1 : 0;
+    const ps = pieces(part, W, H);
+    const isMirror = ps.list.map((p) => {
+      const w = p.x1 - p.x0 + 1;
+      const h = p.y1 - p.y0 + 1;
+      const cy = (p.sy / p.area - main.y0) / bh;
+      return p.area > main.area * 0.0015 && p.area < main.area * 0.02 && w < bw * 0.14 && h < bh * 0.16 && p.area > w * h * 0.5 && cy > 0.08 && cy < 0.5;
+    });
+    const m = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (ps.label[i] >= 0 && isMirror[ps.label[i]]) m[i] = 1;
+    if (!isMirror.some(Boolean)) continue;
+    const back = dilate(m, W, H, q + 1); // the part of it between that distance and the outline
+    for (let i = 0; i < n; i++) if (back[i] && raw[i] > 110 && !car[i]) mirror[i] = 1;
+  }
+  return mirror;
+}
+
+/**
+ * The final mask from the fine cut-out(s): fine = of the whole photo, zoom = of the vehicle's part of it (small in the
+ * photo), found = the finder's outline, raw = ISNet's mask. The fine cut-out gives the edge; the others only correct it:
+ *  - a part the finder has and the fine cut-out left out (a piece of the roof) comes back;
+ *  - a large part the finder does not have (a car beside the vehicle) goes;
+ *  - side mirrors the fine cut-out left out come back from ISNet's mask.
+ * null = they do not show the same vehicle.
+ */
+async function fineVehicle(sharp: Sharp, fine: Buffer, zoom: Buffer | null, found: Uint8Array | null, raw: Buffer, W: number, H: number): Promise<Buffer | null> {
+  const n = W * H;
+  const out = Buffer.from(fine);
+  if (zoom) for (let i = 0; i < n; i++) out[i] = found?.[i] ? Math.max(fine[i], zoom[i]) : Math.min(fine[i], zoom[i]);
+  const biggest = (m: Uint8Array) => {
+    const p = pieces(m, W, H);
+    return { label: p.label, main: p.list.sort((a, b) => b.area - a.area)[0] };
+  };
+  const solid = () => Uint8Array.from(out, (v) => (v >= 128 ? 1 : 0));
+
+  if (found) {
+    const f = biggest(found);
+    if (!f.main) return null;
+    let car: Uint8Array = Uint8Array.from(f.label, (v) => (v === f.main.id ? 1 : 0));
+    car = fillHoles(car, W, H, f.main.area * 0.1);
+    if (overlap(Buffer.from(car.map((v) => v * 255)), out) < 0.7) return null;
+    const r = Math.max(4, Math.round((f.main.x1 - f.main.x0 + 1) * 0.008));
+    const inside = distInside(car, W, H);
+    const outside = distInside(car.map((v) => 1 - v), W, H);
+    const wrong = new Uint8Array(n);
+    const mark = (test: (i: number) => boolean, least: number) => {
+      const m = new Uint8Array(n);
+      for (let i = 0; i < n; i++) m[i] = test(i) ? 1 : 0;
+      const p = pieces(m, W, H);
+      for (let i = 0; i < n; i++) if (p.label[i] >= 0 && p.list.find((x) => x.id === p.label[i])!.area > f.main.area * least) wrong[i] = 1;
+    };
+    // not near the floor: there the finder takes shadow for tyre
+    const floor = (f.main.y0 + (f.main.y1 - f.main.y0) * 0.65) * W;
+    mark((i) => out[i] < 110 && inside[i] > r && i < floor, 0.002);
+    mark((i) => out[i] > 110 && outside[i] > r, 0.02);
+    if (wrong.some(Boolean)) {
+      const there = dilate(wrong, W, H, r * 2.5);
+      const smooth = await sharp(Buffer.from(car.map((v) => v * 255)), { raw: { width: W, height: H, channels: 1 } }).blur(Math.max(1.2, r * 0.3)).toColourspace('b-w').raw().toBuffer();
+      for (let i = 0; i < n; i++) if (there[i]) out[i] = smooth[i];
+    }
+  }
+
+  const b = biggest(solid());
+  if (!b.main || b.main.area < n * 0.03) return null;
+  const r = Math.max(3, Math.round((b.main.x1 - b.main.x0 + 1) * 0.004));
+  let car: Uint8Array = Uint8Array.from(b.label, (v) => (v === b.main.id ? 1 : 0));
+  car = fillHoles(car, W, H, b.main.area * 0.1);
+  for (let i = 0; i < n; i++) if (car[i] && b.label[i] !== b.main.id) out[i] = 255;
+  const mirror = mirrors(raw, car, distInside(car.map((v) => 1 - v), W, H), b.main, r, W, H);
+  if (mirror.some(Boolean)) {
+    const area = dilate(mirror, W, H, r * 1.6);
+    for (let i = 0; i < n; i++) if (area[i]) out[i] = Math.max(out[i], raw[i]);
+  }
+  // nothing loose
+  const all = biggest(Uint8Array.from(out, (v) => (v >= 110 ? 1 : 0)));
+  if (!all.main) return null;
+  const near = dilate(Uint8Array.from(all.label, (v) => (v === all.main.id ? 1 : 0)), W, H, 3);
+  for (let i = 0; i < n; i++) if (!near[i] || (all.label[i] >= 0 && all.label[i] !== all.main.id)) out[i] = 0;
+  return out;
+}
+
+/**
+ * Without the fine cut-out (not downloaded, not enough memory):
  * raw = the cut-out model's mask (fine edge, but other cars stick to it); found = the finder's outline (the right car,
  * coarser edge, sometimes without its mirrors). Together, 0 … 255:
  *  - inside / outside the outline: as the outline says;
@@ -272,24 +393,7 @@ async function oneVehicle(sharp: Sharp, raw: Buffer, found: Uint8Array, W: numbe
   const inside = distInside(car, W, H);
   const outside = distInside(car.map((v) => 1 - v), W, H);
 
-  // mirrors. Looked for at growing distances from the outline: close to it a thin strip may join a mirror to other things
-  const mirror = new Uint8Array(n);
-  for (const q of [r * 0.6, r * 1.3, r * 2.2]) {
-    const part = new Uint8Array(n);
-    for (let i = 0; i < n; i++) part[i] = raw[i] > 110 && outside[i] > q ? 1 : 0;
-    const ps = pieces(part, W, H);
-    const isMirror = ps.list.map((p) => {
-      const w = p.x1 - p.x0 + 1;
-      const h = p.y1 - p.y0 + 1;
-      const cy = (p.sy / p.area - main.y0) / bh;
-      return p.area > main.area * 0.0015 && p.area < main.area * 0.02 && w < bw * 0.14 && h < bh * 0.16 && p.area > w * h * 0.5 && cy > 0.08 && cy < 0.5;
-    });
-    const m = new Uint8Array(n);
-    for (let i = 0; i < n; i++) if (ps.label[i] >= 0 && isMirror[ps.label[i]]) m[i] = 1;
-    if (!isMirror.some(Boolean)) continue;
-    const back = dilate(m, W, H, q + 1); // the part of it between that distance and the outline
-    for (let i = 0; i < n; i++) if (back[i] && raw[i] > 110 && !car[i]) mirror[i] = 1;
-  }
+  const mirror = mirrors(raw, car, outside, main, r, W, H);
   // everything else the model has outside the outline is not the vehicle; and what it left out inside
   const other = new Uint8Array(n);
   for (let i = 0; i < n; i++) other[i] = (raw[i] > 110 && outside[i] > r * 0.6 && !mirror[i]) || (raw[i] < 110 && inside[i] > r) ? 1 : 0;
