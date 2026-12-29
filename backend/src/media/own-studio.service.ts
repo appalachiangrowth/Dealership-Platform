@@ -225,8 +225,9 @@ export class OwnStudioService {
       part = { x: Math.max(0, Math.min(s.W - w, p.left + p.w / 2 - w / 2)), y: 0, w, h };
     }
     if (c.cutLeft || c.cutRight) {
-      const x0 = c.cutLeft ? p.left : Math.max(part.x, p.left + p.w - s.W * 0.86);
-      const x1 = c.cutRight ? p.left + p.w : Math.min(part.x + part.w, p.left + s.W * 0.86);
+      const wide = Math.min(s.W, Math.max(s.W * 0.86, p.w * 1.08));
+      const x0 = c.cutLeft ? p.left : Math.max(part.x, 0, p.left + p.w - wide);
+      const x1 = c.cutRight ? p.left + p.w : Math.min(part.x + part.w, p.left + wide);
       const h = Math.min(part.h, ((x1 - x0) * s.H) / s.W);
       part = { x: x0, y: c.cutBottom ? part.h - h : (p.top + p.h) * (1 - h / s.H), w: x1 - x0, h };
       if (part.y > p.top - s.H * 0.04) part = { ...part, h: part.h + part.y - Math.max(0, p.top - s.H * 0.04), y: Math.max(0, p.top - s.H * 0.04) };
@@ -690,12 +691,18 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: { 
       const p = nearest(from);
       const wide = Math.abs(p.x - from);
       if (wide < sw * 0.15) continue;
-      const y0 = low[from] < 0 ? 0 : low[from];
+      // a little above the end of the outline: it may begin with that tyre itself
+      const y0 = Math.max(0, low[from]) - sh * 0.1;
       let best = { x: 0, y: 0, d: sh * 0.03 };
-      for (let q = Math.round(sw * 0.01); q < wide * 0.6; q++) {
-        const x = from + step * q;
-        const d = low[x] - (y0 + ((p.y - y0) * q) / wide);
-        if (d > best.d) best = { x, y: low[x] + 1, d };
+      // the line it is a bend against ends at the near tyre, or before it (the sill, high above that tyre's foot)
+      for (const part of [1, 0.85, 0.7, 0.55, 0.4]) {
+        const far = Math.round(wide * part);
+        const yf = part === 1 ? p.y : low[from + step * far];
+        for (let q = Math.round(sw * 0.01); q < far * 0.7; q++) {
+          const x = from + step * q;
+          const d = low[x] - (y0 + ((yf - y0) * q) / far);
+          if (d > best.d) best = { x, y: low[x] + 1, d };
+        }
       }
       const around = Math.round(sw * 0.012);
       if (best.y && (black(best.x) || black(best.x - around) || black(best.x + around))) at.push(best);

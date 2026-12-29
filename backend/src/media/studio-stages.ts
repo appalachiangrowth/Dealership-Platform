@@ -21,7 +21,11 @@ export type Stage = {
   wall: number;
   /** height of the stage's side */
   side: number;
+  /** least and most tilt */
+  minTilt: number;
   maxTilt: number;
+  /** the stage is shown this much lower than in the file */
+  drop: number;
   /** how far the stage goes up per 1 of tilt, so its lower edge stays in the picture */
   lift: number;
   maxW: number;
@@ -37,23 +41,31 @@ export type Stage = {
 };
 
 const round = (x: number, cx: number, a: number, b: number) => b * Math.sqrt(Math.max(0, 1 - ((x - cx) / a) ** 2));
-const line = (x: number, left: number, tip: number, right: number, h: number) => h * Math.max(0, x < tip ? (x - left) / (tip - left) : (right - x) / (right - tip));
+/** height at x between measured points [x, height] */
+const curve = (x: number, at: [number, number][]) => {
+  if (x <= at[0][0] || x >= at[at.length - 1][0]) return 0;
+  const i = at.findIndex((p) => p[0] >= x);
+  const [[x0, y0], [x1, y1]] = [at[i - 1], at[i]];
+  return y0 + ((y1 - y0) * (x - x0)) / (x1 - x0);
+};
 
 export const STAGES: Record<StageId, Stage> = {
   hall: {
     file: 'bright-hall.jpg',
-    W: 1672,
-    H: 941,
-    cx: 880,
-    cy: 710,
-    front: (x) => round(x, 905, 738, 42),
-    back: (x) => round(x, 905, 738, 42),
-    wall: 652,
-    side: 45,
-    maxTilt: 3.8,
-    lift: 14,
-    maxW: 0.66,
-    maxH: 0.53,
+    W: 1448,
+    H: 1086,
+    cx: 724,
+    cy: 748,
+    front: (x) => round(x, 727, 716, 104),
+    back: (x) => round(x, 727, 716, 108),
+    wall: 580,
+    side: 55,
+    minTilt: 1.4,
+    maxTilt: 2.7,
+    drop: 25,
+    lift: 30,
+    maxW: 0.86,
+    maxH: 0.64,
     deep: [0.4, 0.8],
     shadow: { strength: 0.92, colour: [14, 22, 34] },
     reflection: 0.4,
@@ -62,23 +74,25 @@ export const STAGES: Record<StageId, Stage> = {
   },
   stage: {
     file: 'blue-stage.jpg',
-    W: 1543,
-    H: 1019,
-    cx: 775,
-    cy: 586,
-    front: (x) => line(x, 14, 772, 1531, 216),
-    back: (x) => line(x, 14, 800, 1531, 118),
-    wall: 440,
-    side: 122,
-    maxTilt: 1.5,
-    lift: 130,
-    maxW: 0.7,
-    maxH: 0.51,
-    deep: [0.3, 0.46],
+    W: 1448,
+    H: 1086,
+    cx: 724,
+    cy: 690,
+    front: (x) => curve(x, [[14, 0], [22, 14], [45, 25], [90, 34], [160, 40], [400, 44], [724, 45], [1050, 44], [1290, 40], [1360, 34], [1405, 25], [1428, 14], [1436, 0]]),
+    back: (x) => curve(x, [[14, 0], [20, 14], [45, 34], [100, 70], [150, 101], [190, 122], [230, 134], [290, 141], [420, 144], [724, 145], [1030, 144], [1160, 141], [1220, 134], [1260, 122], [1300, 101], [1350, 70], [1405, 34], [1430, 14], [1436, 0]]),
+    wall: 500,
+    side: 95,
+    minTilt: 1.6,
+    maxTilt: 2.6,
+    drop: 85,
+    lift: 10,
+    maxW: 0.86,
+    maxH: 0.64,
+    deep: [0.1, 0.65],
     shadow: { strength: 0.95, colour: [4, 14, 44] },
     reflection: 0.38,
     lights: true,
-    floor: 0,
+    floor: 0.1,
   },
 };
 
@@ -96,9 +110,10 @@ export function planStage(s: Stage, v: Stand): Plan {
     const w = Math.min(s.W * s.maxW, s.H * s.maxH * v.ratio) * size;
     const h = w / v.ratio;
     const left = s.cx - w / 2;
-    const corner = Math.min(1, (rise * h) / (s.H * 0.055));
-    for (let tilt = 1; tilt <= s.maxTilt + 0.001; tilt += 0.05) {
-      const cy = s.cy - s.lift * (tilt - 1);
+    // from the front or the back only one end is seen, near the stage's front edge
+    const corner = v.ratio < 1.5 ? 1 : Math.min(1, (rise * h) / (s.H * 0.055));
+    for (let tilt = s.minTilt; tilt <= s.maxTilt + 0.001; tilt += 0.05) {
+      const cy = s.cy + s.drop - s.lift * (tilt - 1);
       let top = cy + s.front(s.cx) * tilt * (s.deep[0] + (s.deep[1] - s.deep[0]) * corner) - low * h;
       let over = 0;
       for (const p of v.line) over = Math.max(over, top + p.y * h - (cy + s.front(left + p.x * w) * tilt * 0.88));
@@ -120,7 +135,6 @@ const ease = (v: number) => (v <= 0 ? 0 : v >= 1 ? 1 : v * v * (3 - 2 * v));
 
 /** the background with the plan's tilt; rgb = the picture enlarged k times (w × h) */
 export function tiltStage(s: Stage, p: Plan, rgb: Buffer, w: number, h: number, k: number): Buffer {
-  if (p.tilt <= 1.001) return rgb;
   const out = Buffer.alloc(rgb.length);
   const wall = p.cy - (s.cy - s.wall) * p.tilt;
   // the floor in front of the stage moves with its edge, and evenly in the whole width at the bottom of the picture
@@ -133,8 +147,8 @@ export function tiltStage(s: Stage, p: Plan, rgb: Buffer, w: number, h: number, 
     const below = edge + s.side * 1.15;
     for (let y = 0; y < h; y++) {
       const t = y / k;
-      // moved, stretched, moved: per column, so the stage's outline stays an outline
-      const from = t < wall ? s.wall + (t - wall) : t < edge ? s.cy + (t - p.cy) / p.tilt : t - move - (even - move) * ease((t - below) / (s.H - below));
+      // moved (or stretched, when the stage goes down), stretched, moved: per column, so the stage's outline stays an outline
+      const from = t < wall ? (wall > s.wall ? (t * s.wall) / wall : s.wall + (t - wall)) : t < edge ? s.cy + (t - p.cy) / p.tilt : t - move - (even - move) * ease((t - below) / (s.H - below));
       const f = Math.max(0, Math.min(h - 1, from * k));
       const y1 = Math.floor(f);
       const a = f - y1;
