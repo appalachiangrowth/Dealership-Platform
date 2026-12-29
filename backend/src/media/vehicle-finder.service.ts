@@ -58,28 +58,54 @@ export class VehicleFinderService {
       await open.pop()!.release?.();
       const dec = await load(DECODER);
       const n = w * h;
-      const outline = async (b: PixelBox): Promise<Buffer | null> => {
+      // a prompt = points with a label: 1 = on the object, 2 / 3 = the corners of a box. Three answers come back.
+      const ask = async (prompt: Point[]): Promise<Answer[]> => {
         const out = await dec.run({
           image_embeddings: embedding,
-          batched_point_coords: new ort.Tensor('float32', Float32Array.from([b.x0, b.y0, b.x1, b.y1]), [1, 1, 2, 2]),
-          batched_point_labels: new ort.Tensor('float32', Float32Array.from([2, 3]), [1, 1, 2]), // 2 / 3 = the corners of a box
+          batched_point_coords: new ort.Tensor('float32', Float32Array.from(prompt.flatMap((p) => [p.x, p.y])), [1, 1, prompt.length, 2]),
+          batched_point_labels: new ort.Tensor('float32', Float32Array.from(prompt.map((p) => p.label)), [1, 1, prompt.length]),
           orig_im_size: new ort.Tensor('int64', BigInt64Array.from([BigInt(h), BigInt(w)]), [2]),
         });
-        const score = out[dec.outputNames[1]].data;
-        let best = 0;
-        for (let i = 1; i < score.length; i++) if (score[i] > score[best]) best = i;
-        if (score[best] < 0.8) return null;
         const logits = out[dec.outputNames[0]].data;
-        // soft around the edge, so it is smooth at the photo's own size
-        const soft = Buffer.alloc(n);
-        for (let i = 0; i < n; i++) soft[i] = Math.round(255 / (1 + Math.exp(-Math.max(-12, Math.min(12, logits[best * n + i])))));
-        return soft;
+        return Array.from(out[dec.outputNames[1]].data, (score, q) => {
+          // soft around the edge, so it is smooth at the photo's own size
+          const soft = new Float32Array(n);
+          let area = 0;
+          for (let i = 0; i < n; i++) {
+            soft[i] = 1 / (1 + Math.exp(-Math.max(-12, Math.min(12, logits[q * n + i]))));
+            if (soft[i] >= 0.5) area++;
+          }
+          return { soft, score, area };
+        });
       };
-      let soft = await outline({ x0: box.x0 * k, y0: box.y0 * k, x1: box.x1 * k, y1: box.y1 * k });
-      if (!soft) return null;
+      const corners = (b: PixelBox): Point[] => [{ x: b.x0, y: b.y0, label: 2 }, { x: b.x1, y: b.y1, label: 3 }];
+      const top = (a: Answer[]) => a.reduce((x, y) => (y.score > x.score ? y : x));
+
+      let frame = corners({ x0: box.x0 * k, y0: box.y0 * k, x1: box.x1 * k, y1: box.y1 * k });
+      let first = await ask(frame);
+      if (top(first).score < 0.8) return null;
       // the box may have been too large (it held a piece of another car): once more with the box of the vehicle's body
-      const tight = bodyBox(Uint8Array.from(soft, (v) => (v >= 128 ? 1 : 0)), w, h);
-      if (tight) soft = (await outline(tight)) || soft;
+      const tight = bodyBox(top(first).soft, w, h);
+      if (tight) {
+        const again = await ask(corners(tight));
+        if (top(again).score >= 0.8) {
+          frame = corners(tight);
+          first = again;
+        }
+      }
+      // A car parked beside the vehicle can be inside its box as a whole, and then one of the answers takes it along. So
+      // ask in three ways, the last two with points that all first answers have on the vehicle, and let them vote.
+      const good = first.filter((a) => a.score >= 0.8);
+      const points = inner(good, w, h);
+      const all = points.length ? [...good, ...(await ask([...frame, ...points])), ...(await ask(points))].filter((a) => a.score >= 0.8) : good;
+      const middle = all.map((a) => a.area).sort((a, b) => a - b)[Math.floor(all.length / 2)];
+      const votes = all.filter((a) => a.area > middle * 0.6 && a.area < middle * 1.6); // not a single part, not the whole street
+      const soft = Buffer.alloc(n);
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        for (const v of votes) sum += v.soft[i];
+        soft[i] = Math.round((255 * sum) / votes.length);
+      }
       const big = await sharp(soft, { raw: { width: w, height: h, channels: 1 } }).resize(W, H, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer();
       return big.length === W * H ? Uint8Array.from(big, (v) => (v >= 128 ? 1 : 0)) : null;
     } catch (e) {
@@ -91,10 +117,41 @@ export class VehicleFinderService {
   }
 }
 
+type Point = { x: number; y: number; label: 1 | 2 | 3 };
+type Answer = { soft: Float32Array; score: number; area: number };
+
 /** the box around the largest part, without what is thinner than ~2.5 % of the width */
-function bodyBox(m: Uint8Array, w: number, h: number): PixelBox | null {
+function bodyBox(soft: Float32Array, w: number, h: number): PixelBox | null {
   const r = Math.max(3, w * 0.012);
-  const d = distInside(m, w, h);
+  const d = distInside(Uint8Array.from(soft, (v) => (v >= 0.5 ? 1 : 0)), w, h);
   const main = pieces(Uint8Array.from(d, (v) => (v > r ? 1 : 0)), w, h).list.sort((a, b) => b.area - a.area)[0];
   return main ? { x0: Math.max(0, main.x0 - r), y0: Math.max(0, main.y0 - r), x1: Math.min(w, main.x1 + 1 + r), y1: Math.min(h, main.y1 + 1 + r) } : null;
+}
+
+/** up to three points deep inside the largest area that every answer has, far from each other */
+function inner(answers: Answer[], w: number, h: number): Point[] {
+  const n = w * h;
+  const common = new Uint8Array(n);
+  for (let i = 0; i < n; i++) common[i] = answers.every((a) => a.soft[i] >= 0.5) ? 1 : 0;
+  const { label, list } = pieces(common, w, h);
+  const main = list.sort((a, b) => b.area - a.area)[0];
+  if (!main) return [];
+  const d = distInside(common, w, h);
+  const width = main.x1 - main.x0 + 1;
+  const out: Point[] = [];
+  while (out.length < 3) {
+    let best = -1;
+    let most = width * 0.03;
+    for (let i = 0; i < n; i++) {
+      if (label[i] !== main.id || d[i] <= most) continue;
+      const x = i % w;
+      const y = Math.floor(i / w);
+      if (out.some((p) => Math.hypot(p.x - x, p.y - y) < width * 0.22)) continue;
+      most = d[i];
+      best = i;
+    }
+    if (best < 0) break;
+    out.push({ x: best % w, y: Math.floor(best / w), label: 1 });
+  }
+  return out;
 }
