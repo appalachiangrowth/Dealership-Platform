@@ -3,7 +3,7 @@ import { PrismaService } from '../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { MediaService } from '../media/media.service.js';
 import { PhotoroomService, type PhotoroomMode } from '../media/photoroom.service.js';
-import { OwnStudioService, type OwnStudioMode } from '../media/own-studio.service.js';
+import { OWN_STUDIO_MODES, OwnStudioService, type OwnStudioMode } from '../media/own-studio.service.js';
 import { PhotoClassifierService } from '../media/photo-classifier.service.js';
 import type { AuthUser } from '../common/auth.types.js';
 
@@ -156,7 +156,7 @@ export class StudioCoverService {
    */
   async custom(tenantId: string, b: { image?: unknown; mode?: unknown }, user: AuthUser): Promise<StudioCoverResult> {
     if (!this.photoroom.allowed(tenantId)) throw new ForbiddenException('The studio background is not available for this dealership');
-    checkMode(b?.mode);
+    const mode = ownMode(b?.mode);
     const image = address(tenantId, b?.image);
     if (!image.startsWith(`/uploads/${tenantId}/`) && !/^https?:\/\//i.test(image)) throw new BadRequestException('Upload the photo first');
     const [{ original }] = await this.trace(tenantId, [image]);
@@ -169,10 +169,10 @@ export class StudioCoverService {
       // where the vehicle is (already known from the exterior check); without an answer the model finds it alone
       const kind = (await this.classifier.classify(tenantId, [file])).kinds[0];
       if (kind?.type === 'non_exterior') return { ok: false, reason: 'This is not an exterior photo' };
-      const r = await this.own.replaceBackground(file, (b.mode as OwnStudioMode | undefined) || 'studio', kind?.box);
+      const r = await this.own.replaceBackground(file, mode, kind?.box);
       if (!r.ok) return r;
       const { url } = await this.media.store(tenantId, r.buffer, r, OWN_MARK + original, user);
-      await this.audit.record('media.custom-studio-background', { tenantId, actor: user.login, detail: { original, url, ms: r.ms } });
+      await this.audit.record('media.custom-studio-background', { tenantId, actor: user.login, detail: { original, url, mode, ms: r.ms } });
       return { ok: true, url, original, applied: true };
     } finally {
       this.busy.delete(key);
@@ -249,6 +249,14 @@ const address = (tenantId: string, image: unknown): string => {
 
 const checkMode = (mode: unknown) => {
   if (mode !== undefined && mode !== 'studio' && mode !== 'plain') throw new BadRequestException('mode must be "studio" or "plain"');
+};
+
+/** the background of Our Studio; "studio" = a portal page that was opened before the stages came */
+const ownMode = (mode: unknown): OwnStudioMode => {
+  if (mode === undefined || mode === 'studio') return 'hall';
+  const m = OWN_STUDIO_MODES.find((x) => x === mode);
+  if (!m) throw new BadRequestException(`mode must be one of: ${OWN_STUDIO_MODES.join(', ')}`);
+  return m;
 };
 
 type Photo = { shown: string; clean: string; original: string; engine: StudioEngine | null };

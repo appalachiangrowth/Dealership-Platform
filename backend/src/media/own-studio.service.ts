@@ -1,9 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'crypto';
+import { readFile } from 'fs/promises';
+import { join } from 'path';
 import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine, isExteriorShot, pieces, refineMask, subjectBox } from './photo-enhancer.service.js';
 import { VehicleFinderService } from './vehicle-finder.service.js';
 import { FineCutoutService } from './fine-cutout.service.js';
 import { PRESET_MAP } from './studio-backgrounds.js';
+import { STAGES, planStage, stageEdge, stageTop, tiltStage, type Stage, type StageId } from './studio-stages.js';
 
 /**
  * OUR STUDIO: our own background replacement for vehicle photos, next to Photoroom (for comparing the two).
@@ -19,8 +22,10 @@ import { PRESET_MAP } from './studio-backgrounds.js';
  *     floor. A bumper corner hangs above the floor, so the shadow runs below it, not beside it.
  *  4. FRAMING: the vehicle fills the picture and is not made smaller than in the photo. A side that was cut off by the
  *     photo's edge stays at the picture's edge.
+ * Backgrounds: hall and stage = a picture with a stage the vehicle stands on (studio-stages.ts); plain = white studio.
  */
-export type OwnStudioMode = 'studio' | 'plain';
+export const OWN_STUDIO_MODES = ['hall', 'stage', 'plain'] as const;
+export type OwnStudioMode = (typeof OWN_STUDIO_MODES)[number];
 export type OwnStudioResult = { ok: true; buffer: Buffer; ext: 'jpeg'; mime: 'image/jpeg'; width: number; height: number; ms: number } | { ok: false; reason: string };
 /** the vehicle's place in the photo, 0 … 1 */
 export type VehicleBox = { x0: number; y0: number; x1: number; y1: number };
@@ -40,10 +45,9 @@ const CACHE = 12;
 const TIMEOUT_MS = 120_000;
 /** a vehicle that fills less than this of the photo's width gets a look of its own by the fine cut-out */
 const ZOOM_BELOW = 0.62;
-const SCENES: Record<OwnStudioMode, { id: string; ground: number; maxW: number; maxH: number; reflection: number; shadow: number }> = {
-  studio: { id: 'showroom', ground: 0.875, maxW: 0.88, maxH: 0.68, reflection: 0.24, shadow: 0.92 },
-  plain: { id: 'cyclorama', ground: 0.865, maxW: 0.9, maxH: 0.72, reflection: 0.07, shadow: 0.66 },
-};
+const STAGE_FILES = join(process.cwd(), 'assets', 'studio-stages');
+/** the white studio */
+const PLAIN = { id: 'cyclorama', ground: 0.865, maxW: 0.9, maxH: 0.72, reflection: 0.07, shadow: 0.66 };
 
 @Injectable()
 export class OwnStudioService {
@@ -58,7 +62,7 @@ export class OwnStudioService {
   ) {}
 
   /** Never throws: { ok: false, reason } and the photo stays as it is. */
-  async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'studio', box?: VehicleBox | null): Promise<OwnStudioResult> {
+  async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'hall', box?: VehicleBox | null): Promise<OwnStudioResult> {
     const t0 = Date.now();
     try {
       const st = await this.enhancer.status();
@@ -72,7 +76,7 @@ export class OwnStudioService {
         this.cache.set(key, cut);
         while (this.cache.size > CACHE) this.cache.delete(this.cache.keys().next().value as string);
       }
-      const out = await this.compose(cut, mode);
+      const out = mode === 'plain' ? await this.compose(cut) : await this.composeStage(cut, mode);
       return { ok: true, ext: 'jpeg', mime: 'image/jpeg', ms: Date.now() - t0, ...out };
     } catch (e) {
       return { ok: false, reason: (e as Error).message || 'Our Studio could not make this picture' };
@@ -202,9 +206,72 @@ export class OwnStudioService {
     }
   }
 
-  private async compose(c: Cut, mode: OwnStudioMode): Promise<{ buffer: Buffer; width: number; height: number }> {
+  /** the vehicle on a stage. The background keeps its own shape (not 4:3) */
+  private async composeStage(c: Cut, id: StageId): Promise<{ buffer: Buffer; width: number; height: number }> {
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
-    const L = SCENES[mode];
+    const s: Stage = STAGES[id];
+    // how it stands, read from a small copy
+    const tw = 600;
+    const th = Math.max(1, Math.round((c.bh / c.bw) * tw));
+    const small = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(tw, th, { fit: 'fill' }).raw().toBuffer();
+    const { line } = standing(small, tw, th);
+    const p = planStage(s, { ratio: c.bw / c.bh, line });
+
+    // a side the photo cut off lies at the picture's edge: the background is cut there too
+    let part = { x: 0, y: 0, w: s.W, h: s.H };
+    if (c.cutBottom) {
+      const h = p.top + p.h;
+      const w = Math.min(s.W, Math.max((h * s.W) / s.H, p.w));
+      part = { x: Math.max(0, Math.min(s.W - w, p.left + p.w / 2 - w / 2)), y: 0, w, h };
+    }
+    if (c.cutLeft || c.cutRight) {
+      const x0 = c.cutLeft ? p.left : Math.max(part.x, p.left + p.w - s.W * 0.86);
+      const x1 = c.cutRight ? p.left + p.w : Math.min(part.x + part.w, p.left + s.W * 0.86);
+      const h = Math.min(part.h, ((x1 - x0) * s.H) / s.W);
+      part = { x: x0, y: c.cutBottom ? part.h - h : (p.top + p.h) * (1 - h / s.H), w: x1 - x0, h };
+      if (part.y > p.top - s.H * 0.04) part = { ...part, h: part.h + part.y - Math.max(0, p.top - s.H * 0.04), y: Math.max(0, p.top - s.H * 0.04) };
+    }
+
+    // k = pixels per pixel of the background file: the vehicle keeps its own size when the picture can be that big
+    const k = Math.max(1, Math.min(OUT_MAX / part.w, c.bw / c.zoom / p.w));
+    const OW = Math.round(s.W * k);
+    const OH = Math.round(s.H * k);
+    const sw = Math.max(1, Math.round(p.w * k));
+    const sh = Math.max(1, Math.round(p.h * k));
+    const left = Math.round(p.left * k);
+    const top = Math.round(p.top * k);
+    const back = await sharp(await readFile(join(STAGE_FILES, s.file))).resize(OW, OH, { fit: 'fill', kernel: 'lanczos3' }).removeAlpha().toColourspace('srgb').raw().toBuffer();
+    const scene = tiltStage(s, p, back, OW, OH, k);
+
+    const car = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(sw, sh, { fit: 'fill', kernel: 'lanczos3' }).raw().toBuffer();
+    const { floor: g } = standing(car, sw, sh);
+    if (!c.cutBottom) {
+      if (s.floor) await floorGlow(sharp, scene, car, sw, sh, left, OW, OH, (x) => (stageEdge(s, p, x / k) + s.side) * k, s.floor);
+      // shadow and reflection end at the stage's edge
+      const onStage = (x: number) => stageTop(s, p, x / k) * k;
+      await stageReflection(sharp, scene, car, g, sw, sh, left, top, OW, OH, onStage, s);
+      await stageShadow(sharp, scene, g, sw, sh, left, top, OW, OH, onStage, s);
+    }
+    const all = await sharp(scene, { raw: { width: OW, height: OH, channels: 3 } })
+      .composite([{ input: await sharp(car, { raw: { width: sw, height: sh, channels: 4 } }).png({ compressionLevel: 1 }).toBuffer(), left, top }])
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const x = Math.max(0, Math.min(OW - 1, Math.round(part.x * k)));
+    const y = Math.max(0, Math.min(OH - 1, Math.round(part.y * k)));
+    const width = Math.min(OW - x, Math.round(part.w * k));
+    const height = Math.min(OH - y, Math.round(part.h * k));
+    const buffer = await sharp(all.data, { raw: { width: OW, height: OH, channels: all.info.channels } })
+      .extract({ left: x, top: y, width, height })
+      .jpeg({ quality: 93, mozjpeg: true, chromaSubsampling: '4:4:4' })
+      .toBuffer();
+    return { buffer, width, height };
+  }
+
+  /** the vehicle in the white studio, 4:3 */
+  private async compose(c: Cut): Promise<{ buffer: Buffer; width: number; height: number }> {
+    const sharp = (await this.enhancer.loadSharp()) as Sharp;
+    const L = PLAIN;
     const aspect = 4 / 3;
     // a picture big enough that the vehicle keeps its own size
     const maxW = c.cutLeft && c.cutRight ? 1 : L.maxW;
@@ -568,4 +635,202 @@ async function reflection(sharp: Sharp, car: Buffer, f: Floor, sw: number, sh: n
     }
   }
   return sharp(out, { raw: { width: sw, height: H2, channels: 4 } }).blur(Math.max(1, sh * 0.007)).png({ compressionLevel: 1 }).toBuffer();
+}
+
+/* ---------------- on a stage: drawn straight into the background (rgb, OW × OH) ---------------- */
+
+/**
+ * Where the vehicle's outline comes down to the floor (its tyres, and a bumper that hangs lower): line, 0 … 1 of its
+ * size, and the floor below every column between and beside them.
+ */
+function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: { x: number; y: number }[] } {
+  const base = floorLine(car, sw, sh);
+  const { low, first, last } = base;
+  const least = sh * 0.012;
+  // how far the outline rises on this side before it goes lower than here; the end of the vehicle counts as far
+  const drop = (x: number, step: number) => {
+    for (let q = x + step; ; q += step) {
+      if (q <= first || q >= last || low[q] < 0) return true;
+      if (low[q] > low[x]) return false;
+      if (low[x] - low[q] > least) return true;
+    }
+  };
+  // a tyre: black where it stands
+  const black = (x: number) => {
+    let sum = 0;
+    let n = 0;
+    for (let y = Math.max(0, low[x] - Math.round(sh * 0.035)); y < low[x] - sh * 0.008; y++) {
+      const i = (y * sw + x) * 4;
+      sum += car[i] * 0.3 + car[i + 1] * 0.59 + car[i + 2] * 0.11;
+      n++;
+    }
+    return n > 0 && sum / n < 90;
+  };
+  let at: { x: number; y: number }[] = [];
+  const higher: { x: number; y: number }[] = [];
+  for (let x = first + 2; x <= last - 2; x++) {
+    if (low[x] < 0 || !drop(x, -1) || !drop(x, 1)) continue;
+    const list = base.ground[x] - low[x] < sh * 0.05 ? at : higher;
+    const before = list[list.length - 1];
+    if (!before || x - before.x >= sw * 0.02) list.push({ x, y: low[x] + 1 });
+  }
+  // the other tyres of a vehicle seen from its corner stand higher. Seen from the side (long), what rises steeply is a bumper
+  const long = sw / sh > 2.3;
+  const nearest = (x: number) => at.reduce((p, q) => (Math.abs(q.x - x) < Math.abs(p.x - x) ? q : p));
+  const sure = at.length;
+  for (const q of higher) {
+    if (!sure || !black(q.x)) continue;
+    const p = at.slice(0, sure).reduce((a, b) => (Math.abs(b.x - q.x) < Math.abs(a.x - q.x) ? b : a));
+    if ((p.y - q.y) / Math.abs(p.x - q.x) < (long ? 0.28 : 1.4)) at.push(q);
+  }
+  // seen from high up, the outline runs from the far tyre straight down to the near one: there the tyre is a bend in it
+  if (sure && !long)
+    for (const step of [1, -1]) {
+      const from = step > 0 ? first : last;
+      const p = nearest(from);
+      const wide = Math.abs(p.x - from);
+      if (wide < sw * 0.15) continue;
+      const y0 = low[from] < 0 ? 0 : low[from];
+      let best = { x: 0, y: 0, d: sh * 0.03 };
+      for (let q = Math.round(sw * 0.01); q < wide * 0.6; q++) {
+        const x = from + step * q;
+        const d = low[x] - (y0 + ((p.y - y0) * q) / wide);
+        if (d > best.d) best = { x, y: low[x] + 1, d };
+      }
+      const around = Math.round(sw * 0.012);
+      if (best.y && (black(best.x) || black(best.x - around) || black(best.x + around))) at.push(best);
+    }
+  // tyres of the far side stand above the line between their neighbours
+  at = at
+    .sort((p, q) => p.x - q.x)
+    .reduce<{ x: number; y: number }[]>((h, q) => {
+      while (h.length > 1) {
+        const [a, b] = [h[h.length - 2], h[h.length - 1]];
+        if (b.y >= a.y + ((q.y - a.y) * (b.x - a.x)) / (q.x - a.x)) break;
+        h.pop();
+      }
+      return [...h, q];
+    }, []);
+  if (!at.length) return { floor: base, line: [{ x: 0.5, y: 1 }] };
+  const ground = Float32Array.from(base.ground);
+  const l = at[0];
+  const r = at[at.length - 1];
+  for (let x = first, i = 0; x <= last; x++) {
+    while (i < at.length - 2 && x > at[i + 1].x) i++;
+    if (x < l.x) ground[x] = l.y - (l.y - Math.max(0, low[x])) * 0.45;
+    else if (x > r.x) ground[x] = r.y - (r.y - Math.max(0, low[x])) * 0.45;
+    else {
+      const a = at[i];
+      const b = at[Math.min(at.length - 1, i + 1)];
+      ground[x] = b.x > a.x ? a.y + ((b.y - a.y) * (x - a.x)) / (b.x - a.x) : a.y;
+    }
+    ground[x] = Math.min(sh, Math.max(ground[x], low[x] < 0 ? 0 : low[x]));
+  }
+  return { floor: { low, ground, first, last }, line: at.map((q) => ({ x: q.x / sw, y: Math.min(1, q.y / sh) })) };
+}
+
+const mix = (rgb: Buffer, i: number, r: number, g: number, b: number, a: number) => {
+  rgb[i] += (r - rgb[i]) * a;
+  rgb[i + 1] += (g - rgb[i + 1]) * a;
+  rgb[i + 2] += (b - rgb[i + 2]) * a;
+};
+
+/** 1; less on the stage's own light lines: light is not darkened by a shadow */
+const dim = (rgb: Buffer, i: number, s: Stage) => {
+  if (!s.lights) return 1;
+  const t = Math.max(0, Math.min(1, (rgb[i + 1] - 196) / 44));
+  return 1 - 0.92 * t * t * (3 - 2 * t);
+};
+
+/** the floor under the vehicle is dark, with light coming in from the front; darkest where the tyres stand */
+async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage): Promise<void> {
+  const look = stage.shadow;
+  const S = 2;
+  const fade = sh * 0.02;
+  const w = Math.ceil(OW / S);
+  const h = Math.ceil(OH / S);
+  const under = Buffer.alloc(w * h);
+  const touch = Buffer.alloc(w * h);
+  const inset = sw * 0.035;
+  for (let cx = 0; cx < w; cx++) {
+    const x = Math.round(cx * S - left);
+    if (x < f.first || x > f.last || f.low[x] < 0) continue;
+    const end = Math.min(1, (x - f.first) / inset, (f.last - x) / inset);
+    const ground = f.ground[x];
+    const low = Math.min(f.low[x], ground);
+    const gap = Math.max(1, ground - low);
+    for (let y = Math.max(0, Math.floor((top + low - sh * 0.06) / S)); y <= Math.min(h - 1, Math.ceil((top + ground) / S)); y++) {
+      const t = Math.max(0, Math.min(1, ((y * S - top - low) / gap - 0.45) / 0.6));
+      under[y * w + cx] = Math.round(255 * end * (1 - 0.6 * t * t * (3 - 2 * t) * Math.min(1, gap / (sh * 0.05))));
+    }
+    const c = Math.exp(-(ground - f.low[x]) / (sh * 0.012));
+    if (c > 0.05) for (let y = Math.max(0, Math.floor((top + ground - sh * 0.03) / S)); y <= Math.min(h - 1, Math.ceil((top + ground + sh * 0.006) / S)); y++) touch[y * w + cx] = Math.round(255 * c);
+  }
+  const soft = (b: Buffer, s: number) => sharp(b, { raw: { width: w, height: h, channels: 1 } }).blur(Math.max(0.5, s / S)).toColourspace('b-w').raw().toBuffer();
+  const [a, b, wide] = [await soft(under, sh * 0.014), await soft(touch, sh * 0.007), await soft(under, sh * 0.06)];
+  const small = Buffer.alloc(w * h);
+  for (let i = 0; i < w * h; i++) small[i] = Math.round(255 * look.strength * (1 - (1 - 0.86 * (a[i] / 255)) * (1 - 0.9 * (b[i] / 255)) * (1 - 0.4 * (wide[i] / 255))));
+  const all = await sharp(small, { raw: { width: w, height: h, channels: 1 } }).resize(OW, OH, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer();
+  for (let x = 0; x < OW; x++) {
+    const e = edge(x);
+    for (let y = 0; y < Math.min(OH, e); y++) {
+      const v = all[y * OW + x];
+      if (v) mix(rgb, (y * OW + x) * 3, look.colour[0], look.colour[1], look.colour[2], (v / 255) * Math.min(1, (e - y) / fade) * dim(rgb, (y * OW + x) * 3, stage));
+    }
+  }
+}
+
+/** the vehicle mirrored at the floor line, fading out downwards and at both ends */
+async function stageReflection(sharp: Sharp, rgb: Buffer, car: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage): Promise<void> {
+  const strength = stage.reflection;
+  const rh = Math.round(sh * 0.42);
+  const H2 = sh + rh;
+  const col = Buffer.alloc(sw * H2 * 4);
+  const inset = sw * 0.05;
+  for (let x = f.first; x <= f.last; x++) {
+    const end = Math.max(0, Math.min(1, (x - f.first) / inset, (f.last - x) / inset));
+    const g = Math.round(f.ground[x]);
+    for (let d = 0; d < rh; d++) {
+      const sy = g - d;
+      const ty = g + d + 1;
+      if (sy < 0 || ty >= H2) break;
+      const si = (sy * sw + x) * 4;
+      if (sy >= sh || !car[si + 3]) continue;
+      car.copy(col, (ty * sw + x) * 4, si, si + 3);
+      col[(ty * sw + x) * 4 + 3] = Math.round(car[si + 3] * strength * end * (1 - d / rh) ** 1.5);
+    }
+  }
+  const m = await sharp(col, { raw: { width: sw, height: H2, channels: 4 } }).blur(Math.max(0.6, sh * 0.004)).raw().toBuffer();
+  for (let x = 0; x < sw; x++) {
+    const X = left + x;
+    if (X < 0 || X >= OW) continue;
+    const e = edge(X);
+    for (let y = 0; y < H2; y++) {
+      const Y = top + y;
+      if (Y < 0 || Y >= OH || Y >= e) continue;
+      const i = (y * sw + x) * 4;
+      if (m[i + 3]) mix(rgb, (Y * OW + X) * 3, m[i], m[i + 1], m[i + 2], (m[i + 3] / 255) * Math.min(1, (e - Y) / (sh * 0.02)) * dim(rgb, (Y * OW + X) * 3, stage));
+    }
+  }
+}
+
+/** the vehicle's colours, soft and faint, in the shiny floor from line(x) down */
+async function floorGlow(sharp: Sharp, rgb: Buffer, car: Buffer, sw: number, sh: number, left: number, OW: number, OH: number, line: (x: number) => number, strength: number): Promise<void> {
+  const col = Buffer.alloc(OW * OH * 4);
+  for (let x = 0; x < sw; x++) {
+    const X = left + x;
+    if (X < 0 || X >= OW) continue;
+    const from = Math.ceil(line(X));
+    for (let y = from; y < OH; y++) {
+      const sy = Math.round(sh * 0.9 - (y - from));
+      if (sy < 0) break;
+      const i = (sy * sw + x) * 4;
+      if (car[i + 3] < 128) continue;
+      const o = (y * OW + X) * 4;
+      car.copy(col, o, i, i + 3);
+      col[o + 3] = Math.round(255 * strength * Math.max(0, 1 - (y - from) / (sh * 0.75)) * Math.min(1, (y - from) / (sh * 0.03)));
+    }
+  }
+  const m = await sharp(col, { raw: { width: OW, height: OH, channels: 4 } }).blur(Math.max(0.6, sh * 0.014)).raw().toBuffer();
+  for (let i = 0; i < OW * OH; i++) if (m[i * 4 + 3]) mix(rgb, i * 3, m[i * 4], m[i * 4 + 1], m[i * 4 + 2], m[i * 4 + 3] / 255);
 }

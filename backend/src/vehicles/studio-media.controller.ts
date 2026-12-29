@@ -15,7 +15,7 @@ export class StudioMediaController {
     return this.studio.photo(t, body, u);
   }
 
-  /** POST /dealer/media/custom-studio-background { image, mode? }: the same with Our Studio instead of Photoroom */
+  /** POST /dealer/media/custom-studio-background { image, mode?: hall | stage | plain }: the same with Our Studio instead of Photoroom */
   @Post('custom-studio-background')
   customStudioBackground(@TenantId() t: string, @Body() body: { image?: unknown; mode?: unknown }, @CurrentUser() u: AuthUser) {
     return this.studio.custom(t, body, u);
