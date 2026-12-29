@@ -24,7 +24,7 @@ import { Button, Modal, cx } from './ui';
 import whiteHall from './studio/white-hall.jpg';
 import blueStage from './studio/blue-stage.jpg';
 
-const STUDIO_TENANTS: readonly string[] = ['blue-motors', 'happymotors1'];
+const STUDIO_TENANTS: readonly string[] = ['blue-motors', 'happy-motors'];
 const PHOTOROOM_TENANT = 'blue-motors';
 /** photos made at the same time (Our Studio makes one after the other on the server) */
 const CONCURRENCY: Record<Engine, number> = { photoroom: 2, custom: 1 };
