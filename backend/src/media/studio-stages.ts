@@ -83,7 +83,7 @@ export const STAGES: Record<StageId, Stage> = {
     wall: 500,
     side: 95,
     minTilt: 1.6,
-    maxTilt: 2.6,
+    maxTilt: 2.8,
     drop: 85,
     lift: 10,
     maxW: 0.86,
@@ -96,8 +96,8 @@ export const STAGES: Record<StageId, Stage> = {
   },
 };
 
-/** the vehicle's outline: w / h, and the line its tyres stand on (0 … 1 of its width and height) */
-export type Stand = { ratio: number; line: { x: number; y: number }[] };
+/** the vehicle's outline: w / h, and the line its tyres stand on (0 … 1 of its width and height); hangs = the floor below a bumper */
+export type Stand = { ratio: number; line: { x: number; y: number; hangs?: boolean }[] };
 export type Plan = { tilt: number; cy: number; left: number; top: number; w: number; h: number };
 
 /** the least tilt with which the vehicle stands on the stage */
@@ -105,8 +105,8 @@ export function planStage(s: Stage, v: Stand): Plan {
   let plan: Plan | null = null;
   const ys = v.line.map((p) => p.y);
   const low = Math.max(...ys);
-  const rise = low - Math.min(...ys);
-  for (const size of [1, 0.93, 0.86, 0.8]) {
+  const rise = Math.max(...v.line.filter((p) => !p.hangs).map((p) => p.y), low - 0.1) - Math.min(...ys);
+  for (const size of [1, 0.95, 0.9, 0.85, 0.8]) {
     const w = Math.min(s.W * s.maxW, s.H * s.maxH * v.ratio) * size;
     const h = w / v.ratio;
     const left = s.cx - w / 2;
@@ -116,11 +116,11 @@ export function planStage(s: Stage, v: Stand): Plan {
       const cy = s.cy + s.drop - s.lift * (tilt - 1);
       let top = cy + s.front(s.cx) * tilt * (s.deep[0] + (s.deep[1] - s.deep[0]) * corner) - low * h;
       let over = 0;
-      for (const p of v.line) over = Math.max(over, top + p.y * h - (cy + s.front(left + p.x * w) * tilt * 0.88));
+      for (const p of v.line) over = Math.max(over, top + p.y * h - (cy + s.front(left + p.x * w) * tilt * (p.hangs ? 1.02 : 0.9)));
       top -= over;
       plan = { tilt, cy, left, top, w, h };
       // the far side of the vehicle needs room behind the tyres that are seen
-      if (v.line.every((p) => top + p.y * h > cy - s.back(left + p.x * w) * tilt + rise * h * 0.15)) return plan;
+      if (v.line.every((p) => top + p.y * h > cy - s.back(left + p.x * w) * tilt + rise * h * 0.08)) return plan;
     }
   }
   return plan!;

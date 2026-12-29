@@ -6,7 +6,7 @@ import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine,
 import { VehicleFinderService } from './vehicle-finder.service.js';
 import { FineCutoutService } from './fine-cutout.service.js';
 import { PRESET_MAP } from './studio-backgrounds.js';
-import { STAGES, planStage, stageEdge, stageTop, tiltStage, type Stage, type StageId } from './studio-stages.js';
+import { STAGES, planStage, stageEdge, stageTop, tiltStage, type Stage, type StageId, type Stand } from './studio-stages.js';
 
 /**
  * OUR STUDIO: our own background replacement for vehicle photos, next to Photoroom (for comparing the two).
@@ -197,7 +197,7 @@ export class OwnStudioService {
       const fine = Buffer.alloc(cw * ch);
       for (let y = 0; y < ch; y++) whole.copy(fine, y * cw, (c.y0 + y) * W + c.x0, (c.y0 + y) * W + c.x1);
       const zoom = cw < W * ZOOM_BELOW ? await cutter.mask(part, cw, ch) : null;
-      return await fineVehicle(sharp, fine, zoom, found, raw, cw, ch);
+      return await fineVehicle(sharp, part, fine, zoom, found, raw, cw, ch);
     } catch (e) {
       this.log.warn(`fine cut-out not used: ${(e as Error).message}`);
       return null;
@@ -249,9 +249,10 @@ export class OwnStudioService {
     if (!c.cutBottom) {
       if (s.floor) await floorGlow(sharp, scene, car, sw, sh, left, OW, OH, (x) => (stageEdge(s, p, x / k) + s.side) * k, s.floor);
       // shadow and reflection end at the stage's edge
+      const lines = await lightLines(sharp, scene, OW, OH, s);
       const onStage = (x: number) => stageTop(s, p, x / k) * k;
-      await stageReflection(sharp, scene, car, g, sw, sh, left, top, OW, OH, onStage, s);
-      await stageShadow(sharp, scene, g, sw, sh, left, top, OW, OH, onStage, s);
+      await stageReflection(sharp, scene, car, g, sw, sh, left, top, OW, OH, onStage, s, lines);
+      await stageShadow(sharp, scene, g, sw, sh, left, top, OW, OH, onStage, s, lines);
     }
     const all = await sharp(scene, { raw: { width: OW, height: OH, channels: 3 } })
       .composite([{ input: await sharp(car, { raw: { width: sw, height: sh, channels: 4 } }).png({ compressionLevel: 1 }).toBuffer(), left, top }])
@@ -334,6 +335,9 @@ function outline(raw: Buffer, W: number, H: number): { alpha: Buffer; dist: Floa
   return { alpha: Buffer.from(m.map((v) => v * 255)), dist: distInside(m, W, H) };
 }
 
+/** how sure ISNet must be of a mirror, 0 … 255 */
+const MIRROR = 75;
+
 /**
  * The side mirrors that raw (ISNet's mask) has and the vehicle's outline (car) has not: small, compact parts at window
  * height that stick out. Looked for at growing distances from the outline: close to it a thin strip may join a mirror to
@@ -346,7 +350,7 @@ function mirrors(raw: Buffer, car: Uint8Array, outside: Float32Array, main: { ar
   const mirror = new Uint8Array(n);
   for (const q of [r * 0.6, r * 1.3, r * 2.2]) {
     const part = new Uint8Array(n);
-    for (let i = 0; i < n; i++) part[i] = raw[i] > 110 && outside[i] > q ? 1 : 0;
+    for (let i = 0; i < n; i++) part[i] = raw[i] > MIRROR && outside[i] > q ? 1 : 0;
     const ps = pieces(part, W, H);
     const isMirror = ps.list.map((p) => {
       const w = p.x1 - p.x0 + 1;
@@ -358,9 +362,47 @@ function mirrors(raw: Buffer, car: Uint8Array, outside: Float32Array, main: { ar
     for (let i = 0; i < n; i++) if (ps.label[i] >= 0 && isMirror[ps.label[i]]) m[i] = 1;
     if (!isMirror.some(Boolean)) continue;
     const back = dilate(m, W, H, q + 1); // the part of it between that distance and the outline
-    for (let i = 0; i < n; i++) if (back[i] && raw[i] > 110 && !car[i]) mirror[i] = 1;
+    for (let i = 0; i < n; i++) if (back[i] && raw[i] > MIRROR && !car[i]) mirror[i] = 1;
   }
   return mirror;
+}
+
+/**
+ * Small pieces of a car parked behind that stick to the vehicle's outline (its window beside our roof): they lie flat
+ * along the finder's outline and have another colour than the vehicle there. A mirror sticks out instead, and stays.
+ * Only at roof and window height, above the index end: lower down the finder may leave out a tyre.
+ */
+function leftovers(rgb: Buffer, out: Buffer, car: Uint8Array, inside: Float32Array, outside: Float32Array, area: number, r: number, end: number, W: number, H: number): Uint8Array {
+  const n = W * H;
+  const extra = new Uint8Array(n);
+  for (let i = 0; i < Math.min(n, end); i++) extra[i] = out[i] > 110 && outside[i] > r ? 1 : 0;
+  const ps = pieces(extra, W, H);
+  const bad = new Uint8Array(n);
+  for (const p of ps.list) {
+    if (p.area < area * 0.0008) continue;
+    const m = new Uint8Array(n);
+    const own = [0, 0, 0];
+    let deep = 0;
+    let base = 0;
+    for (let i = 0; i < n; i++) {
+      if (ps.label[i] !== p.id) continue;
+      m[i] = 1;
+      deep = Math.max(deep, outside[i] - r);
+      if (outside[i] < r + 1.5) base++;
+      for (let c = 0; c < 3; c++) own[c] += rgb[i * 3 + c] / p.area;
+    }
+    if (deep > base * 0.2) continue;
+    const near = dilate(m, W, H, r * 2.5);
+    const next = [0, 0, 0];
+    let k = 0;
+    for (let i = 0; i < n; i++) if (near[i] && car[i] && inside[i] > r * 0.6) {
+      for (let c = 0; c < 3; c++) next[c] += rgb[i * 3 + c];
+      k++;
+    }
+    if (!k || own.reduce((s, v, c) => s + Math.abs(v - next[c] / k), 0) < 25) continue;
+    for (let i = 0; i < n; i++) if (m[i]) bad[i] = 1;
+  }
+  return bad;
 }
 
 /**
@@ -371,7 +413,7 @@ function mirrors(raw: Buffer, car: Uint8Array, outside: Float32Array, main: { ar
  *  - side mirrors the fine cut-out left out come back from ISNet's mask.
  * null = they do not show the same vehicle.
  */
-async function fineVehicle(sharp: Sharp, fine: Buffer, zoom: Buffer | null, found: Uint8Array | null, raw: Buffer, W: number, H: number): Promise<Buffer | null> {
+async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer | null, found: Uint8Array | null, raw: Buffer, W: number, H: number): Promise<Buffer | null> {
   const n = W * H;
   const out = Buffer.from(fine);
   if (zoom) for (let i = 0; i < n; i++) out[i] = found?.[i] ? Math.max(fine[i], zoom[i]) : Math.min(fine[i], zoom[i]);
@@ -401,6 +443,8 @@ async function fineVehicle(sharp: Sharp, fine: Buffer, zoom: Buffer | null, foun
     const floor = (f.main.y0 + (f.main.y1 - f.main.y0) * 0.65) * W;
     mark((i) => out[i] < 110 && inside[i] > r && i < floor, 0.002);
     mark((i) => out[i] > 110 && outside[i] > r, 0.02);
+    const windows = Math.round(f.main.y0 + (f.main.y1 - f.main.y0) * 0.35) * W;
+    leftovers(rgb, out, car, inside, outside, f.main.area, r, windows, W, H).forEach((v, i) => v && (wrong[i] = 1));
     if (wrong.some(Boolean)) {
       const there = dilate(wrong, W, H, r * 2.5);
       const smooth = await sharp(Buffer.from(car.map((v) => v * 255)), { raw: { width: W, height: H, channels: 1 } }).blur(Math.max(1.2, r * 0.3)).toColourspace('b-w').raw().toBuffer();
@@ -417,7 +461,15 @@ async function fineVehicle(sharp: Sharp, fine: Buffer, zoom: Buffer | null, foun
   const mirror = mirrors(raw, car, distInside(car.map((v) => 1 - v), W, H), b.main, r, W, H);
   if (mirror.some(Boolean)) {
     const area = dilate(mirror, W, H, r * 1.6);
-    for (let i = 0; i < n; i++) if (area[i]) out[i] = Math.max(out[i], raw[i]);
+    // ISNet may be only half sure of a mirror: measured against its own surest part it becomes solid, not see-through
+    const ps = pieces(area, W, H);
+    for (const p of ps.list) {
+      const seen: number[] = [];
+      for (let i = 0; i < n; i++) if (ps.label[i] === p.id && mirror[i]) seen.push(raw[i]);
+      if (!seen.length) continue;
+      const sure = seen.sort((a, b) => a - b)[Math.floor(seen.length * 0.8)];
+      for (let i = 0; i < n; i++) if (ps.label[i] === p.id) out[i] = Math.max(out[i], Math.max(0, Math.min(255, Math.round(((raw[i] / sure - 0.3) / 0.45) * 255))));
+    }
   }
   // nothing loose
   const all = biggest(Uint8Array.from(out, (v) => (v >= 110 ? 1 : 0)));
@@ -642,9 +694,10 @@ async function reflection(sharp: Sharp, car: Buffer, f: Floor, sw: number, sh: n
 
 /**
  * Where the vehicle's outline comes down to the floor (its tyres, and a bumper that hangs lower): line, 0 … 1 of its
- * size, and the floor below every column between and beside them.
+ * size, and the floor below every column between and beside them. A bumper hangs in the air: the floor below it is lower
+ * (HANG), and what is seen between the two is the dark floor under the vehicle.
  */
-function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: { x: number; y: number }[] } {
+function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: Stand['line'] } {
   const base = floorLine(car, sw, sh);
   const { low, first, last } = base;
   const least = sh * 0.012;
@@ -667,7 +720,17 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: { 
     }
     return n > 0 && sum / n < 90;
   };
-  let at: { x: number; y: number }[] = [];
+  // black, and as narrow as a tyre; a bumper is wide
+  const tyre = (x: number) => {
+    const around = Math.round(sw * 0.012);
+    if (![x, x - around, x + around].some((q) => q >= first && q <= last && low[q] >= 0 && black(q))) return false;
+    let a = x;
+    let b = x;
+    while (a > first && Math.abs(low[a - 1] - low[x]) <= sh * 0.02) a--;
+    while (b < last && Math.abs(low[b + 1] - low[x]) <= sh * 0.02) b++;
+    return b - a < sw * 0.2;
+  };
+  let at: { x: number; y: number; hangs?: boolean }[] = [];
   const higher: { x: number; y: number }[] = [];
   for (let x = first + 2; x <= last - 2; x++) {
     if (low[x] < 0 || !drop(x, -1) || !drop(x, 1)) continue;
@@ -710,7 +773,8 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: { 
   // tyres of the far side stand above the line between their neighbours
   at = at
     .sort((p, q) => p.x - q.x)
-    .reduce<{ x: number; y: number }[]>((h, q) => {
+    .map((q) => (tyre(q.x) ? q : { x: q.x, y: q.y + sh * HANG, hangs: true }))
+    .reduce<{ x: number; y: number; hangs?: boolean }[]>((h, q) => {
       while (h.length > 1) {
         const [a, b] = [h[h.length - 2], h[h.length - 1]];
         if (b.y >= a.y + ((q.y - a.y) * (b.x - a.x)) / (q.x - a.x)) break;
@@ -731,10 +795,13 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: { 
       const b = at[Math.min(at.length - 1, i + 1)];
       ground[x] = b.x > a.x ? a.y + ((b.y - a.y) * (x - a.x)) / (b.x - a.x) : a.y;
     }
-    ground[x] = Math.min(sh, Math.max(ground[x], low[x] < 0 ? 0 : low[x]));
+    ground[x] = Math.max(ground[x], low[x] < 0 ? 0 : low[x]);
   }
-  return { floor: { low, ground, first, last }, line: at.map((q) => ({ x: q.x / sw, y: Math.min(1, q.y / sh) })) };
+  return { floor: { low, ground, first, last }, line: at.map((q) => ({ x: q.x / sw, y: q.y / sh, hangs: q.hangs })) };
 }
+
+/** a bumper's height above the floor below it, as a part of the vehicle's height in the picture */
+const HANG = 0.1;
 
 const mix = (rgb: Buffer, i: number, r: number, g: number, b: number, a: number) => {
   rgb[i] += (r - rgb[i]) * a;
@@ -742,15 +809,20 @@ const mix = (rgb: Buffer, i: number, r: number, g: number, b: number, a: number)
   rgb[i + 2] += (b - rgb[i + 2]) * a;
 };
 
-/** 1; less on the stage's own light lines: light is not darkened by a shadow */
-const dim = (rgb: Buffer, i: number, s: Stage) => {
-  if (!s.lights) return 1;
-  const t = Math.max(0, Math.min(1, (rgb[i + 1] - 196) / 44));
-  return 1 - 0.92 * t * t * (3 - 2 * t);
-};
+/** the stage's own light lines, 0 … 1: much brighter than the floor around them. They shine through shadow and reflection */
+async function lightLines(sharp: Sharp, rgb: Buffer, W: number, H: number, s: Stage): Promise<Float32Array | null> {
+  if (!s.lights) return null;
+  const green = Buffer.alloc(W * H);
+  for (let i = 0; i < green.length; i++) green[i] = rgb[i * 3 + 1];
+  const around = await sharp(green, { raw: { width: W, height: H, channels: 1 } }).blur(W * 0.018).toColourspace('b-w').raw().toBuffer();
+  return Float32Array.from(green, (v, i) => {
+    const t = Math.max(0, Math.min(1, (v - around[i] - 14) / 30));
+    return v > 200 ? 0.92 * t * t * (3 - 2 * t) : 0;
+  });
+}
 
 /** the floor under the vehicle is dark, with light coming in from the front; darkest where the tyres stand */
-async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage): Promise<void> {
+async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage, lines: Float32Array | null): Promise<void> {
   const look = stage.shadow;
   const S = 2;
   const fade = sh * 0.02;
@@ -782,13 +854,13 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
     const e = edge(x);
     for (let y = 0; y < Math.min(OH, e); y++) {
       const v = all[y * OW + x];
-      if (v) mix(rgb, (y * OW + x) * 3, look.colour[0], look.colour[1], look.colour[2], (v / 255) * Math.min(1, (e - y) / fade) * dim(rgb, (y * OW + x) * 3, stage));
+      if (v) mix(rgb, (y * OW + x) * 3, look.colour[0], look.colour[1], look.colour[2], (v / 255) * Math.min(1, (e - y) / fade) * (1 - (lines?.[y * OW + x] || 0)));
     }
   }
 }
 
 /** the vehicle mirrored at the floor line, fading out downwards and at both ends */
-async function stageReflection(sharp: Sharp, rgb: Buffer, car: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage): Promise<void> {
+async function stageReflection(sharp: Sharp, rgb: Buffer, car: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage, lines: Float32Array | null): Promise<void> {
   const strength = stage.reflection;
   const rh = Math.round(sh * 0.42);
   const H2 = sh + rh;
@@ -816,7 +888,7 @@ async function stageReflection(sharp: Sharp, rgb: Buffer, car: Buffer, f: Floor,
       const Y = top + y;
       if (Y < 0 || Y >= OH || Y >= e) continue;
       const i = (y * sw + x) * 4;
-      if (m[i + 3]) mix(rgb, (Y * OW + X) * 3, m[i], m[i + 1], m[i + 2], (m[i + 3] / 255) * Math.min(1, (e - Y) / (sh * 0.02)) * dim(rgb, (Y * OW + X) * 3, stage));
+      if (m[i + 3]) mix(rgb, (Y * OW + X) * 3, m[i], m[i + 1], m[i + 2], (m[i + 3] / 255) * Math.min(1, (e - Y) / (sh * 0.02)) * (1 - (lines?.[Y * OW + X] || 0)));
     }
   }
 }
