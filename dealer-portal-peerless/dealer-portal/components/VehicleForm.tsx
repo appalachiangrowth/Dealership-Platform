@@ -17,6 +17,7 @@ import { PriceInput, rawPrice } from './PriceInput';
 import { useToast } from './toast';
 import { useTenant } from './DealerShell';
 import { ImageUploader } from './ImageUploader';
+import { BUSY_MESSAGE, useStudioBackground } from './StudioBackground';
 import { Spin360Uploader } from './Spin360Uploader';
 import { ChoiceSelect } from './ChoiceSelect';
 import { Button, Modal, cx } from './ui';
@@ -314,6 +315,20 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
     setV((x) => ({ ...x, [k]: val }));
   };
 
+  // "Studio Background" on the photos (null while the dealership is loading): swapped in the form, saved with it
+  const photosNow = useRef<string[]>([]);
+  photosNow.current = v.images || [];
+  const background = useStudioBackground({
+    photos: (v.images || []).map((u) => ({ key: u, url: u })),
+    disabled: !!saving,
+    swap: (from, to) => {
+      if (!photosNow.current.includes(from)) return false;
+      setDirty(true);
+      setV((x) => ({ ...x, images: x.images.map((u) => (u === from ? to : u)) }));
+      return true;
+    },
+  });
+
   // Business details: the default processing fee (pre-filled in a NEW vehicle) and the dealership for the description
   const [dealerInfo, setDealerInfo] = useState<{ name?: string; city?: string; state?: string; phone?: string; fee?: number | null }>({});
   useEffect(() => {
@@ -446,6 +461,10 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
   }
 
   async function save(status: string, msg: string) {
+    if (background?.busy) {
+      toast.error(BUSY_MESSAGE);
+      return;
+    }
     // only something to recognise the vehicle by; photos and every other detail can be added later
     // (CarGurus never blocks a save: with CarGurus on in Business details every vehicle is sent as it is)
     if (!String(v.make || '').trim() && !String(v.model || '').trim() && !String(v.vin || '').trim()) {
@@ -865,7 +884,7 @@ export function VehicleForm({ initial, focusField }: { initial: Vehicle; focusFi
             chip={photoN ? { text: `✓ ${photoN} photo${photoN === 1 ? '' : 's'}`, tone: 'ok' } : { text: 'At least 1 needed', tone: isReq('images') ? 'todo' : 'opt' }}
           >
             <div data-f="images" className={cx('scroll-mt-20 rounded-xl md:scroll-mt-28 transition', hot === 'images' && 'ring-2 ring-amber-400 ring-offset-4')}>
-              <ImageUploader studio value={v.images} onChange={(imgs) => set('images', imgs)} />
+              <ImageUploader studio value={v.images} onChange={(imgs) => set('images', imgs)} background={background} />
             </div>
             {problem('images') && photoN > 0 && <p className="mt-2 text-xs font-medium text-[#B91C1C]">{problem('images')}</p>}
             <Spin360Uploader vehicleId={initial.id} />

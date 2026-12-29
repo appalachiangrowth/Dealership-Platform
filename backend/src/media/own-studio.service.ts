@@ -38,7 +38,7 @@ type Cut = { zoom: number; rgba: Buffer; bw: number; bh: number; cutLeft: boolea
 type Sharp = NonNullable<Awaited<ReturnType<VehiclePhotoEnhancerService['loadSharp']>>>;
 
 /** exact tenant ids of the dealerships that have Our Studio. Photoroom has its own list (photoroom.service.ts) */
-const OWN_STUDIO_TENANTS: ReadonlySet<string> = new Set(['blue-motors', 'happy-motors']);
+const OWN_STUDIO_TENANTS: ReadonlySet<string> = new Set(['blue-motors', 'happy-motors', 'peerless-auto-sales']);
 
 const WORK_MAX = 2400;
 const WORK_MIN = 1400;

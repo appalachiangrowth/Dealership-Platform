@@ -9,6 +9,7 @@ import { UploadProgress } from './UploadProgress';
 import { STUDIO_CONCURRENCY, UPLOAD_CONCURRENCY, optimizePhoto, runPool } from '@/lib/photo-upload';
 import { PHOTO_STUDIO_ENABLED, type StudioChoice, studioUploadQuery, useStudioChoice, useStudioInfo, useStudioStatus, useStudioSwitch } from '@/lib/photo-studio';
 import { PhotoStudio, type StudioResult } from './PhotoStudio';
+import type { StudioBackground } from './StudioBackground';
 import { useToast } from './toast';
 import { Button, Input, Spinner, Toggle, cx } from './ui';
 
@@ -111,8 +112,9 @@ export async function uploadStudioPhoto(file: File, choice?: StudioChoice): Prom
 /**
  * Ordered photo list for a vehicle or post. First photo = cover.
  * studio: show the "Auto White Studio Background" switch (vehicle photos) — on by default, remembered in this browser.
+ * background: the "Studio Background" buttons of StudioBackground.tsx (vehicle photos).
  */
-export function ImageUploader({ value, onChange, max = 60, studio: studioProp = false }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean }) {
+export function ImageUploader({ value, onChange, max = 60, studio: studioProp = false, background }: { value: string[]; onChange: (v: string[]) => void; max?: number; studio?: boolean; background?: StudioBackground | null }) {
   // Photo Studio / Enhance / "Studio background on upload" are turned off for this portal (lib/photo-studio.ts)
   const studio = studioProp && PHOTO_STUDIO_ENABLED;
   const ref = useRef<HTMLInputElement>(null);
@@ -135,7 +137,8 @@ export function ImageUploader({ value, onChange, max = 60, studio: studioProp = 
       const r = await rotateImageSource(mediaUrl(u), 90);
       URL.revokeObjectURL(r.url);
       const nextUrl = await uploadPhoto(new File([r.blob], 'rotated.jpg', { type: 'image/jpeg' }), { optimize: false });
-      onChange(value.map((x) => (x === u ? nextUrl : x)));
+      background?.rotated(u, nextUrl);
+      onChange(valueRef.current.map((x) => (x === u ? nextUrl : x)));
     } catch (e) {
       toast.error((e as Error)?.message || 'Could not rotate photo.');
     } finally {
@@ -308,6 +311,8 @@ export function ImageUploader({ value, onChange, max = 60, studio: studioProp = 
             <span className="text-xs text-slate-500">Tick photos to enhance several at once.</span>
           </div>
         )}
+        {background?.bar}
+        {background?.dialog}
         {(value.length > 0 || pending.length > 0) && (
           <>
           {/* shared PhotoGrid: same look and drag-and-drop as Add Vehicle (drag a photo anywhere; slot 1 = Cover Photo) */}
@@ -315,10 +320,11 @@ export function ImageUploader({ value, onChange, max = 60, studio: studioProp = 
             <PhotoGrid items={value} onChange={onChange} keyOf={(u) => u} srcOf={(u) => mediaUrl(u)} pending={pending}
               actions={(u) => (
                 <>
+                  {background?.photoButtons(u)}
                   <button
                     type="button"
                     onClick={() => void rotateOne(u)}
-                    disabled={rotatingUrl === u}
+                    disabled={rotatingUrl === u || !!background?.busy}
                     className="flex h-7 w-7 items-center justify-center rounded-full bg-white/95 text-slate-700 shadow transition hover:bg-slate-100 disabled:opacity-50"
                     title="Rotate 90° clockwise"
                     aria-label="Rotate photo 90° clockwise"
@@ -412,7 +418,7 @@ export function ImageUploader({ value, onChange, max = 60, studio: studioProp = 
               if (enhance) setProgress({ done: 0, total: 1 });
               try {
                 const r = await photoFromLink(link, enhance, choice.id === 'custom' ? undefined : choice.id);
-                onChange([...value, r.url].slice(0, max));
+                onChange([...valueRef.current, r.url].slice(0, max));
                 setUrl('');
                 if (r.enhanced) toast.ok(`Photo put on ${bgName}`);
                 else if (enhance && r.note) toast.ok(`Photo saved as JPEG (kept as it is: ${r.note})`);
