@@ -51,7 +51,22 @@ export interface RenderOverride {
 import { adminOrigins } from './origins';
 export { adminOrigins };
 
-export function renderPage(ctx: ThemeContext, theme: Theme, r: string, origin: string, themePreview: boolean, live = false, override?: RenderOverride): string {
+export const NOINDEX_TENANTS: ReadonlySet<string> = new Set(['blue-motors']);
+
+/** True when this request is for an internal test tenant or a shared platform host (sites.* or ?tenant= when unpinned). */
+export function isNoindexRequest(req: Request, tenantId: string): boolean {
+  if (NOINDEX_TENANTS.has(tenantId)) return true;
+  const rawHost = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '').split(',')[0].trim().toLowerCase().replace(/:\d+$/, '');
+  if (/(?:^|\.)sites\.(?:appalachiangrowthsolutions|revixasolutions)\.com$/.test(rawHost)) return true;
+  const fixedTenant = String(process.env.NEXT_PUBLIC_TENANT || process.env.TENANT || '').trim().toLowerCase();
+  if (!fixedTenant) {
+    const q = new URL(req.url).searchParams;
+    if (q.has('tenant') || q.has('pa_tenant')) return true;
+  }
+  return false;
+}
+
+export function renderPage(ctx: ThemeContext, theme: Theme, r: string, origin: string, themePreview: boolean, live = false, override?: RenderOverride, noindex = false): string {
   const values: Record<string, string> = ctx.values || {};
   const realTokens = siteTokens(ctx.settings, origin);
   const tokens = siteTokensDisplay(realTokens, ctx.settings);
@@ -87,7 +102,7 @@ export function renderPage(ctx: ThemeContext, theme: Theme, r: string, origin: s
     DESIGN: designCss(theme, ctx.colors || {}),
     SITE_JSON: '<script>window.SITE=' + jsonHex(site) + ';</script>',
     LD_JSON: '<script type="application/ld+json">' + jsonHex(ld) + '</script>',
-    ROBOTS: themePreview || live ? '<meta name="robots" content="noindex, nofollow">' : '<meta name="robots" content="index, follow">',
+    ROBOTS: themePreview || live || noindex || NOINDEX_TENANTS.has(ctx.tenant.id) ? '<meta name="robots" content="noindex, nofollow">' : '<meta name="robots" content="index, follow">',
     PREVIEW_BAR: themePreview && !live
       ? '<div style="position:fixed;left:12px;bottom:12px;z-index:99999;background:#7c2d12;color:#fff;font:600 12px/1 system-ui,sans-serif;padding:9px 12px;border-radius:999px;box-shadow:0 6px 20px rgba(0,0,0,.25);pointer-events:none">Theme preview — not activated</div>'
       : '',

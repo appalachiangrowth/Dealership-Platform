@@ -1792,6 +1792,8 @@ export interface RenderOptions {
   themePreview?: boolean;
   /** draft preview from Platform Admin: never indexed */
   preview?: boolean;
+  /** internal test tenant or shared platform host: never indexed */
+  noindex?: boolean;
 }
 
 export function renderCustomPage(ctx: ThemeContext, theme: Theme, page: CustomPage, origin: string, opts: RenderOptions): string {
@@ -1821,6 +1823,6 @@ export function renderCustomPage(ctx: ThemeContext, theme: Theme, page: CustomPa
     raw.PREVIEW_BAR =
       '<div style="position:fixed;left:12px;bottom:12px;z-index:99999;background:#1d4ed8;color:#fff;font:600 12px/1 system-ui,sans-serif;padding:9px 12px;border-radius:999px;box-shadow:0 6px 20px rgba(0,0,0,.25);pointer-events:none">Draft preview — not published</div>';
   }
-  const html = renderPage(ctx, theme, 'index.html', origin, !!opts.themePreview, false, { source: shellSource(theme, kit), path: page.slug, raw });
+  const html = renderPage(ctx, theme, 'index.html', origin, !!opts.themePreview, false, { source: shellSource(theme, kit), path: page.slug, raw }, !!opts.noindex);
   return injectNav(html, theme, opts.navPages, page.slug, t, opts.chrome);
 }

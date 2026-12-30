@@ -12,7 +12,7 @@
  */
 import { backend, hostOf, originOf, securityHeaders, siteErrorPage, statePage, withTenant } from '@/lib/backend';
 import { loadTheme, themesInstalled, type Theme } from '@/lib/engine';
-import { renderPage, type ThemeContext } from '@/lib/page';
+import { isNoindexRequest, renderPage, type ThemeContext } from '@/lib/page';
 import { absUrl, applyMeta, BLOG_POST_RE, blogPostPath, cleanPages, gonePage, headScripts, injectHead, resolveSeo, rewriteBlogLinks, rewriteStaticLinks, ruleRedirect, seoLinks, seoSkipped, templateForPath, type SeoLinks, type SeoMeta, type SeoResolve } from '@/lib/seo';
 import { outsideScripts, rewriteHashLinks, runtimeScript, spaConf, spaHashForKey, spaMatch, virtualizeHtml, virtualizeJs } from '@/lib/spa';
 import { allOn, blockedPaths, featureCss, featureOfPage, flagsOf, hideFeatures, hrefBlocked, markRoot, offText, themeFeatures } from '@/lib/features';
@@ -287,12 +287,21 @@ async function finishHtml(html: string, ctx: ThemeContext, theme: Theme, host: s
  */
 const AGS_CREDIT_URL = 'https://appalachiangrowthsolutions.com/automotive';
 const AGS_HOME_RE = /^https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?$/i;
-const AGS_CREDIT_SCRIPT = `<script>(function(){var U=${JSON.stringify(AGS_CREDIT_URL)},H=${AGS_HOME_RE.toString()},N=/Appalachian Growth Solution(?!s)/g;function fix(){var a=document.querySelectorAll('a[href*="appalachiangrowthsolution"]');for(var i=0;i<a.length;i++){var h=a[i].getAttribute('href')||'';if(H.test(h.trim())){a[i].setAttribute('href',U);a[i].setAttribute('target','_blank');a[i].setAttribute('rel','noopener');}if(N.test(a[i].textContent||'')){N.lastIndex=0;a[i].textContent=a[i].textContent.replace(N,'Appalachian Growth Solutions');}N.lastIndex=0;}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',fix);else fix();try{new MutationObserver(function(){fix();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}})();</script>`;
+const AGS_CREDIT_RE = /^https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com(?:\/automotive)?\/?$/i;
+const AGS_CREDIT_SCRIPT = `<script>(function(){var U=${JSON.stringify(AGS_CREDIT_URL)},H=${AGS_HOME_RE.toString()},C=${AGS_CREDIT_RE.toString()},N=/Appalachian Growth Solution(?!s)/g;function fix(){var a=document.querySelectorAll('a[href*="appalachiangrowthsolution"]');for(var i=0;i<a.length;i++){var h=(a[i].getAttribute('href')||'').trim();if(H.test(h)){a[i].setAttribute('href',U);a[i].setAttribute('target','_blank');}if(C.test(h)){a[i].setAttribute('rel','nofollow noopener');}if(N.test(a[i].textContent||'')){N.lastIndex=0;a[i].textContent=a[i].textContent.replace(N,'Appalachian Growth Solutions');}N.lastIndex=0;}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',fix);else fix();try{new MutationObserver(function(){fix();}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}})();</script>`;
 function rewriteAgsCredit(html: string): string {
   const out = html
     .replace(
-      /(<a\b[^>]*?\bhref\s*=\s*)(["'])(https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com\/?)\2/gi,
-      (m, pre: string, q: string, url: string) => (AGS_HOME_RE.test(url) ? `${pre}${q}${AGS_CREDIT_URL}${q}` : m),
+      /(<a\b[^>]*?\bhref\s*=\s*)(["'])(https?:\/\/(?:www\.)?appalachiangrowthsolutions?\.com(?:\/automotive)?\/?)\2([^>]*>)/gi,
+      (m, pre: string, q: string, url: string, rest: string) => {
+        if (!AGS_CREDIT_RE.test(url)) return m;
+        const nextUrl = AGS_HOME_RE.test(url) ? AGS_CREDIT_URL : url;
+        const hasRel = /\brel\s*=\s*(["'])([^"']*)\1/i.test(rest);
+        const nextRest = hasRel
+          ? rest.replace(/\brel\s*=\s*(["'])([^"']*)\1/i, (_rm, rq: string, rv: string) => `rel=${rq}${/\bnofollow\b/i.test(rv) ? rv : (rv ? 'nofollow ' + rv : 'nofollow noopener')}${rq}`)
+          : ` rel="nofollow noopener"${rest}`;
+        return `${pre}${q}${nextUrl}${q}${nextRest}`;
+      },
     )
     .replace(/Appalachian Growth Solution(?!s)/g, 'Appalachian Growth Solutions');
   return injectHead(out, AGS_CREDIT_SCRIPT);
@@ -431,7 +440,8 @@ async function removedPage(req: Request, host: string, links: SeoLinks) {
 async function themeResponse(req: Request, host: string, ctx: ThemeContext, theme: Theme, template: string, o: SeoOpts, fill?: (html: string, site: SsrSite) => string) {
   const origin = originOf(req);
   const t = siteTokens(ctx.settings, origin);
-  const html = applyMediaMeta(applyFavicon(injectNav(renderPage(ctx, theme, template, origin, false, false), theme, navItems(ctx), '', t, chromeOf(ctx)), ctx.settings?.faviconUrl), ctx.mediaMeta);
+  const noindex = isNoindexRequest(req, ctx.tenant.id);
+  const html = applyMediaMeta(applyFavicon(injectNav(renderPage(ctx, theme, template, origin, false, false, undefined, noindex), theme, navItems(ctx), '', t, chromeOf(ctx)), ctx.settings?.faviconUrl), ctx.mediaMeta);
   // rich text blog articles: shown formatted in place of the design's plain paragraphs (lib/site-extras.ts)
   let out = injectHead(await finishHtml(html, ctx, theme, host, origin, { ...o, template }), richPostRuntime());
   // the vehicle / article itself in the server's HTML, for search engines and a faster first view (lib/vdp-ssr.ts)
@@ -439,7 +449,13 @@ async function themeResponse(req: Request, host: string, ctx: ThemeContext, them
     const pages = cleanLinks(theme, o.seo?.links).pages;
     out = fill(out, { name: t.name, phone: t.phone, tel: t.tel, inventory: pages['inventory.html'] || '/#/inventory', blog: pages['blog.html'] || '/blog' });
   }
-  return new Response(out, { headers: securityHeaders({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }) });
+  return new Response(out, {
+    headers: securityHeaders({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      ...(noindex ? { 'X-Robots-Tag': 'noindex, nofollow' } : {}),
+    }),
+  });
 }
 
 /** the design's own title / description of a single-page view (seo.about.title …), for the server-rendered head */
@@ -594,10 +610,15 @@ async function customPage(req: Request, url: URL, host: string, slug: string, se
     const inv = await backend('/public/inventory.json', host);
     if (inv.ok) vehicles = (((await inv.json()) as { vehicles?: Record<string, unknown>[] }).vehicles || []).map(hideCertified); // no Certified / CPO anywhere
   }
-  let html = applyMediaMeta(applyFavicon(renderCustomPage(ctx, theme, data.page, originOf(req), { vehicles, navPages: navItems(ctx), chrome: chromeOf(ctx), themePreview, preview: data.preview }), ctx.settings?.faviconUrl), ctx.mediaMeta);
+  const noindex = isNoindexRequest(req, ctx.tenant.id);
+  let html = applyMediaMeta(applyFavicon(renderCustomPage(ctx, theme, data.page, originOf(req), { vehicles, navPages: navItems(ctx), chrome: chromeOf(ctx), themePreview, preview: data.preview, noindex }), ctx.settings?.faviconUrl), ctx.mediaMeta);
   if (!data.preview && !themePreview) html = await finishHtml(html, ctx, theme, host, originOf(req), seoOpts);
   return new Response(html, {
-    headers: securityHeaders({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': data.preview || themePreview ? 'no-store' : 'no-cache' }),
+    headers: securityHeaders({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': data.preview || themePreview ? 'no-store' : 'no-cache',
+      ...(noindex ? { 'X-Robots-Tag': 'noindex, nofollow' } : {}),
+    }),
   });
 }
 
@@ -664,7 +685,13 @@ async function page(req: Request, { params }: Ctx) {
     const { ctx, error } = await context(host);
     if (error) return siteErrorPage(error);
     const t = siteTokens(ctx.settings, originOf(req));
+    const noindex = isNoindexRequest(req, ctx.tenant.id);
     if (r === 'robots.txt') {
+      if (noindex) {
+        return new Response(`User-agent: *\nAllow: /\nAllow: /api/feed-public.php\nDisallow: /admin/\nDisallow: /api/\n`, {
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Robots-Tag': 'noindex, nofollow' },
+        });
+      }
       return new Response(`User-agent: *\nAllow: /\nAllow: /api/feed-public.php\nDisallow: /admin/\nDisallow: /api/\nSitemap: ${t.site_url}/sitemap.xml\n`, {
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       });
@@ -707,7 +734,12 @@ async function page(req: Request, { params }: Ctx) {
     } catch {
       /* sitemap without articles */
     }
-    return new Response(xml + '</urlset>\n', { headers: { 'Content-Type': 'application/xml; charset=utf-8' } });
+    return new Response(xml + '</urlset>\n', {
+      headers: {
+        'Content-Type': 'application/xml; charset=utf-8',
+        ...(noindex ? { 'X-Robots-Tag': 'noindex, nofollow' } : {}),
+      },
+    });
   }
 
   /* ---------------- SEO & URLs: clean addresses, 301s for old ones, titles / descriptions ---------------- */
@@ -778,11 +810,16 @@ async function page(req: Request, { params }: Ctx) {
 
   // ?pa_live=1 — live preview inside the Dealership Portal editors (texts / colours update while typing)
   const live = url.searchParams.get('pa_live') === '1';
+  const noindex = isNoindexRequest(req, ctx.tenant.id);
   // menu links of the custom pages (not in the editor preview: the dealer edits the theme's own texts there)
-  let html = injectNav(renderPage(ctx, theme, r, originOf(req), themePreview, live), theme, live ? [] : navItems(ctx), '', siteTokens(ctx.settings, originOf(req)), live ? {} : chromeOf(ctx));
+  let html = injectNav(renderPage(ctx, theme, r, originOf(req), themePreview, live, undefined, noindex), theme, live ? [] : navItems(ctx), '', siteTokens(ctx.settings, originOf(req)), live ? {} : chromeOf(ctx));
   if (!themePreview && !live) html = await finishHtml(html, ctx, theme, host, originOf(req), { seo: seoOn, template: r, path: r === 'index.html' ? '' : undefined });
   html = injectHead(applyMediaMeta(applyFavicon(html, ctx.settings?.faviconUrl), ctx.mediaMeta), richPostRuntime());
   return new Response(html, {
-    headers: securityHeaders({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': themePreview || live ? 'no-store' : 'no-cache' }),
+    headers: securityHeaders({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': themePreview || live ? 'no-store' : 'no-cache',
+      ...(noindex ? { 'X-Robots-Tag': 'noindex, nofollow' } : {}),
+    }),
   });
 }
