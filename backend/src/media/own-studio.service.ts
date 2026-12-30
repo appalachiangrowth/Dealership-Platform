@@ -380,7 +380,10 @@ export class OwnStudioService {
     const left = c.cutLeft && !c.cutRight ? 0 : c.cutRight && !c.cutLeft ? OW - sw : Math.round((OW - sw) / 2);
 
     const car = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(sw, sh, { fit: 'fill', kernel: 'lanczos3' }).raw().toBuffer();
-    const g = floorLine(car, sw, sh);
+    const flat = floorLine(car, sw, sh);
+    const { floor } = standing(car, sw, sh);
+    // straight from the front or the back the floor is level; else the line through the tyres
+    const g = floor.level ? floor : { ...flat, low: floor.low };
     const layers: Record<string, unknown>[] = [];
     if (!c.cutBottom) {
       const rh = Math.min(OH - groundY, Math.round(sh * 0.4));
@@ -693,7 +696,8 @@ async function edgeColour(sharp: Sharp, rgb: Buffer, alpha: Buffer, W: number, H
 
 /* ---------------- floor ---------------- */
 
-type Floor = { low: Int32Array; ground: Float32Array; first: number; last: number };
+/** level = seen straight from the front or the back (headOn) */
+type Floor = { low: Int32Array; ground: Float32Array; first: number; last: number; level?: boolean };
 
 /**
  * The floor below every column: the line through the tyres' contact points. At both ends the outline rises to a bumper
@@ -731,6 +735,7 @@ async function shadow(sharp: Sharp, f: Floor, sw: number, sh: number, left: numb
   const h = Math.ceil(OH / S);
   const under = Buffer.alloc(w * h); // the floor below the vehicle
   const touch = Buffer.alloc(w * h); // where the tyres stand
+  const lip = Buffer.alloc(w * h); // close below a bumper or sill
   const inset = sw * 0.03;
   for (let cx = 0; cx < w; cx++) {
     const x = Math.round(cx * S - left);
@@ -747,14 +752,15 @@ async function shadow(sharp: Sharp, f: Floor, sw: number, sh: number, left: numb
       under[y * w + cx] = Math.round(255 * end * open * (0.62 + 0.38 * t));
     }
     const gap = f.ground[x] - f.low[xi];
+    lipBelow(lip, w, h, cx, S, top + Math.min(f.low[xi], f.ground[x]), sh, end * open);
     const c = Math.exp(-gap / (sh * 0.012));
     if (c > 0.05) for (let y = Math.max(0, Math.floor((g - sh * 0.03) / S)); y <= Math.min(h - 1, Math.ceil((g + sh * 0.004) / S)); y++) touch[y * w + cx] = Math.round(255 * c);
   }
   const blur = (b: Buffer, s: number) => sharp(b, { raw: { width: w, height: h, channels: 1 } }).blur(Math.max(0.5, s / S)).toColourspace('b-w').raw().toBuffer();
-  const [a, b, wide] = [await blur(under, sh * 0.012), await blur(touch, sh * 0.006), await blur(under, sh * 0.055)];
+  const [a, b, wide, l] = [await blur(under, sh * 0.012), await blur(touch, sh * 0.006), await blur(under, sh * 0.055), await blur(lip, sh * 0.009)];
   const rgba = Buffer.alloc(w * h * 4);
   for (let i = 0; i < w * h; i++) {
-    const v = 1 - (1 - 0.72 * (a[i] / 255)) * (1 - 0.85 * (b[i] / 255)) * (1 - 0.42 * (wide[i] / 255));
+    const v = 1 - (1 - 0.72 * (a[i] / 255)) * (1 - 0.85 * (b[i] / 255)) * (1 - 0.42 * (wide[i] / 255)) * (1 - 0.4 * (l[i] / 255));
     rgba[i * 4 + 3] = Math.round(255 * strength * v);
   }
   return sharp(rgba, { raw: { width: w, height: h, channels: 4 } }).resize(OW, OH, { fit: 'fill', kernel: 'cubic' }).png({ compressionLevel: 1 }).toBuffer();
@@ -791,7 +797,8 @@ async function reflection(sharp: Sharp, car: Buffer, f: Floor, sw: number, sh: n
  */
 function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: Stand['line'] } {
   const base = floorLine(car, sw, sh);
-  const { low, first, last } = base;
+  const { first, last } = base;
+  const low = withoutStraps(base.low, first, last, sw, sh);
   const least = sh * 0.012;
   // how far the outline rises on this side before it goes lower than here; the end of the vehicle counts as far
   const drop = (x: number, step: number) => {
@@ -862,6 +869,8 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
       const around = Math.round(sw * 0.012);
       if (best.y && (black(best.x) || black(best.x - around) || black(best.x + around))) at.push(best);
     }
+  const front = headOn(low, at.filter((q) => tyre(q.x)).map((q) => q.x), first, last, sw, sh);
+  if (front) return front;
   // tyres of the far side stand above the line between their neighbours
   at = at
     .sort((p, q) => p.x - q.x)
@@ -892,8 +901,52 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
   return { floor: { low, ground, first, last }, line: at.map((q) => ({ x: q.x / sw, y: q.y / sh, hangs: q.hangs })) };
 }
 
-/** a bumper's height above the floor below it, as a part of the vehicle's height in the picture */
-const HANG = 0.1;
+/** a bumper's height above the floor below it, as a part of the vehicle's height in the picture: seen from the corner / straight on */
+const HANG = 0.085;
+const HANG_FRONT = 0.035;
+
+/** the outline without thin things that hang down (a tow strap, a cable): they are no tyre and don't lower the floor */
+function withoutStraps(low: Int32Array, first: number, last: number, sw: number, sh: number): Int32Array {
+  const r = Math.max(1, Math.round(sw * 0.013));
+  const least = Int32Array.from(low);
+  for (let x = first; x <= last; x++) for (let q = Math.max(first, x - r); q <= Math.min(last, x + r); q++) least[x] = Math.min(least[x], low[q]);
+  const out = Int32Array.from(low);
+  for (let x = first + r; x <= last - r; x++) {
+    let open = -1;
+    for (let q = Math.max(first, x - r); q <= Math.min(last, x + r); q++) open = Math.max(open, least[q]);
+    if (open >= 0 && low[x] - open > sh * 0.012) out[x] = open;
+  }
+  return out;
+}
+
+/**
+ * Seen straight from the front or the back: both corners of the bumper are about as low as its middle, and no tyre stands
+ * between them. The tyres are behind the corners, so the floor is level from one side to the other, just below the bumper.
+ */
+function headOn(low: Int32Array, tyres: number[], first: number, last: number, sw: number, sh: number): { floor: Floor; line: Stand['line'] } | null {
+  if (sw / sh > 1.5) return null;
+  // the body without its mirrors
+  let a = first;
+  while (a < last && low[a] < sh * 0.6) a++;
+  let b = last;
+  while (b > a && low[b] < sh * 0.6) b--;
+  const wide = b - a;
+  // what is left out must be a mirror, not the side of a vehicle seen from its corner
+  if (a - first > sw * 0.13 || last - b > sw * 0.13 || Math.abs(a - first - (last - b)) > sw * 0.07) return null;
+  let deep = 0;
+  for (let x = a; x <= b; x++) deep = Math.max(deep, low[x]);
+  const corner = (u: number) => deep - low[Math.round(a + wide * u)];
+  if (corner(0.08) > sh * 0.17 || corner(0.92) > sh * 0.17) return null;
+  if (tyres.some((x) => x > a + wide * 0.25 && x < b - wide * 0.25)) return null;
+  const ground = new Float32Array(low.length);
+  const y = Math.min(deep + 1 + sh * HANG_FRONT, sh * 1.06);
+  for (let x = first; x <= last; x++) {
+    const u = Math.min(1, Math.abs((2 * (x - a)) / wide - 1));
+    ground[x] = Math.max(low[x], y - sh * 0.03 * u ** 4);
+  }
+  const at = (x: number, hangs: boolean) => ({ x: x / sw, y: ground[Math.round(x)] / sh, hangs });
+  return { floor: { low, ground, first: a, last: b, level: true }, line: [at(a + wide * 0.1, false), at((a + b) / 2, true), at(b - wide * 0.1, false)] };
+}
 
 const mix = (rgb: Buffer, i: number, r: number, g: number, b: number, a: number) => {
   rgb[i] += (r - rgb[i]) * a;
@@ -913,6 +966,15 @@ async function lightLines(sharp: Sharp, rgb: Buffer, W: number, H: number, s: St
   });
 }
 
+/** how much light comes in under the vehicle at the floor line */
+const UNDER_LIGHT = 0.42;
+
+/** one column of the soft dark line below the vehicle's lower edge (y), at 1/S size */
+function lipBelow(lip: Buffer, w: number, h: number, cx: number, S: number, y: number, sh: number, strength: number) {
+  for (let q = Math.max(0, Math.floor((y - sh * 0.02) / S)); q <= Math.min(h - 1, Math.ceil((y + sh * 0.05) / S)); q++)
+    lip[q * w + cx] = Math.round(255 * strength * Math.exp(-Math.max(0, q * S - y) / (sh * 0.024)));
+}
+
 /** the floor under the vehicle is dark, with light coming in from the front; darkest where the tyres stand */
 async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage, lines: Float32Array | null): Promise<void> {
   const look = stage.shadow;
@@ -922,6 +984,7 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
   const h = Math.ceil(OH / S);
   const under = Buffer.alloc(w * h);
   const touch = Buffer.alloc(w * h);
+  const lip = Buffer.alloc(w * h); // close below a bumper or sill: its lower edge stays clear
   const inset = sw * 0.035;
   for (let cx = 0; cx < w; cx++) {
     const x = Math.round(cx * S - left);
@@ -932,15 +995,16 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
     const gap = Math.max(1, ground - low);
     for (let y = Math.max(0, Math.floor((top + low - sh * 0.06) / S)); y <= Math.min(h - 1, Math.ceil((top + ground) / S)); y++) {
       const t = Math.max(0, Math.min(1, ((y * S - top - low) / gap - 0.45) / 0.6));
-      under[y * w + cx] = Math.round(255 * end * (1 - 0.6 * t * t * (3 - 2 * t) * Math.min(1, gap / (sh * 0.05))));
+      under[y * w + cx] = Math.round(255 * end * (1 - UNDER_LIGHT * t * t * (3 - 2 * t) * Math.min(1, gap / (sh * 0.05))));
     }
+    lipBelow(lip, w, h, cx, S, top + low, sh, end * Math.min(1, gap / (sh * 0.02)));
     const c = Math.exp(-(ground - f.low[x]) / (sh * 0.012));
     if (c > 0.05) for (let y = Math.max(0, Math.floor((top + ground - sh * 0.03) / S)); y <= Math.min(h - 1, Math.ceil((top + ground + sh * 0.006) / S)); y++) touch[y * w + cx] = Math.round(255 * c);
   }
   const soft = (b: Buffer, s: number) => sharp(b, { raw: { width: w, height: h, channels: 1 } }).blur(Math.max(0.5, s / S)).toColourspace('b-w').raw().toBuffer();
-  const [a, b, wide] = [await soft(under, sh * 0.014), await soft(touch, sh * 0.007), await soft(under, sh * 0.06)];
+  const [a, b, wide, l] = [await soft(under, sh * 0.014), await soft(touch, sh * 0.007), await soft(under, sh * 0.06), await soft(lip, sh * 0.009)];
   const small = Buffer.alloc(w * h);
-  for (let i = 0; i < w * h; i++) small[i] = Math.round(255 * look.strength * (1 - (1 - 0.86 * (a[i] / 255)) * (1 - 0.9 * (b[i] / 255)) * (1 - 0.4 * (wide[i] / 255))));
+  for (let i = 0; i < w * h; i++) small[i] = Math.round(255 * look.strength * (1 - (1 - 0.86 * (a[i] / 255)) * (1 - 0.9 * (b[i] / 255)) * (1 - 0.4 * (wide[i] / 255)) * (1 - 0.7 * (l[i] / 255))));
   const all = await sharp(small, { raw: { width: w, height: h, channels: 1 } }).resize(OW, OH, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer();
   for (let x = 0; x < OW; x++) {
     const e = edge(x);
@@ -1002,6 +1066,6 @@ async function floorGlow(sharp: Sharp, rgb: Buffer, car: Buffer, sw: number, sh:
       col[o + 3] = Math.round(255 * strength * Math.max(0, 1 - (y - from) / (sh * 0.75)) * Math.min(1, (y - from) / (sh * 0.03)));
     }
   }
-  const m = await sharp(col, { raw: { width: OW, height: OH, channels: 4 } }).blur(Math.max(0.6, sh * 0.014)).raw().toBuffer();
+  const m = await sharp(col, { raw: { width: OW, height: OH, channels: 4 } }).blur(Math.max(0.6, sh * 0.035)).raw().toBuffer();
   for (let i = 0; i < OW * OH; i++) if (m[i * 4 + 3]) mix(rgb, i * 3, m[i * 4], m[i * 4 + 1], m[i * 4 + 2], m[i * 4 + 3] / 255);
 }

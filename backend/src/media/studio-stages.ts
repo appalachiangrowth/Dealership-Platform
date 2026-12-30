@@ -110,13 +110,15 @@ export function planStage(s: Stage, v: Stand): Plan {
   const ys = v.line.map((p) => p.y);
   const low = Math.max(...ys);
   const rise = Math.max(...v.line.filter((p) => !p.hangs).map((p) => p.y), low - 0.1) - Math.min(...ys);
+  // seen from the side, a rear tyre much higher than the front one means a camera high up: more of the stage's top is shown
+  const least = v.ratio > 1.9 ? Math.min(s.maxTilt, s.minTilt + Math.max(0, Math.min(0.5, (rise - 0.1) * 4))) : s.minTilt;
   for (const size of [1, 0.95, 0.9, 0.85, 0.8]) {
     const w = Math.min(s.W * s.maxW, s.H * s.maxH * v.ratio) * size;
     const h = w / v.ratio;
     const left = s.cx - w / 2;
     // from the front or the back only one end is seen, near the stage's front edge
     const corner = v.ratio < 1.5 ? 1 : Math.min(1, (rise * h) / (s.H * 0.055));
-    for (let tilt = s.minTilt; tilt <= s.maxTilt + 0.001; tilt += 0.05) {
+    for (let tilt = least; tilt <= s.maxTilt + 0.001; tilt += 0.05) {
       const cy = s.cy + s.drop - s.lift * (tilt - 1);
       let top = cy + s.front(s.cx) * tilt * (s.deep[0] + (s.deep[1] - s.deep[0]) * corner) - low * h;
       let over = 0;
