@@ -101,7 +101,7 @@ export const STAGES: Record<StageId, Stage> = {
 };
 
 /** the vehicle's outline: w / h, and the line its tyres stand on (0 … 1 of its width and height); hangs = the floor below a bumper */
-export type Stand = { ratio: number; line: { x: number; y: number; hangs?: boolean }[] };
+export type Stand = { ratio: number; line: { x: number; y: number; hangs?: boolean }[]; /** seen straight from the front or the back */ level?: boolean };
 export type Plan = { tilt: number; cy: number; left: number; top: number; w: number; h: number };
 
 /** the least tilt with which the vehicle stands on the stage */
@@ -111,7 +111,7 @@ export function planStage(s: Stage, v: Stand): Plan {
   const low = Math.max(...ys);
   const rise = Math.max(...v.line.filter((p) => !p.hangs).map((p) => p.y), low - 0.1) - Math.min(...ys);
   // seen from the side, a rear tyre much higher than the front one means a camera high up: more of the stage's top is shown
-  const least = v.ratio > 1.9 ? Math.min(s.maxTilt, s.minTilt + Math.max(0, Math.min(0.5, (rise - 0.1) * 4))) : s.minTilt;
+  const least = v.ratio > 1.9 ? Math.min(s.maxTilt, s.minTilt + Math.max(0, Math.min(0.5, (rise - 0.1) * 4))) : v.level ? s.minTilt + 0.45 : s.minTilt;
   for (const size of [1, 0.95, 0.9, 0.85, 0.8]) {
     const w = Math.min(s.W * s.maxW, s.H * s.maxH * v.ratio) * size;
     const h = w / v.ratio;
@@ -120,7 +120,7 @@ export function planStage(s: Stage, v: Stand): Plan {
     const corner = v.ratio < 1.5 ? 1 : Math.min(1, (rise * h) / (s.H * 0.055));
     for (let tilt = least; tilt <= s.maxTilt + 0.001; tilt += 0.05) {
       const cy = s.cy + s.drop - s.lift * (tilt - 1);
-      let top = cy + s.front(s.cx) * tilt * (s.deep[0] + (s.deep[1] - s.deep[0]) * corner) - low * h;
+      let top = cy + s.front(s.cx) * tilt * (s.deep[0] + (s.deep[1] - s.deep[0]) * (v.level ? 0.6 : corner)) - low * h;
       let over = 0;
       for (const p of v.line) over = Math.max(over, top + p.y * h - (cy + s.front(left + p.x * w) * tilt * (p.hangs ? 1.02 : 0.9)));
       top -= over;

@@ -19,6 +19,8 @@ export type ActDef = {
   /** shown to the AI: params and meaning */
   params: string;
   desc: string;
+  /** the request must mention this: keeps the AI from using it for something that only sounds alike */
+  needs?: RegExp;
 };
 
 /** Everything the bar can do. The prompt is built from this list. */
@@ -57,14 +59,9 @@ export const ACTIONS: ActDef[] = [
     desc: 'change opening hours, 24-hour times; list every day that changes (weekdays = mon–fri, weekend = sat + sun)',
   },
   { type: 'lead_email', scope: 'dealer', perm: 'settings', params: '{email: string}', desc: 'the email address new inquiries are sent to' },
-  { type: 'photo_branding', scope: 'dealer', perm: 'settings', params: '{on: boolean}', desc: 'turn the branding bands on vehicle photos on / off' },
+  { type: 'photo_branding', scope: 'dealer', perm: 'settings', params: '{on: boolean}', desc: 'turn the branding bands (logo / phone strips) on vehicle photos on / off; not the photo background', needs: /brand|band|logo|strip|overlay|watermark|frame/i },
 ];
 export const ACTION_BY_TYPE = new Map(ACTIONS.map((a) => [a.type, a]));
-
-/** pages the bar can open (portal paths are in the Dealer Portal) */
-export const PAGES = [
-  'inventory', 'add_vehicle', 'ai_add', 'import', 'facebook', 'marketplace', 'leads', 'cargurus', 'business', 'design', 'content', 'branding', 'blog', 'team', 'overview',
-];
 
 /** more than this many cars / leads in one request: one click on Confirm first */
 export const BULK_CONFIRM = 10;

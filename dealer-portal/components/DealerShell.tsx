@@ -269,6 +269,13 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
       ),
     }))
     .filter((g) => g.items.length);
+  // the command bar opens and explains the pages of this menu: a new item above is known there at once
+  const pages = [
+    ...visible.flatMap((g) => g.items.flatMap((i) => [...(i.group ? [] : [{ href: i.href, label: i.label }]), ...(i.sub || []).filter((s) => !s.soon && (!s.feature || tenant.features[s.feature] !== false)).map((s) => ({ href: s.href, label: s.label }))])),
+    ...(can('inventory') ? [{ href: '/dealer/inventory/new', label: 'Add vehicle' }] : []),
+    ...(can('inventory') && tenant.features.facebook !== false ? [{ href: '/dealer/facebook/marketplace', label: 'Facebook Marketplace' }] : []),
+    ...(support ? [] : [{ href: '/dealer/account', label: 'Change Password' }]),
+  ];
   // editors with a live website preview use the full width
   const wide = pathname.startsWith('/dealer/content') || (pathname.startsWith('/dealer/design') && !/^\/dealer\/design\/(pages|custom)/.test(pathname));
   const isActive = (href: string) => (href === '/dealer' ? pathname === '/dealer' : pathname.startsWith(href));
@@ -560,7 +567,7 @@ export function DealerShell({ children }: { children: React.ReactNode }) {
           {/* top bar on every page: the "Just tell it" AI command bar (also searches the inventory) + new inquiries */}
           {(can('inventory') || can('leads')) && (
           <header className="relative z-30 flex flex-wrap items-center gap-3 border-b border-[#E5E9F0] bg-white px-4 py-3 sm:px-7 lg:gap-4 lg:py-3.5">
-            {(can('inventory') || can('leads') || can('business') || can('settings')) && <CommandBar enabled={tenant.features.ai !== false} />}
+            {(can('inventory') || can('leads') || can('business') || can('settings')) && <CommandBar enabled={tenant.features.ai !== false} pages={pages} />}
             <div className="ml-auto hidden items-center gap-2 lg:flex">
               {can('leads') && (
                 <Link

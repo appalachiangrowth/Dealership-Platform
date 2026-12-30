@@ -38,7 +38,7 @@ type Cut = { zoom: number; rgba: Buffer; bw: number; bh: number; cutLeft: boolea
 type Sharp = NonNullable<Awaited<ReturnType<VehiclePhotoEnhancerService['loadSharp']>>>;
 
 /** exact tenant ids of the dealerships that have Our Studio. Photoroom has its own list (photoroom.service.ts) */
-const OWN_STUDIO_TENANTS: ReadonlySet<string> = new Set(['blue-motors', 'happy-motors', 'peerless-auto-sales']);
+export const OWN_STUDIO_TENANTS: ReadonlySet<string> = new Set(['blue-motors', 'happy-motors', 'peerless-auto-sales']);
 
 const WORK_MAX = 2400;
 const WORK_MIN = 1400;
@@ -298,16 +298,50 @@ export class OwnStudioService {
     return { buffer, width: w, height: h };
   }
 
+  /**
+   * Seen from the side by a camera that stood high and not quite square to the vehicle, one end lies much lower in the
+   * photo: on a level stage it seems to tip over. The whole vehicle is turned a few degrees back (never bent).
+   */
+  private async levelled(c: Cut): Promise<Cut> {
+    if (c.cutLeft || c.cutRight || c.cutBottom || c.bw / c.bh < 1.9) return c;
+    const sharp = (await this.enhancer.loadSharp()) as Sharp;
+    const w = 600;
+    const h = Math.max(1, Math.round((c.bh / c.bw) * w));
+    const small = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(w, h, { fit: 'fill' }).raw().toBuffer();
+    const angle = sideSlope(standing(small, w, h).line, c.bw / c.bh);
+    if (Math.abs(angle) < LEVEL_FROM) return c;
+    const picture = sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }) as unknown as { rotate(degrees: number, o: { background: { r: number; g: number; b: number; alpha: number } }): ReturnType<Sharp> };
+    const turned = await picture
+      .rotate(-Math.sign(angle) * Math.min(LEVEL_MAX, Math.abs(angle) * LEVEL_PART), { background: { r: 0, g: 0, b: 0, alpha: 0 } })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const { width: W, height: H } = turned.info;
+    let [x0, y0, x1, y1] = [W, H, -1, -1];
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++)
+        if (turned.data[(y * W + x) * 4 + 3] > 8) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          y1 = y;
+        }
+    if (x1 <= x0 || y1 <= y0) return c;
+    const [bw, bh] = [x1 - x0 + 1, y1 - y0 + 1];
+    const rgba = await sharp(turned.data, { raw: { width: W, height: H, channels: 4 } }).extract({ left: x0, top: y0, width: bw, height: bh }).raw().toBuffer();
+    return { ...c, rgba, bw, bh };
+  }
+
   /** the vehicle on a stage. The background keeps its own shape (not 4:3) */
-  private async composeStage(c: Cut, id: StageId): Promise<{ buffer: Buffer; width: number; height: number }> {
+  private async composeStage(cut: Cut, id: StageId): Promise<{ buffer: Buffer; width: number; height: number }> {
+    const c = await this.levelled(cut);
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
     const s: Stage = STAGES[id];
     // how it stands, read from a small copy
     const tw = 600;
     const th = Math.max(1, Math.round((c.bh / c.bw) * tw));
     const small = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(tw, th, { fit: 'fill' }).raw().toBuffer();
-    const { line } = standing(small, tw, th);
-    const p = planStage(s, { ratio: c.bw / c.bh, line });
+    const { line, floor } = standing(small, tw, th);
+    const p = planStage(s, { ratio: c.bw / c.bh, line, level: floor.level });
 
     // a side the photo cut off lies at the picture's edge: the background is cut there too
     let part = { x: 0, y: 0, w: s.W, h: s.H };
@@ -337,7 +371,7 @@ export class OwnStudioService {
     const scene = tiltStage(s, p, back, OW, OH, k);
 
     const car = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(sw, sh, { fit: 'fill', kernel: 'lanczos3' }).raw().toBuffer();
-    const { floor: g } = standing(car, sw, sh);
+    const g = enlarged(floor, tw, th, car, sw, sh);
     if (!c.cutBottom) {
       if (s.floor) await floorGlow(sharp, scene, car, sw, sh, left, OW, OH, (x) => (stageEdge(s, p, x / k) + s.side) * k, s.floor);
       // shadow and reflection end at the stage's edge
@@ -363,7 +397,8 @@ export class OwnStudioService {
   }
 
   /** the vehicle in the white studio, 4:3 */
-  private async compose(c: Cut): Promise<{ buffer: Buffer; width: number; height: number }> {
+  private async compose(cut: Cut): Promise<{ buffer: Buffer; width: number; height: number }> {
+    const c = await this.levelled(cut);
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
     const L = PLAIN;
     const aspect = 4 / 3;
@@ -381,7 +416,10 @@ export class OwnStudioService {
 
     const car = await sharp(c.rgba, { raw: { width: c.bw, height: c.bh, channels: 4 } }).resize(sw, sh, { fit: 'fill', kernel: 'lanczos3' }).raw().toBuffer();
     const flat = floorLine(car, sw, sh);
-    const { floor } = standing(car, sw, sh);
+    const pw = 600;
+    const ph = Math.max(1, Math.round((sh / sw) * pw));
+    const small = await sharp(car, { raw: { width: sw, height: sh, channels: 4 } }).resize(pw, ph, { fit: 'fill' }).raw().toBuffer();
+    const floor = enlarged(standing(small, pw, ph).floor, pw, ph, car, sw, sh);
     // straight from the front or the back the floor is level; else the line through the tyres
     const g = floor.level ? floor : { ...flat, low: floor.low };
     const layers: Record<string, unknown>[] = [];
@@ -819,6 +857,7 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
     }
     return n > 0 && sum / n < 90;
   };
+  const lowest = low.reduce((a, b) => Math.max(a, b), 0);
   // black, and as narrow as a tyre; a bumper is wide
   const tyre = (x: number) => {
     const around = Math.round(sw * 0.012);
@@ -827,7 +866,7 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
     let b = x;
     while (a > first && Math.abs(low[a - 1] - low[x]) <= sh * 0.02) a--;
     while (b < last && Math.abs(low[b + 1] - low[x]) <= sh * 0.02) b++;
-    return b - a < sw * 0.2;
+    return b - a < sw * (low[x] > lowest - sh * 0.03 ? 0.13 : 0.2); // the lowest edge is often a dark bumper
   };
   let at: { x: number; y: number; hangs?: boolean }[] = [];
   const higher: { x: number; y: number }[] = [];
@@ -871,10 +910,15 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
     }
   const front = headOn(low, at.filter((q) => tyre(q.x)).map((q) => q.x), first, last, sw, sh);
   if (front) return front;
+  at = at.sort((p, q) => p.x - q.x).map((q) => (tyre(q.x) ? q : { x: q.x, y: q.y + sh * HANG, hangs: true }));
+  // seen from the corner: beyond the bumper, away from the tyres, is no tyre but the bumper's other corner. It hangs too
+  if (!long)
+    for (const end of [at, [...at].reverse()]) {
+      const next = end.findIndex((q) => q.hangs);
+      if (next === 1 && end.slice(2).some((q) => !q.hangs)) Object.assign(end[0], { y: end[0].y + sh * HANG, hangs: true });
+    }
   // tyres of the far side stand above the line between their neighbours
   at = at
-    .sort((p, q) => p.x - q.x)
-    .map((q) => (tyre(q.x) ? q : { x: q.x, y: q.y + sh * HANG, hangs: true }))
     .reduce<{ x: number; y: number; hangs?: boolean }[]>((h, q) => {
       while (h.length > 1) {
         const [a, b] = [h[h.length - 2], h[h.length - 1]];
@@ -901,9 +945,44 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
   return { floor: { low, ground, first, last }, line: at.map((q) => ({ x: q.x / sw, y: q.y / sh, hangs: q.hangs })) };
 }
 
+/** the floor read from a small copy (w × h), for the vehicle at its full size: the shadow lies where the vehicle was placed */
+function enlarged(f: Floor, w: number, h: number, car: Buffer, sw: number, sh: number): Floor {
+  const { low: outline } = groundLine(car, sw, sh);
+  let first = 0;
+  while (first < sw - 1 && outline[first] < 0) first++;
+  let last = sw - 1;
+  while (last > first && outline[last] < 0) last--;
+  const low = withoutStraps(outline, first, last, sw, sh);
+  const ground = new Float32Array(sw);
+  for (let x = 0; x < sw; x++) {
+    const at = Math.max(f.first, Math.min(f.last, ((x + 0.5) * w) / sw - 0.5));
+    const i = Math.min(w - 2, Math.floor(at));
+    ground[x] = Math.max(low[x], ((f.ground[i] + (f.ground[i + 1] - f.ground[i]) * (at - i)) * sh) / h);
+  }
+  if (f.level) return { low, ground, first: Math.max(first, Math.round((f.first * sw) / w)), last: Math.min(last, Math.round((f.last * sw) / w)), level: true };
+  return { low, ground, first, last };
+}
+
 /** a bumper's height above the floor below it, as a part of the vehicle's height in the picture: seen from the corner / straight on */
-const HANG = 0.085;
-const HANG_FRONT = 0.035;
+const HANG = 0.115;
+const HANG_FRONT = 0.085;
+
+/** levelled(): from this slope of the wheels on (degrees), this part of it, at most so far */
+const LEVEL_FROM = 2;
+const LEVEL_PART = 0.6;
+const LEVEL_MAX = 5;
+
+/** how far the line through both wheels slopes in the photo, in degrees (> 0: the right end is lower); 0 when it isn't a side view */
+function sideSlope(line: Stand['line'], ratio: number): number {
+  const feet = line.filter((p) => !p.hangs);
+  if (feet.length < 2) return 0;
+  const low = feet.reduce((a, b) => (b.y > a.y ? b : a));
+  const other = feet.reduce((a, b) => (Math.abs(b.x - low.x) > Math.abs(a.x - low.x) ? b : a));
+  const side = Math.sign(other.x - low.x);
+  // a tyre well on the other side of the lowest one: seen from the corner
+  if (Math.abs(other.x - low.x) < 0.5 || feet.some((p) => (low.x - p.x) * side > 0.25)) return 0;
+  return (-side * Math.atan((low.y - other.y) / ratio / Math.abs(other.x - low.x)) * 180) / Math.PI;
+}
 
 /** the outline without thin things that hang down (a tow strap, a cable): they are no tyre and don't lower the floor */
 function withoutStraps(low: Int32Array, first: number, last: number, sw: number, sh: number): Int32Array {
@@ -939,10 +1018,10 @@ function headOn(low: Int32Array, tyres: number[], first: number, last: number, s
   if (corner(0.08) > sh * 0.17 || corner(0.92) > sh * 0.17) return null;
   if (tyres.some((x) => x > a + wide * 0.25 && x < b - wide * 0.25)) return null;
   const ground = new Float32Array(low.length);
-  const y = Math.min(deep + 1 + sh * HANG_FRONT, sh * 1.06);
+  const y = Math.min(deep + 1 + sh * HANG_FRONT, sh * 1.1);
   for (let x = first; x <= last; x++) {
     const u = Math.min(1, Math.abs((2 * (x - a)) / wide - 1));
-    ground[x] = Math.max(low[x], y - sh * 0.03 * u ** 4);
+    ground[x] = Math.max(low[x], y - sh * (0.015 * u ** 2 + 0.05 * u ** 10));
   }
   const at = (x: number, hangs: boolean) => ({ x: x / sw, y: ground[Math.round(x)] / sh, hangs });
   return { floor: { low, ground, first: a, last: b, level: true }, line: [at(a + wide * 0.1, false), at((a + b) / 2, true), at(b - wide * 0.1, false)] };
@@ -967,7 +1046,7 @@ async function lightLines(sharp: Sharp, rgb: Buffer, W: number, H: number, s: St
 }
 
 /** how much light comes in under the vehicle at the floor line */
-const UNDER_LIGHT = 0.42;
+const UNDER_LIGHT = 0.4;
 
 /** one column of the soft dark line below the vehicle's lower edge (y), at 1/S size */
 function lipBelow(lip: Buffer, w: number, h: number, cx: number, S: number, y: number, sh: number, strength: number) {
@@ -994,8 +1073,17 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
     const low = Math.min(f.low[x], ground);
     const gap = Math.max(1, ground - low);
     for (let y = Math.max(0, Math.floor((top + low - sh * 0.06) / S)); y <= Math.min(h - 1, Math.ceil((top + ground) / S)); y++) {
-      const t = Math.max(0, Math.min(1, ((y * S - top - low) / gap - 0.45) / 0.6));
+      const t = Math.max(0, Math.min(1, ((y * S - top - low) / gap - 0.6) / 0.45));
       under[y * w + cx] = Math.round(255 * end * (1 - UNDER_LIGHT * t * t * (3 - 2 * t) * Math.min(1, gap / (sh * 0.05))));
+    }
+    // straight on, the tyres stand behind the corners of the bumper: dark down to the floor there, round at the bottom
+    if (f.level) {
+      const u = Math.abs((2 * (x - f.first)) / (f.last - f.first) - 1);
+      const off = Math.abs(u - 0.76) / 0.13;
+      if (off < 1) {
+        const foot = ground + sh * 0.004 - sh * 0.03 * (1 - Math.sqrt(1 - off * off));
+        for (let y = Math.floor((top + low - sh * 0.02) / S); y <= Math.min(h - 1, Math.ceil((top + foot) / S)); y++) touch[y * w + cx] = 235;
+      }
     }
     lipBelow(lip, w, h, cx, S, top + low, sh, end * Math.min(1, gap / (sh * 0.02)));
     const c = Math.exp(-(ground - f.low[x]) / (sh * 0.012));

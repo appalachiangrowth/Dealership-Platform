@@ -6,7 +6,9 @@
  * "Open Saturdays 9 to 5", "Mark the 2021 Civic as sold", "Post the Escape to Facebook Marketplace",
  * "Which cars have fewer than 5 photos?", or simply search ("2019 Camry", a VIN, a stock number).
  * Simple changes run straight away and show "Done — …" with Undo and a link to the setting; deleting or changing
- * many things at once shows the changes first and waits for one click on Confirm. The page that shows the data
+ * many things at once shows the changes first and waits for one click on Confirm. A page is only opened when the dealer
+ * asks for one; what the bar can't do it says here, with a button to where it is done. It knows new features by itself:
+ * the menu (DealerShell) and the buttons of the open page go along with every request. The page that shows the data
  * reloads it at once ("portal-data-changed").
  */
 import Link from 'next/link';
@@ -14,6 +16,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { AlertTriangle, Check, CheckCircle2, Loader2, Mic, Search, Sparkles, Square, Trash2, X } from 'lucide-react';
 import { aiApi, extractAudio } from '@/lib/ai';
+import { api } from '@/lib/api';
 import { useToast } from './toast';
 import { cx } from './ui';
 
@@ -25,10 +28,11 @@ type Change = {
 type Result = { executed?: boolean; changes: Change[]; errors: string[]; notes?: string[]; undo?: boolean; summary?: string; areas?: string[]; link?: { href: string; label: string } | null };
 type CarLite = { id: string; name: string; stock: string; ext: string; price: number | null; status: string; photos: number };
 type Plan = {
-  intent: 'action' | 'question' | 'search' | 'navigate' | 'unclear';
+  intent: 'action' | 'question' | 'search' | 'navigate' | 'cannot' | 'unclear';
   reply: string;
   search: string;
-  page: string;
+  /** cannot: the button on this page that does it */
+  control?: string;
   car_ids: string[];
   cars: CarLite[];
   actions: unknown[];
@@ -58,32 +62,79 @@ const EXAMPLES = [
   'Which cars have fewer than 5 photos?',
 ];
 
-const PAGE_URL: Record<string, string> = {
-  inventory: '/dealer/inventory',
-  add_vehicle: '/dealer/inventory/ai',
-  ai_add: '/dealer/inventory/ai',
-  facebook: '/dealer/facebook',
-  marketplace: '/dealer/facebook/marketplace',
-  import: '/dealer/inventory/import',
-  branding: '/dealer/content/branding',
-  leads: '/dealer/leads',
-  cargurus: '/dealer/cargurus',
-  business: '/dealer/business',
-  design: '/dealer/design',
-  content: '/dealer/content',
-  blog: '/dealer/blog',
-  team: '/dealer/team',
-  overview: '/dealer',
-};
+export type PortalPage = { href: string; label: string };
+
+const plain = (t: string) =>
+  t
+    .toLowerCase()
+    .replace(/&/g, ' ')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .replace(/\b(and|page|the|my|our)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** "Blog & News", "open leads", "go to the CarGurus page": a page of the menu, without asking the AI */
+function namedPage(text: string, pages: PortalPage[]): PortalPage | null {
+  const said = text.trim().replace(/^(please\s+)?(open|go to|goto|take me to|show me|show|view)\s+/i, '');
+  const name = plain(said);
+  if (!name) return null;
+  const same = pages.find((p) => plain(p.label) === name);
+  if (same || said === text.trim()) return same || null;
+  // "open …" with only a part of the name
+  const hits = pages.filter((p) => name.split(' ').every((w) => plain(p.label).split(' ').includes(w)));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+const onScreen = (el: HTMLElement) => el.offsetParent !== null;
+const labelOf = (el: HTMLElement) => (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+const CONTROLS = 'button, a, h2, h3, [role="tab"], [role="switch"]';
+
+/** the buttons and sections of the page that is open (not its rows of data) */
+function screenNow(): { path: string; controls: string[]; dirty: boolean } {
+  const path = window.location.pathname.replace(/^.*?(?=\/dealer(\/|$))/, '');
+  const controls = new Set<string>();
+  // customers' names and deals stay here
+  if (!/^\/dealer\/(leads|deals)/.test(path))
+    document.querySelectorAll<HTMLElement>('main').forEach((m) =>
+      m.querySelectorAll<HTMLElement>(CONTROLS).forEach((el) => {
+        if (controls.size >= 60 || el.closest('tr, li') || !onScreen(el)) return;
+        const t = labelOf(el);
+        if (t.length > 2 && t.length <= 60) controls.add(t);
+      }),
+    );
+  return { path, controls: [...controls], dirty: unsaved() };
+}
+
+/** a form on this page has changes that are not saved (it would warn before the browser leaves) */
+function unsaved(): boolean {
+  const e = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(e);
+  return e.defaultPrevented;
+}
+
+/** scrolls to a button of this page and lights it up */
+function pointTo(label: string): boolean {
+  const el = Array.from(document.querySelectorAll<HTMLElement>('main button, main a, main h2, main h3, main [role="tab"], main [role="switch"]')).find((x) => onScreen(x) && labelOf(x) === label);
+  if (!el) return false;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (el.matches('button, a')) el.focus({ preventScroll: true });
+  el.animate(
+    [{ boxShadow: '0 0 0 0 rgba(124,58,237,0)' }, { boxShadow: '0 0 0 5px rgba(124,58,237,0.75)' }, { boxShadow: '0 0 0 0 rgba(124,58,237,0)' }],
+    { duration: 900, iterations: 4 },
+  );
+  return true;
+}
 
 /** A plain search (a VIN, a stock number, "2019 Camry") doesn't need the AI. */
 const ACTION_WORDS =
   /\b(sold|sell|price|prices|lower|raise|increase|reduce|drop|cut|mark|feature|featured|unfeature|draft|drafts|publish|unpublish|post|facebook|marketplace|cargurus|feed|feeds|turn|enable|disable|switch|stop|start|on|off|phone|number|email|address|hours|open|closed|closing|opening|lead|leads|inquir\w*|branding|logo|name|which|what|how|many|much|show|list|delete|remove|hide|change|set|update|make|add|go|older|over|under|days|photos?|average|total|cheapest|most|least|newest|oldest)\b|\?/i;
 const looksLikeSearch = (t: string) => !ACTION_WORDS.test(t) && t.split(/\s+/).length <= 4;
+/** surely a vehicle: a VIN, a stock number or a model year */
+const surelyVehicle = (t: string) => /\b((19|20)\d\d|[A-HJ-NPR-Z0-9]{17}|[A-Z]{0,4}-?\d{3,})\b/i.test(t);
 
 const money = (n: number | null) => (n == null ? '' : `$${Math.round(n).toLocaleString('en-US')}`);
 
-export function CommandBar({ enabled = true }: { enabled?: boolean }) {
+export function CommandBar({ enabled = true, pages = [] }: { enabled?: boolean; pages?: PortalPage[] }) {
   const router = useRouter();
   const pathname = usePathname();
   const toast = useToast();
@@ -150,23 +201,30 @@ export function CommandBar({ enabled = true }: { enabled?: boolean }) {
     setError('');
     setPlan(null);
     setFocus(false);
-    if (!enabled || looksLikeSearch(t)) {
+    const page = namedPage(t, pages);
+    if (page) {
+      openPage(t, { href: page.href, label: `Open ${page.label}` }, `Opening ${page.label}.`);
+      return;
+    }
+    const search = looksLikeSearch(t);
+    if (!enabled || (search && surelyVehicle(t))) {
       searchInventory(t);
       return;
     }
     setBusy(true);
     try {
-      const r = await aiApi<Plan>('command', { text: t });
+      // a few words: a vehicle when the inventory has it, anything else is for the AI
+      if (search && (await api<{ total?: number }>(`/dealer/vehicles?q=${encodeURIComponent(t)}&pageSize=1`).catch(() => null))?.total) {
+        searchInventory(t);
+        return;
+      }
+      const r = await aiApi<Plan>('command', { text: t, pages, screen: screenNow() });
       if (r.intent === 'search') {
         searchInventory(r.search || t);
         return;
       }
-      if (r.intent === 'navigate' && r.page && PAGE_URL[r.page]) {
-        const id = r.car_ids[0];
-        const url = r.page === 'facebook' && id ? `${PAGE_URL.facebook}?vehicle=${encodeURIComponent(id)}` : PAGE_URL[r.page];
-        toast.ok(r.reply || 'Opening…');
-        setText('');
-        router.push(url);
+      if (r.intent === 'navigate' && r.link) {
+        openPage(t, r.link, r.reply || 'Opening…');
         return;
       }
       // it was done straight away
@@ -187,6 +245,19 @@ export function CommandBar({ enabled = true }: { enabled?: boolean }) {
     } finally {
       setBusy(false);
     }
+  };
+
+  /** they asked for a page. With changes that are not saved it waits for a click */
+  const openPage = (t: string, link: { href: string; label: string }, msg: string) => {
+    if (unsaved()) {
+      setPlan({ intent: 'cannot', reply: 'You have changes on this page that are not saved yet. Save them first, or open the page anyway.', search: '', car_ids: [], cars: [], actions: [], changes: [], errors: [], link });
+      setPlanText(t);
+      return;
+    }
+    toast.ok(msg);
+    setText('');
+    setPlan(null);
+    router.push(link.href);
   };
 
   /** after a change: "Done — …" with Undo / View, and the page showing that data reloads it */
@@ -415,6 +486,33 @@ export function CommandBar({ enabled = true }: { enabled?: boolean }) {
               </Link>
             )}
 
+            {plan.intent === 'cannot' && (plan.control || plan.link) && (
+              <div className="flex flex-wrap gap-2">
+                {plan.control && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const label = plan.control || '';
+                      setPlan(null);
+                      if (!pointTo(label)) toast.error(`“${label}” is not on this page anymore.`);
+                    }}
+                    className="inline-flex min-h-[36px] items-center rounded-lg bg-[#7C3AED] px-3.5 text-[13px] font-semibold text-white hover:bg-[#6D28D9]"
+                  >
+                    Show me “{plan.control}”
+                  </button>
+                )}
+                {plan.link && (
+                  <Link
+                    href={plan.link.href}
+                    onClick={() => setPlan(null)}
+                    className="inline-flex min-h-[36px] items-center rounded-lg border border-[#CBD5E1] bg-white px-3.5 text-[13px] font-semibold text-[#0F172A] hover:bg-[#F8FAFC]"
+                  >
+                    {plan.link.label}
+                  </Link>
+                )}
+              </div>
+            )}
+
             {(plan.intent === 'question' || plan.intent === 'unclear') && plan.cars.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {plan.cars.slice(0, 24).map((c) => (
@@ -432,8 +530,8 @@ export function CommandBar({ enabled = true }: { enabled?: boolean }) {
                 {plan.cars.length > 24 && <span className="text-xs text-[#64748B]">+{plan.cars.length - 24} more</span>}
               </div>
             )}
-            {plan.intent === 'unclear' && <span className="text-[13px] text-[#64748B]">Try being more specific, e.g. add the year, color or stock number.</span>}
-            {plan.intent !== 'action' && plan.intent !== 'navigate' && (
+            {plan.intent === 'unclear' && plan.cars.length > 0 && <span className="text-[13px] text-[#64748B]">Try being more specific, e.g. add the year, color or stock number.</span>}
+            {(plan.intent === 'question' || plan.intent === 'unclear') && (
               <div>
                 <button type="button" onClick={() => searchInventory(plan.search || planText)} className="text-[13px] font-semibold text-[#1D4ED8] hover:underline">
                   Search the inventory for “{plan.search || planText}” →
