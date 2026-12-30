@@ -154,7 +154,8 @@ export function LinkField({ value, onChange, label = 'Goes to' }: { value: strin
   const [custom, setCustom] = useState(!known && !!value);
   return (
     <Field label={label}>
-      <div className="flex gap-2">
+      {/* one below the other: the editor column is narrow, and an address needs the full width */}
+      <div className="space-y-2">
         <Select
           value={custom ? '__custom' : value || ''}
           onChange={(e) => {
@@ -166,7 +167,6 @@ export function LinkField({ value, onChange, label = 'Goes to' }: { value: strin
               onChange(e.target.value);
             }
           }}
-          className="w-44 shrink-0"
         >
           <option value="">— choose —</option>
           {LINKS.map(([v, l]) => (
@@ -176,7 +176,7 @@ export function LinkField({ value, onChange, label = 'Goes to' }: { value: strin
           ))}
           <option value="__custom">Other address…</option>
         </Select>
-        {custom && <Input value={value} onChange={(e) => onChange(e.target.value)} placeholder="https://…, /other-page or #pa-s-2" />}
+        {custom && <Input value={value} onChange={(e) => onChange(e.target.value)} placeholder="https://…, /other-page or #pa-s-2" aria-label="Address" />}
       </div>
     </Field>
   );
@@ -189,17 +189,22 @@ function Buttons({ s, set, max = 2 }: { s: Section; set: SetFn; max?: number }) 
     <div className="space-y-2">
       <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Buttons</div>
       {list.map((b, i) => (
-        <div key={i} className="rounded-lg border border-slate-200 p-3">
-          <div className="mb-2 flex items-center gap-2">
-            <Input value={b.label} onChange={(e) => upd(i, { label: e.target.value })} placeholder="Button text" />
-            <Select value={b.style || (i === 0 ? 'primary' : 'ghost')} onChange={(e) => upd(i, { style: e.target.value })} className="w-32 shrink-0">
-              <option value="primary">Filled</option>
-              <option value="ghost">Outline</option>
-            </Select>
-            <button type="button" onClick={() => set({ buttons: list.filter((_, j) => j !== i) })} className="p-1 text-slate-400 hover:text-red-600">
+        <div key={i} className="space-y-3 rounded-lg border border-slate-200 p-3">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>Button {i + 1}</span>
+            <button type="button" title="Remove button" aria-label={`Remove button ${i + 1}`} onClick={() => set({ buttons: list.filter((_, j) => j !== i) })} className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600">
               <X className="h-4 w-4" />
             </button>
           </div>
+          <Field label="Button text">
+            <Input value={b.label} onChange={(e) => upd(i, { label: e.target.value })} placeholder="e.g. View Inventory" />
+          </Field>
+          <Field label="Style">
+            <Select value={b.style || (i === 0 ? 'primary' : 'ghost')} onChange={(e) => upd(i, { style: e.target.value })}>
+              <option value="primary">Filled</option>
+              <option value="ghost">Outline</option>
+            </Select>
+          </Field>
           <LinkField value={b.link} onChange={(v) => upd(i, { link: v })} />
         </div>
       ))}
@@ -370,13 +375,15 @@ function ContentFields({ s, set }: { s: Section; set: SetFn }) {
           <div key={b.id} className="space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
             <div className="flex items-center gap-2">
               <HeadingIcon className="h-4 w-4 shrink-0 text-slate-400" />
-              <Select value={b.level} onChange={(e) => patch(i, { level: e.target.value })} className="w-36 shrink-0 py-1.5 text-xs" aria-label="Heading level">
-                {LEVELS.map(([v, l]) => (
-                  <option key={v} value={v}>
-                    {l}
-                  </option>
-                ))}
-              </Select>
+              <div className="w-36 shrink-0">
+                <Select value={b.level} onChange={(e) => patch(i, { level: e.target.value })} className="py-1.5 text-xs" aria-label="Heading level">
+                  {LEVELS.map(([v, l]) => (
+                    <option key={v} value={v}>
+                      {l}
+                    </option>
+                  ))}
+                </Select>
+              </div>
               <div className="ml-auto">{tools(i)}</div>
             </div>
             <RichTextInlineEditor
