@@ -12,9 +12,9 @@ import type { VehicleBox } from './own-studio.service.js';
  * storage/ai-cache/photos, which is git-ignored), so no photo is paid for twice. Anything the AI is not sure of counts as
  * non_exterior. An open door photographed from outside, with the ground around it, counts as exterior (view open_door).
  */
-export type PhotoKind = { type: 'exterior' | 'non_exterior'; view: string; box: VehicleBox | null };
+export type PhotoKind = { type: 'exterior' | 'non_exterior'; view: string; box: VehicleBox | null; others?: VehicleBox[] };
 
-const VERSION = 'v3'; // change it with the prompt: old answers are not used anymore
+const VERSION = 'v5'; // change it with the prompt: old answers are not used anymore
 const DIR = join(process.cwd(), 'storage', 'ai-cache', 'photos');
 /** an open door needs at least this much ground in the picture, in % (seats seen through a door opening have almost none) */
 const DOOR_GROUND = 10;
@@ -34,9 +34,10 @@ Every other photo is neither of the two:
 If you are not sure that it is an exterior or open_door photo, do not call it that.
 
 For "exterior" photos (not for open_door) also give "box": [ymin, xmin, ymax, xmax] around the ONE vehicle that is for sale (the main one, not cars parked behind it), tight, with mirrors, wheels and antenna inside, in 0-1000 of the picture's height and width.
+For "exterior" photos also give "others": the OTHER vehicles that touch the main vehicle's outline in the picture, or that are partly hidden behind it (a roof or hood showing above its bed, hood or trunk, a car right beside it). One box each, in the same form, around ONLY the part of that other vehicle that is visible: the box ends where the main vehicle begins. Look carefully in dark photos, where both have almost the same color. A sign, a shop window or another part of a building seen directly above the main vehicle's cab, bed or hood belongs to "others" too. Parts of the main vehicle itself (mirrors, bed cap, roof rack, spoiler, load) are never "others". Leave out vehicles that stand clear of it. [] when there are none.
 For "open_door" photos also give "ground": how much of the whole picture is ground or pavement outside the vehicle, in percent (0-100). Only count what you really see.
 
-Reply with ONLY this JSON: {"photos":[{"n":1,"view":"exterior","box":[120,80,910,960]},{"n":2,"view":"dashboard"},{"n":3,"view":"open_door","ground":30}]}`;
+Reply with ONLY this JSON: {"photos":[{"n":1,"view":"exterior","box":[120,80,910,960],"others":[[150,20,240,190]]},{"n":2,"view":"dashboard"},{"n":3,"view":"open_door","ground":30}]}`;
 
 @Injectable()
 export class PhotoClassifierService {
@@ -93,7 +94,7 @@ export class PhotoClassifierService {
     const sharp = await this.enhancer.loadSharp();
     if (!sharp) throw new Error('the "sharp" package is not installed on the server');
     const small = await Promise.all(photos.map(async (p) => (await sharp(p, { failOn: 'none' }).rotate().resize(640, 640, { fit: 'inside', withoutEnlargement: true }).removeAlpha().jpeg({ quality: 78 }).toBuffer()).toString('base64')));
-    const maxTokens = 200 + 70 * photos.length;
+    const maxTokens = 200 + 160 * photos.length;
     let text: string;
     if (c.oai) {
       const parts = small.flatMap((data, i) => [
@@ -145,19 +146,23 @@ export class PhotoClassifierService {
 export function readAnswer(raw: unknown, count: number): (PhotoKind | null)[] {
   const out: (PhotoKind | null)[] = Array.from({ length: count }, () => null);
   const list = (raw as { photos?: unknown })?.photos;
-  for (const x of Array.isArray(list) ? (list as { n?: unknown; view?: unknown; box?: unknown; ground?: unknown }[]) : []) {
+  for (const x of Array.isArray(list) ? (list as { n?: unknown; view?: unknown; box?: unknown; ground?: unknown; others?: unknown }[]) : []) {
     const n = Math.trunc(Number(x?.n));
     if (!(n >= 1 && n <= count)) continue;
     const v = String(x.view ?? '').trim().toLowerCase();
     let view = VIEWS.includes(v) ? v : 'other';
     if (view === 'open_door' && !(Number(x.ground) >= DOOR_GROUND)) view = 'interior';
-    out[n - 1] = { type: view === 'exterior' || view === 'open_door' ? 'exterior' : 'non_exterior', view, box: view === 'exterior' ? readBox(x.box) : null };
+    out[n - 1] = { type: view === 'exterior' || view === 'open_door' ? 'exterior' : 'non_exterior', view, box: view === 'exterior' ? readBox(x.box) : null, others: view === 'exterior' ? readOthers(x.others) : [] };
   }
   return out;
 }
 
-function readBox(b: unknown): VehicleBox | null {
+function readOthers(list: unknown): VehicleBox[] {
+  return (Array.isArray(list) ? list : []).slice(0, 6).flatMap((b) => readBox(b, 0.015, 0.015) || []);
+}
+
+function readBox(b: unknown, minW = 0.15, minH = 0.1): VehicleBox | null {
   if (!Array.isArray(b) || b.length !== 4) return null;
   const [y0, x0, y1, x1] = b.map((v) => Math.max(0, Math.min(1, Number(v) / 1000)));
-  return [y0, x0, y1, x1].every(Number.isFinite) && x1 - x0 > 0.15 && y1 - y0 > 0.1 ? { x0, y0, x1, y1 } : null;
+  return [y0, x0, y1, x1].every(Number.isFinite) && x1 - x0 > minW && y1 - y0 > minH ? { x0, y0, x1, y1 } : null;
 }

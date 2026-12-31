@@ -16,6 +16,8 @@ type Tensor = { data: ArrayLike<number>; dims: readonly number[] };
 type Session = { inputNames: readonly string[]; outputNames: readonly string[]; run(f: Record<string, unknown>): Promise<Record<string, Tensor>>; release?(): Promise<void> };
 type Ort = { Tensor: new (type: string, data: Float32Array | BigInt64Array, dims: number[]) => unknown; InferenceSession: { create(path: string, o?: Record<string, unknown>): Promise<Session> } };
 export type PixelBox = { x0: number; y0: number; x1: number; y1: number };
+/** 1 / 0 per pixel; null = not found or not sure. others = the parts of other vehicles in the boxes that were given */
+export type Found = { car: Uint8Array | null; others: Uint8Array | null };
 
 @Injectable()
 export class VehicleFinderService {
@@ -33,8 +35,8 @@ export class VehicleFinderService {
    * cut-out (0 … 255): it has the door's edges, but it also leaves out dark parts of the cabin. So the points to ask for
    * are outside it, and an answer only counts when it looks like the ground at the bottom of the photo. Never throws.
    */
-  ground(rgb: Buffer, W: number, H: number, car: Buffer): Promise<Uint8Array | null> {
-    return this.run(rgb, W, H, async ({ ask, px, w, h, sharp }) => {
+  async ground(rgb: Buffer, W: number, H: number, car: Buffer): Promise<Uint8Array | null> {
+    const [ground] = await this.run(rgb, W, H, async ({ ask, px, w, h, sharp }) => {
       const n = w * h;
       const small = await sharp(car, { raw: { width: W, height: H, channels: 1 } }).resize(w, h, { fit: 'fill' }).toColourspace('b-w').raw().toBuffer();
       const edge = Math.round(w * 0.015);
@@ -62,25 +64,27 @@ export class VehicleFinderService {
         found.push({ a: best, colour, y: p.y });
       }
       const main = found.filter((f) => f.y > h * 0.6).sort((a, b) => b.a.score - a.a.score)[0];
-      if (!main) return null;
+      if (!main) return [null];
       const same = found.filter((f) => f.colour.reduce((s, v, c) => s + Math.abs(v - main.colour[c]), 0) < 75);
       const soft = Buffer.alloc(n);
       for (const f of same) for (let i = 0; i < n; i++) soft[i] = Math.max(soft[i], Math.round(255 * f.a.soft[i]));
-      return soft;
+      return [soft];
     });
+    return ground ?? null;
   }
 
-  /** the object in the box, 1 / 0 per pixel (W × H); null = not available or not sure. Never throws. */
-  find(rgb: Buffer, W: number, H: number, box: PixelBox): Promise<Uint8Array | null> {
-    return this.run(rgb, W, H, ({ ask, w, h, k }) => this.vehicle(ask, w, h, k, box));
+  /** the vehicle in the box, and what is in the boxes of other vehicles right behind or beside it (W × H). Never throws. */
+  async find(rgb: Buffer, W: number, H: number, box: PixelBox, others: PixelBox[] = []): Promise<Found> {
+    const [car, more] = await this.run(rgb, W, H, async ({ ask, w, h, k }) => [await this.vehicle(ask, w, h, k, box), await this.others(ask, w, h, k, others)]);
+    return { car: car ?? null, others: more ?? null };
   }
 
-  /** loads the model for one photo; job gives a soft mask of w × h (the size the model works at) */
-  private async run(rgb: Buffer, W: number, H: number, job: (m: { ask: Ask; px: Buffer; w: number; h: number; k: number; sharp: Sharp }) => Promise<Buffer | null>): Promise<Uint8Array | null> {
+  /** loads the model for one photo; job gives soft masks of w × h (the size the model works at). [] = did not work */
+  private async run(rgb: Buffer, W: number, H: number, job: (m: { ask: Ask; px: Buffer; w: number; h: number; k: number; sharp: Sharp }) => Promise<(Buffer | null)[]>): Promise<(Uint8Array | null)[]> {
     if (!this.available()) {
       if (!this.warned) this.log.warn('the EfficientSAM model is not downloaded (run: npm run photo-model): cars parked behind may stick to the vehicle');
       this.warned = true;
-      return null;
+      return [];
     }
     const open: Session[] = [];
     try {
@@ -125,16 +129,44 @@ export class VehicleFinderService {
           return { soft, score, area };
         });
       };
-      const soft = await job({ ask, px, w, h, k, sharp });
-      if (!soft) return null;
-      const big = await sharp(soft, { raw: { width: w, height: h, channels: 1 } }).resize(W, H, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer();
-      return big.length === W * H ? Uint8Array.from(big, (v) => (v >= 128 ? 1 : 0)) : null;
+      const out: (Uint8Array | null)[] = [];
+      for (const soft of await job({ ask, px, w, h, k, sharp })) {
+        const big = soft && (await sharp(soft, { raw: { width: w, height: h, channels: 1 } }).resize(W, H, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer());
+        out.push(big && big.length === W * H ? Uint8Array.from(big, (v) => (v >= 128 ? 1 : 0)) : null);
+      }
+      return out;
     } catch (e) {
       this.log.warn(`not used: ${(e as Error).message}`);
-      return null;
+      return [];
     } finally {
       for (const s of open) await s.release?.().catch(() => undefined);
     }
+  }
+
+  /**
+   * Other vehicles, each asked for by its box. The box often reaches a little into the vehicle for sale, and then the
+   * answer may take a piece of that along; so it is asked for with a lower edge further up too, and the answer that fits its
+   * box best counts.
+   */
+  private async others(ask: Ask, w: number, h: number, k: number, boxes: PixelBox[]): Promise<Buffer | null> {
+    let all: Buffer | null = null;
+    for (const b of boxes) {
+      let best: Answer | null = null;
+      let most = 0;
+      for (const cut of [0, 0.15, 0.35]) {
+        const [x0, y0, x1] = [b.x0 * k, b.y0 * k, b.x1 * k];
+        const y1 = y0 + (b.y1 - b.y0) * k * (1 - cut);
+        const frame = { x0, y0, x1, y1 };
+        for (const a of await ask([...corners(frame), { x: (x0 + x1) / 2, y: y0 + (y1 - y0) * 0.45, label: 1 }])) {
+          const fit = a.score >= 0.7 ? fits(a.soft, frame, w, h) : 0;
+          if (fit >= 0.5 && fit * a.score > most) [best, most] = [a, fit * a.score];
+        }
+      }
+      if (!best) continue;
+      all ??= Buffer.alloc(w * h);
+      for (let i = 0; i < all.length; i++) all[i] = Math.max(all[i], Math.round(255 * best.soft[i]));
+    }
+    return all;
   }
 
   private async vehicle(ask: Ask, w: number, h: number, k: number, box: PixelBox): Promise<Buffer | null> {
@@ -175,6 +207,22 @@ type Answer = { soft: Float32Array; score: number; area: number };
 
 const corners = (b: PixelBox): Point[] => [{ x: b.x0, y: b.y0, label: 2 }, { x: b.x1, y: b.y1, label: 3 }];
 const top = (a: Answer[]) => a.reduce((x, y) => (y.score > x.score ? y : x));
+
+/** how well the box around an answer and the box it was asked with cover each other, 0 … 1 */
+function fits(soft: Float32Array, b: PixelBox, w: number, h: number): number {
+  let [x0, y0, x1, y1] = [w, h, -1, -1];
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++)
+      if (soft[y * w + x] >= 0.5) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        y1 = y;
+      }
+  if (x1 < 0) return 0;
+  const both = Math.max(0, Math.min(b.x1, x1) - Math.max(b.x0, x0)) * Math.max(0, Math.min(b.y1, y1) - Math.max(b.y0, y0));
+  return both / ((b.x1 - b.x0) * (b.y1 - b.y0) + (x1 - x0) * (y1 - y0) - both);
+}
 
 /** the box around the largest part, without what is thinner than ~2.5 % of the width */
 function bodyBox(soft: Float32Array, w: number, h: number): PixelBox | null {

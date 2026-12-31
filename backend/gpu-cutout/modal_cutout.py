@@ -14,7 +14,8 @@ POST /  (header X-Cutout-Key), multipart form:
                                         photo's size (header X-Cutout-Size). The same as a form field: format=mask
   jobs=<json> and its image files    -> {"results": [...], "ms": n}, one result per job (used by gpu-cutout.service.ts):
     {"model": "isnet"|"birefnet", "image": "<field>"}                 1024 x 1024 picture
-    {"model": "sam_vehicle", "image": "<field>", "box": [x0,y0,x1,y1]}
+    {"model": "sam_vehicle", "image": "<field>", "box": [x0,y0,x1,y1], "others": [[x0,y0,x1,y1], ...]}
+        others = boxes of other vehicles right behind or beside it; the result then has a second mask, "others"
     {"model": "sam_ground", "image": "<field>", "car": "<field>"}     car = the fine mask, same size
     a result is {"mask": "<base64 PNG>"} or {"mask": null} (nothing found)
 
@@ -148,11 +149,10 @@ class Models:
         return ask
 
     # vehicle-finder.service.ts, vehicle()
-    def sam_vehicle(self, px, box):
+    def sam_vehicle(self, px, box, ask):
         import numpy as np
 
         h, w = px.shape[:2]
-        ask = self.asker(px)
         frame = corners(box)
         first = ask(frame)
         if best(first).score < 0.8:
@@ -168,6 +168,23 @@ class Models:
         middle = sorted(a.area for a in everyone)[len(everyone) // 2]
         votes = [a.soft for a in everyone if middle * 0.6 < a.area < middle * 1.6]
         return byte(np.mean(votes, axis=0)) if votes else None
+
+    # vehicle-finder.service.ts, others()
+    def sam_others(self, px, boxes, ask):
+        import numpy as np
+
+        found = []
+        for x0, y0, x1, y1 in boxes:
+            top, most = None, 0.0
+            for cut in (0, 0.15, 0.35):
+                b = (x0, y0, x1, y0 + (y1 - y0) * (1 - cut))
+                for a in ask([*corners(b), ((x0 + x1) / 2, y0 + (b[3] - y0) * 0.45, 1)]):
+                    fit = fits(a, b) if a.score >= 0.7 else 0
+                    if fit >= 0.5 and fit * a.score > most:
+                        top, most = a, fit * a.score
+            if top:
+                found.append(top.soft)
+        return byte(np.max(found, axis=0)) if found else None
 
     # vehicle-finder.service.ts, ground()
     def sam_ground(self, px, car):
@@ -222,6 +239,18 @@ def byte(v):
 
 def best(answers):
     return max(answers, key=lambda a: a.score)
+
+
+def fits(a, b):
+    """how well the box around an answer and the box it was asked with cover each other, 0 ... 1"""
+    import numpy as np
+
+    if not a.area:
+        return 0
+    ys, xs = np.flatnonzero(a.on.any(axis=1)), np.flatnonzero(a.on.any(axis=0))
+    x0, y0, x1, y1 = int(xs[0]), int(ys[0]), int(xs[-1]), int(ys[-1])
+    both = max(0, min(b[2], x1) - max(b[0], x0)) * max(0, min(b[3], y1) - max(b[1], y0))
+    return both / ((b[2] - b[0]) * (b[3] - b[1]) + (x1 - x0) * (y1 - y0) - both)
 
 
 def corners(b):
@@ -351,21 +380,31 @@ def cut_out(models: Models, data: bytes, only_mask: bool = False) -> tuple[bytes
 
 
 def run_jobs(models: Models, jobs: list, files: dict) -> list:
+    def b64(m):
+        return None if m is None else base64.b64encode(png(m, 6)).decode()
+
     out = []
     for j in jobs:
         model = j.get("model")
+        more = {}
         px = decode(files[j["image"]], "RGB")
         if model == "isnet":
             m = models.isnet(px)
         elif model == "birefnet":
             m = models.birefnet(px)
         elif model == "sam_vehicle":
-            m = models.sam_vehicle(px, [float(v) for v in j["box"]])
+            ask = models.asker(px)
+            m = models.sam_vehicle(px, [float(v) for v in j["box"]], ask)
+            boxes = [[float(v) for v in b] for b in (j.get("others") or [])[:4]]
+            if any(len(b) != 4 or b[2] <= b[0] or b[3] <= b[1] for b in boxes):
+                raise ValueError("others must be boxes")
+            if boxes:
+                more["others"] = b64(models.sam_others(px, boxes, ask))
         elif model == "sam_ground":
             m = models.sam_ground(px, decode(files[j["car"]], "L"))
         else:
             raise ValueError("unknown model")
-        out.append({"mask": None if m is None else base64.b64encode(png(m, 6)).decode()})
+        out.append({"mask": b64(m), **more})
     return out
 
 

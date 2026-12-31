@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { VehiclePhotoEnhancerService } from './photo-enhancer.service.js';
 import type { FineCutout } from './fine-cutout.service.js';
-import type { PixelBox } from './vehicle-finder.service.js';
+import type { Found, PixelBox } from './vehicle-finder.service.js';
 
 /**
  * THE MODELS OF OUR STUDIO ON A GPU: the same three models, running at Modal (gpu-cutout/modal_cutout.py) instead of on this
@@ -27,10 +27,10 @@ const PAUSE_MS = 5 * 60_000;
  * size. Only the ground around an open door is touchier: those photos are sent lossless. */
 const QUALITY = 95;
 
-/** the models, wherever they run. fine / box = what will be asked of this picture later: the GPU does it in the same go */
+/** the models, wherever they run. fine / box / others = what will be asked of this picture later: the GPU does it in the same go */
 export type StudioModels = {
-  mask(rgb: Buffer, w: number, h: number, next?: { fine?: boolean; box?: PixelBox }): Promise<Buffer | null>;
-  find(rgb: Buffer, w: number, h: number, box: PixelBox): Promise<Uint8Array | null>;
+  mask(rgb: Buffer, w: number, h: number, next?: { fine?: boolean; box?: PixelBox; others?: PixelBox[] }): Promise<Buffer | null>;
+  find(rgb: Buffer, w: number, h: number, box: PixelBox, others?: PixelBox[]): Promise<Found>;
   ground(rgb: Buffer, w: number, h: number, car: Buffer): Promise<Uint8Array | null>;
   open(): Promise<FineCutout | null>;
 };
@@ -45,7 +45,9 @@ export class GpuCutoutError extends Error {
   }
 }
 
-type Job = { model: 'isnet' | 'birefnet' } | { model: 'sam_vehicle'; box: number[] } | { model: 'sam_ground'; car: Buffer };
+type Job = { model: 'isnet' | 'birefnet' } | { model: 'sam_vehicle'; box: number[]; others: number[][] } | { model: 'sam_ground'; car: Buffer };
+/** masks as PNG, null = nothing found */
+type Answer = { mask: Buffer | null; others: Buffer | null };
 type Task = { job: Job; picture: Buffer };
 /** ms the GPU worked, ms in requests (with it), bytes */
 type Use = { gpu: number; asked: number; sent: number; received: number };
@@ -146,7 +148,7 @@ export class GpuCutoutService {
 class GpuModels implements StudioModels {
   /** what came back before it was asked for */
   private readonly fine = new Map<Buffer, Buffer>();
-  private readonly found = new Map<Buffer, Uint8Array | null>();
+  private readonly found = new Map<Buffer, Found>();
 
   constructor(
     private readonly url: string,
@@ -157,31 +159,30 @@ class GpuModels implements StudioModels {
     private readonly use: Use,
   ) {}
 
-  async mask(rgb: Buffer, w: number, h: number, next: { fine?: boolean; box?: PixelBox } = {}): Promise<Buffer | null> {
+  async mask(rgb: Buffer, w: number, h: number, next: { fine?: boolean; box?: PixelBox; others?: PixelBox[] } = {}): Promise<Buffer | null> {
     const tasks = [{ job: { model: 'isnet' }, picture: await this.picture(rgb, w, h, SIDE, SIDE, 'lanczos3') } as Task];
     if (next.fine) tasks.push(await this.fineTask(rgb, w, h));
-    if (next.box) tasks.push(await this.findTask(rgb, w, h, next.box));
+    if (next.box) tasks.push(await this.findTask(rgb, w, h, next.box, next.others));
     const [first, ...rest] = await this.send(tasks);
-    if (next.fine) this.fine.set(rgb, await this.fineResult(rest.shift()!, w, h));
-    if (next.box) this.found.set(rgb, await this.onOff(rest.shift()!, w, h));
-    return first && this.back(first, w, h, 'lanczos3');
+    if (next.fine) this.fine.set(rgb, await this.fineResult(rest.shift()!.mask, w, h));
+    if (next.box) this.found.set(rgb, await this.foundResult(rest.shift()!, w, h));
+    return first.mask && this.back(first.mask, w, h, 'lanczos3');
   }
 
-  async find(rgb: Buffer, w: number, h: number, box: PixelBox): Promise<Uint8Array | null> {
-    if (this.found.has(rgb)) return this.found.get(rgb)!;
-    return this.onOff((await this.send([await this.findTask(rgb, w, h, box)]))[0], w, h);
+  async find(rgb: Buffer, w: number, h: number, box: PixelBox, others?: PixelBox[]): Promise<Found> {
+    return this.found.get(rgb) ?? this.foundResult((await this.send([await this.findTask(rgb, w, h, box, others)]))[0], w, h);
   }
 
   async ground(rgb: Buffer, w: number, h: number, car: Buffer): Promise<Uint8Array | null> {
     const s = small(w, h);
     const [picture, mask] = await Promise.all([this.picture(rgb, w, h, s.w, s.h, undefined, true), this.gray(car, w, h, s.w, s.h)]);
-    return this.onOff((await this.send([{ job: { model: 'sam_ground', car: mask }, picture }]))[0], w, h);
+    return this.onOff((await this.send([{ job: { model: 'sam_ground', car: mask }, picture }]))[0].mask, w, h);
   }
 
   async open(): Promise<FineCutout> {
     return {
       close: async () => undefined,
-      mask: async (rgb, w, h) => this.fine.get(rgb) ?? this.fineResult((await this.send([await this.fineTask(rgb, w, h, true)]))[0], w, h), // only an open door comes here
+      mask: async (rgb, w, h) => this.fine.get(rgb) ?? this.fineResult((await this.send([await this.fineTask(rgb, w, h, true)]))[0].mask, w, h), // only an open door comes here
     };
   }
 
@@ -191,14 +192,19 @@ class GpuModels implements StudioModels {
     return { job: { model: 'birefnet' }, picture: await this.picture(rgb, w, h, SIDE, SIDE, 'cubic', lossless) };
   }
 
-  private async findTask(rgb: Buffer, w: number, h: number, b: PixelBox): Promise<Task> {
+  private async findTask(rgb: Buffer, w: number, h: number, box: PixelBox, others: PixelBox[] = []): Promise<Task> {
     const s = small(w, h);
-    return { job: { model: 'sam_vehicle', box: [b.x0, b.y0, b.x1, b.y1].map((v) => v * s.k) }, picture: await this.picture(rgb, w, h, s.w, s.h) };
+    const at = (b: PixelBox) => [b.x0, b.y0, b.x1, b.y1].map((v) => v * s.k);
+    return { job: { model: 'sam_vehicle', box: at(box), others: others.map(at) }, picture: await this.picture(rgb, w, h, s.w, s.h) };
   }
 
   private async fineResult(mask: Buffer | null, w: number, h: number): Promise<Buffer> {
     if (!mask) throw new GpuCutoutError('no fine mask came back');
     return this.back(mask, w, h, 'cubic');
+  }
+
+  private async foundResult(a: Answer, w: number, h: number): Promise<Found> {
+    return { car: await this.onOff(a.mask, w, h), others: await this.onOff(a.others, w, h) };
   }
 
   private async onOff(mask: Buffer | null, w: number, h: number): Promise<Uint8Array | null> {
@@ -239,8 +245,8 @@ class GpuModels implements StudioModels {
     return m;
   }
 
-  /** one PNG mask per task, null = nothing found. Throws GpuCutoutError */
-  private async send(tasks: Task[]): Promise<(Buffer | null)[]> {
+  /** one answer per task. Throws GpuCutoutError */
+  private async send(tasks: Task[]): Promise<Answer[]> {
     const left = this.until - Date.now();
     const late = `no answer in ${Math.round(this.limitMs / 1000)} s`;
     if (left <= 0) throw new GpuCutoutError(late);
@@ -256,7 +262,7 @@ class GpuModels implements StudioModels {
       return { model: job.model, image: `p${i}`, car: `c${i}` };
     });
     form.append('jobs', JSON.stringify(jobs));
-    let body: { results?: { mask?: string | null }[]; ms?: number };
+    let body: { results?: { mask?: string | null; others?: string | null }[]; ms?: number };
     const t0 = Date.now();
     try {
       const res = await fetch(this.url, { method: 'POST', body: form, headers: this.key ? { 'X-Cutout-Key': this.key } : {}, redirect: 'manual', signal: AbortSignal.timeout(left) });
@@ -277,7 +283,8 @@ class GpuModels implements StudioModels {
     this.use.gpu += Number(body?.ms) || 0;
     const r = body?.results;
     if (!Array.isArray(r) || r.length !== tasks.length || r.some((x) => !x || (x.mask !== null && typeof x.mask !== 'string'))) throw new GpuCutoutError('an unexpected answer came back');
-    return r.map((x) => (x.mask ? Buffer.from(x.mask, 'base64') : null));
+    const png = (v: unknown) => (typeof v === 'string' && v ? Buffer.from(v, 'base64') : null);
+    return r.map((x) => ({ mask: png(x.mask), others: png(x.others) }));
   }
 }
 

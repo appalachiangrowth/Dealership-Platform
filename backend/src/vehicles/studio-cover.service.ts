@@ -169,7 +169,7 @@ export class StudioCoverService {
       // where the vehicle is (already known from the exterior check); without an answer the model finds it alone
       const kind = (await this.classifier.classify(tenantId, [file])).kinds[0];
       if (kind?.type === 'non_exterior') return { ok: false, reason: 'This is not an exterior photo' };
-      const r = await this.own.replaceBackground(file, mode, kind?.box, kind?.view === 'open_door');
+      const r = await this.own.replaceBackground(file, mode, kind?.box, kind?.view === 'open_door', kind?.others);
       if (!r.ok) return r;
       const { url } = await this.media.store(tenantId, r.buffer, r, OWN_MARK + original, user);
       await this.audit.record('media.custom-studio-background', { tenantId, actor: user.login, detail: { original, url, mode, ms: r.ms } });

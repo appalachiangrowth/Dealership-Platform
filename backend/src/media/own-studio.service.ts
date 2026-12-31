@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
-import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine, isExteriorShot, pieces, refineMask, subjectBox } from './photo-enhancer.service.js';
+import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine, isExteriorShot, pieces, refineMask, subjectBox, type Piece } from './photo-enhancer.service.js';
 import { VehicleFinderService } from './vehicle-finder.service.js';
 import { FineCutoutService } from './fine-cutout.service.js';
 import { GpuCutoutError, GpuCutoutService, type StudioModels } from './gpu-cutout.service.js';
@@ -76,13 +76,13 @@ export class OwnStudioService {
     return OWN_STUDIO_TENANTS.has(tenantId);
   }
 
-  /** Never throws: { ok: false, reason } and the photo stays as it is. */
-  async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'hall', box?: VehicleBox | null, openDoor = false): Promise<OwnStudioResult> {
+  /** others = other vehicles that touch this one in the photo. Never throws: { ok: false, reason } and the photo stays as it is. */
+  async replaceBackground(photo: Buffer, mode: OwnStudioMode = 'hall', box?: VehicleBox | null, openDoor = false, others: VehicleBox[] = []): Promise<OwnStudioResult> {
     const t0 = Date.now();
     try {
       const st = await this.enhancer.status();
       if (!st.available) return { ok: false, reason: `Our Studio is not ready on this server: ${st.reason}` };
-      const key = createHash('sha1').update(photo).update(JSON.stringify(box || '')).digest('hex');
+      const key = createHash('sha1').update(photo).update(JSON.stringify([box || '', others])).digest('hex');
       if (openDoor) {
         let door = this.doors.get(key);
         if (!door) {
@@ -97,7 +97,7 @@ export class OwnStudioService {
       }
       let cut = this.cache.get(key);
       if (!cut) {
-        const r = await this.withModels((m) => this.cutOut(m, photo, box || null));
+        const r = await this.withModels((m) => this.cutOut(m, photo, box || null, others));
         if (!r.ok) return r;
         cut = r.cut;
         this.cache.set(key, cut);
@@ -119,14 +119,14 @@ export class OwnStudioService {
     if (gpu) return gpu.done;
     const own: StudioModels = {
       mask: (rgb, w, h) => this.enhancer.predictMask(rgb, w, h),
-      find: (rgb, w, h, box) => this.finder.find(rgb, w, h, box),
+      find: (rgb, w, h, box, others) => this.finder.find(rgb, w, h, box, others),
       ground: (rgb, w, h, car) => this.finder.ground(rgb, w, h, car),
       open: () => this.fine.open(),
     };
     return this.enhancer.exclusive(() => job(own), TIMEOUT_MS);
   }
 
-  private async cutOut(models: StudioModels, photo: Buffer, hint: VehicleBox | null): Promise<{ ok: true; cut: Cut } | { ok: false; reason: string }> {
+  private async cutOut(models: StudioModels, photo: Buffer, hint: VehicleBox | null, others: VehicleBox[] = []): Promise<{ ok: true; cut: Cut } | { ok: false; reason: string }> {
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
     const meta = await sharp(photo, { failOn: 'none' }).metadata();
     const long = Math.max(meta.width || 0, meta.height || 0);
@@ -162,7 +162,10 @@ export class OwnStudioService {
     if (why) return { ok: false, reason: why };
 
     // second look, at the vehicle only
-    const c = grow({ x0: b1.x0 / W, y0: b1.y0 / H, x1: (b1.x1 + 1) / W, y1: (b1.y1 + 1) / H }, W, H, 0.08);
+    const first = { x0: b1.x0 / W, y0: b1.y0 / H, x1: (b1.x1 + 1) / W, y1: (b1.y1 + 1) / H };
+    const c = grow(first, W, H, 0.08);
+    // something thin on top (a ladder rack) that the first look has not, but the AI's box has
+    if (hint && hint.y0 < first.y0 && first.y0 - hint.y0 < (first.y1 - first.y0) * 0.6) c.y0 = Math.min(c.y0, grow(hint, W, H, 0.03).y0);
     const cw = c.x1 - c.x0;
     const ch = c.y1 - c.y0;
     let raw = raw1;
@@ -175,10 +178,15 @@ export class OwnStudioService {
       const part = await sharp(rgb, { raw: { width: W, height: H, channels: 3 } }).extract({ left: c.x0, top: c.y0, width: cw, height: ch }).raw().toBuffer();
       const near = hint ? grow(hint, W, H, 0.01) : b1;
       const box = { x0: Math.max(0, near.x0 - c.x0), y0: Math.max(0, near.y0 - c.y0), x1: Math.min(cw, near.x1 - c.x0), y1: Math.min(ch, near.y1 - c.y0) };
-      const p2 = await models.mask(part, cw, ch, { fine: cw < W * ZOOM_BELOW, box });
+      const beside = nextTo(others, box, c, W, H);
+      const p2 = await models.mask(part, cw, ch, { fine: cw < W * ZOOM_BELOW, box, others: beside });
       if (p2) {
-        const found = await models.find(part, cw, ch, box);
-        const one = (await this.fineMask(models, sharp, rgb, W, H, c, part, found, p2)) || (found && (await oneVehicle(sharp, p2, found, cw, ch)));
+        const seen = await models.find(part, cw, ch, box, beside);
+        // other vehicles that stick to this one: out of all masks
+        const found = seen.car && without(seen.car, seen.others, cw, ch);
+        const clean = without(p2, seen.others, cw, ch);
+        if (clean !== p2) p2.set(clean);
+        const one = (await this.fineMask(models, sharp, rgb, W, H, c, part, found, p2, seen.others, hint && hint.y0 * H - c.y0)) || (found && (await oneVehicle(sharp, p2, found, cw, ch)));
         const raw2 = at(one || p2, Buffer.alloc(W * H)) as Buffer;
         const m2 = one ? outline(raw2, W, H) : await refineMask(sharp, raw2, W, H);
         // the two looks must agree on the vehicle, or the second one is not used
@@ -231,7 +239,7 @@ export class OwnStudioService {
   }
 
   /** the vehicle's part of the photo (c, part) cut out by the fine model, corrected by the other two; null = use those alone */
-  private async fineMask(models: StudioModels, sharp: Sharp, rgb: Buffer, W: number, H: number, c: { x0: number; y0: number; x1: number; y1: number }, part: Buffer, found: Uint8Array | null, raw: Buffer): Promise<Buffer | null> {
+  private async fineMask(models: StudioModels, sharp: Sharp, rgb: Buffer, W: number, H: number, c: { x0: number; y0: number; x1: number; y1: number }, part: Buffer, found: Uint8Array | null, raw: Buffer, others: Uint8Array | null, top: number | null): Promise<Buffer | null> {
     const cutter = await models.open();
     if (!cutter) return null;
     try {
@@ -241,7 +249,7 @@ export class OwnStudioService {
       const fine = Buffer.alloc(cw * ch);
       for (let y = 0; y < ch; y++) whole.copy(fine, y * cw, (c.y0 + y) * W + c.x0, (c.y0 + y) * W + c.x1);
       const zoom = cw < W * ZOOM_BELOW ? await cutter.mask(part, cw, ch) : null;
-      return await fineVehicle(sharp, part, fine, zoom, found, raw, cw, ch);
+      return await fineVehicle(sharp, part, without(fine, others, cw, ch), zoom && without(zoom, others, cw, ch), found, raw, top, cw, ch);
     } catch (e) {
       if (e instanceof GpuCutoutError) throw e;
       this.log.warn(`fine cut-out not used: ${(e as Error).message}`);
@@ -441,8 +449,8 @@ export class OwnStudioService {
     const ph = Math.max(1, Math.round((sh / sw) * pw));
     const small = await sharp(car, { raw: { width: sw, height: sh, channels: 4 } }).resize(pw, ph, { fit: 'fill' }).raw().toBuffer();
     const floor = enlarged(standing(small, pw, ph).floor, pw, ph, car, sw, sh);
-    // straight from the front or the back the floor is level; else the line through the tyres
-    const g = floor.level ? floor : { ...flat, low: floor.low };
+    // straight from the front or the back the floor is level, below a bumper at the corner it is lower; else the line through the tyres
+    const g = floor.level || floor.corner ? floor : { ...flat, low: floor.low };
     const layers: Record<string, unknown>[] = [];
     if (!c.cutBottom) {
       const rh = Math.min(OH - groundY, Math.round(sh * 0.4));
@@ -481,6 +489,95 @@ function keepBox(m: Buffer, W: number, H: number, b: { x0: number; y0: number; x
       m.fill(0, y * W + b.x1, (y + 1) * W);
     }
   }
+}
+
+/** the boxes of other vehicles that reach the vehicle's own box, in the pixels of the part c */
+function nextTo(others: VehicleBox[], box: { x0: number; y0: number; x1: number; y1: number }, c: { x0: number; y0: number; x1: number; y1: number }, W: number, H: number) {
+  const [w, h] = [box.x1 - box.x0, box.y1 - box.y0];
+  return others
+    .map((o) => ({ x0: Math.max(0, o.x0 * W - c.x0), y0: Math.max(0, o.y0 * H - c.y0), x1: Math.min(c.x1 - c.x0, o.x1 * W - c.x0), y1: Math.min(c.y1 - c.y0, o.y1 * H - c.y0) }))
+    .filter((o) => {
+      if (o.x1 - o.x0 < w * 0.02 || o.y1 - o.y0 < h * 0.02) return false;
+      const x = Math.min(o.x1, box.x1) - Math.max(o.x0, box.x0);
+      const y = Math.min(o.y1, box.y1) - Math.max(o.y0, box.y0);
+      // more than a third of the vehicle's own box: then it is the vehicle itself, or no part behind it
+      return x > -w * 0.02 && y > -h * 0.02 && Math.max(0, x) * Math.max(0, y) < w * h * 0.33;
+    })
+    .slice(0, 4);
+}
+
+/** how much of a piece's edge lies against the vehicle, 0 … 1 */
+function touching(piece: Uint8Array, car: Uint8Array, W: number, H: number): number {
+  let on = 0;
+  let edge = 0;
+  for (let y = 1; y < H - 1; y++)
+    for (let x = 1, i = y * W + 1; x < W - 1; x++, i++) {
+      if (!piece[i]) continue;
+      const near = [i - 1, i + 1, i - W, i + W];
+      if (near.some((k) => car[k])) on++;
+      if (near.some((k) => !car[k] && !piece[k])) edge++;
+    }
+  return on / Math.max(1, on + edge);
+}
+
+/**
+ * A mask (0 / 1 or 0 … 255) without the parts of other vehicles in it. Only pieces at the outline count, never anything
+ * inside the vehicle or a large part of it. What stays between them and the vehicle (a thin strip) goes too.
+ */
+function without<T extends Uint8Array>(mask: T, others: Uint8Array | null, W: number, H: number): T {
+  if (!others) return mask;
+  const n = W * H;
+  // no specks: the finder sometimes puts one on the vehicle itself
+  const seen = pieces(others, W, H);
+  const real = seen.list.map((p) => p.area > n * 0.0012);
+  let top = 0;
+  for (let i = 0; i < n; i++) if (mask[i] > top) top = mask[i];
+  const half = top > 1 ? 128 : 1;
+  const both = new Uint8Array(n);
+  let area = 0;
+  for (let i = 0; i < n; i++)
+    if (mask[i] >= half) {
+      area++;
+      if (seen.label[i] >= 0 && real[seen.label[i]]) both[i] = 1;
+    }
+  const rest = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (mask[i] >= half && !both[i]) rest[i] = 1;
+  // a thin rim around such a piece is background too, and doesn't make it a part inside the vehicle
+  const rim = Math.max(3, Math.round(W * 0.008));
+  const far = distInside(rest, W, H);
+  const thick = dilate(Uint8Array.from(far, (v) => (v > rim ? 1 : 0)), W, H, rim + 0.5);
+  for (let i = 0; i < n; i++) if (!rest[i]) thick[i] = 0;
+  const ps = pieces(both, W, H);
+  const gone = new Uint8Array(n);
+  let any = false;
+  for (const p of ps.list) {
+    if (p.area < area * 0.0003 || p.area > area * 0.12) continue;
+    const one = same(ps.label, p.id);
+    if (touching(one, thick, W, H) > 0.85) continue;
+    for (let i = 0; i < n; i++) if (one[i]) gone[i] = 1;
+    any = true;
+  }
+  if (!any) return mask;
+  const out = mask.slice() as T;
+  for (let i = 0; i < n; i++) if (gone[i]) out[i] = 0;
+  // what is left of them next to that: thin or small things that stick out of the vehicle and border on them
+  const r = Math.max(3, Math.round(W * 0.016));
+  const near = dilate(gone, W, H, r * 2);
+  const left = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (mask[i] >= half && !gone[i]) left[i] = 1;
+  const deep = distInside(left, W, H);
+  const solid = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (deep[i] > r) solid[i] = 1;
+  const body = dilate(solid, W, H, r + 0.5);
+  const loose = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (near[i] && left[i] && !body[i]) loose[i] = 1;
+  const bits = pieces(loose, W, H);
+  for (const p of bits.list) {
+    const one = same(bits.label, p.id);
+    if (touching(one, body, W, H) >= 0.45 || touching(one, gone, W, H) < 0.2) continue;
+    for (let i = 0; i < n; i++) if (one[i]) out[i] = 0;
+  }
+  return out;
 }
 
 /* 1 / 0 masks, as plain loops: they run over millions of pixels many times per photo */
@@ -535,11 +632,16 @@ function mirrors(raw: Buffer, car: Uint8Array, outside: Float32Array, main: { ar
       const cy = (p.sy / p.area - main.y0) / bh;
       return p.area > main.area * 0.0015 && p.area < main.area * 0.02 && w < bw * 0.14 && h < bh * 0.16 && p.area > w * h * 0.5 && cy > 0.08 && cy < 0.5;
     });
-    const m = new Uint8Array(n);
-    for (let i = 0; i < n; i++) if (ps.label[i] >= 0 && isMirror[ps.label[i]]) m[i] = 1;
-    if (!isMirror.some(Boolean)) continue;
-    const back = dilate(m, W, H, q + 1); // the part of it between that distance and the outline
-    for (let i = 0; i < n; i++) if (back[i] && raw[i] > MIRROR && !car[i]) mirror[i] = 1;
+    for (const p of ps.list) {
+      if (!isMirror[p.id]) continue;
+      const back = dilate(same(ps.label, p.id), W, H, q + 1); // with the part of it between that distance and the outline
+      const whole = new Uint8Array(n);
+      for (let i = 0; i < n; i++) if (back[i] && raw[i] > MIRROR && !car[i]) whole[i] = 1;
+      // a mirror hangs on by its arm. In the middle, and lying against the vehicle: a car behind it
+      const middle = Math.abs(((p.x0 + p.x1) / 2 - main.x0) / bw - 0.5) < 0.3;
+      if (middle && touching(whole, car, W, H) > 0.3) continue;
+      for (let i = 0; i < n; i++) if (whole[i]) mirror[i] = 1;
+    }
   }
   return mirror;
 }
@@ -547,16 +649,17 @@ function mirrors(raw: Buffer, car: Uint8Array, outside: Float32Array, main: { ar
 /**
  * Small pieces of a car parked behind that stick to the vehicle's outline (its window beside our roof): they lie flat
  * along the finder's outline and have another colour than the vehicle there. A mirror sticks out instead, and stays.
- * Only at roof and window height, above the index end: lower down the finder may leave out a tyre.
+ * Only at roof and window height, above the index end: lower down the finder may leave out a tyre. Not at the very front or
+ * back (x0 … x1 = the vehicle): what lies along it there in another colour is its own light.
  */
-function leftovers(rgb: Buffer, out: Buffer, car: Uint8Array, inside: Float32Array, outside: Float32Array, area: number, r: number, end: number, W: number, H: number): Uint8Array {
+function leftovers(rgb: Buffer, out: Buffer, car: Uint8Array, inside: Float32Array, outside: Float32Array, main: { area: number; x0: number; x1: number }, r: number, end: number, W: number, H: number): Uint8Array {
   const n = W * H;
   const extra = new Uint8Array(n);
   for (let i = 0; i < Math.min(n, end); i++) extra[i] = out[i] > 110 && outside[i] > r ? 1 : 0;
   const ps = pieces(extra, W, H);
   const bad = new Uint8Array(n);
   for (const p of ps.list) {
-    if (p.area < area * 0.0008) continue;
+    if (p.area < main.area * 0.0008 || Math.min(p.x0 - main.x0, main.x1 - p.x1) < (main.x1 - main.x0) * 0.04) continue;
     const m = new Uint8Array(n);
     const own = [0, 0, 0];
     let deep = 0;
@@ -582,15 +685,47 @@ function leftovers(rgb: Buffer, out: Buffer, car: Uint8Array, inside: Float32Arr
   return bad;
 }
 
+/** the cab of a pickup that stands above car (the finder's outline ends at the tailgate); null = there is none */
+function above(fine: Buffer, raw: Buffer, car: Uint8Array, main: { area: number; x0: number; x1: number; y0: number; y1: number }, top: number, W: number, H: number): Uint8Array | null {
+  const bw = main.x1 - main.x0 + 1;
+  const bh = main.y1 - main.y0 + 1;
+  if (main.y0 - top < bh * 0.2) return null;
+  const m = new Uint8Array(W * H);
+  for (let i = 0; i < main.y0 * W + bh * 0.1 * W && i < m.length; i++) if (fine[i] >= 128 && raw[i] >= 128 && !car[i]) m[i] = 1;
+  const p = pieces(m, W, H);
+  const cab = p.list.sort((a, b) => b.area - a.area)[0];
+  if (!cab || cab.area < main.area * 0.08 || Math.abs(cab.y0 - top) > bh * 0.12) return null;
+  // on the vehicle, not beside it
+  if (cab.x0 < main.x0 - bw * 0.04 || cab.x1 > main.x1 + bw * 0.04 || cab.x1 - cab.x0 < bw * 0.35) return null;
+  return same(p.label, cab.id);
+}
+
+/** the holes in found (0 / 1) that all models see through, as between the poles of a ladder rack: background, no window */
+function gaps(found: Uint8Array, fine: Buffer, raw: Buffer, W: number, H: number): Uint8Array {
+  const ps = pieces(not(found), W, H);
+  const a = new Float64Array(ps.list.length);
+  const b = new Float64Array(ps.list.length);
+  for (let i = 0; i < found.length; i++) {
+    const id = ps.label[i];
+    if (id < 0) continue;
+    a[id] += fine[i];
+    b[id] += raw[i];
+  }
+  const through = ps.list.map((p) => !p.border && p.area > W * H * 0.0001 && a[p.id] < p.area * 12 && b[p.id] < p.area * 60);
+  return Uint8Array.from(found, (_, i) => (ps.label[i] >= 0 && through[ps.label[i]] ? 1 : 0));
+}
+
 /**
  * The final mask from the fine cut-out(s): fine = of the whole photo, zoom = of the vehicle's part of it (small in the
  * photo), found = the finder's outline, raw = ISNet's mask. The fine cut-out gives the edge; the others only correct it:
  *  - a part the finder has and the fine cut-out left out (a piece of the roof) comes back;
  *  - a large part the finder does not have (a car beside the vehicle) goes;
  *  - side mirrors the fine cut-out left out come back from ISNet's mask.
+ * top = where the vehicle begins in the AI's box (null = no box): the finder sometimes takes the tailgate of a pickup for
+ * the whole vehicle, and then its cab stays.
  * null = they do not show the same vehicle.
  */
-async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer | null, found: Uint8Array | null, raw: Buffer, W: number, H: number): Promise<Buffer | null> {
+async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer | null, found: Uint8Array | null, raw: Buffer, top: number | null, W: number, H: number): Promise<Buffer | null> {
   const n = W * H;
   const out = Buffer.from(fine);
   if (zoom) for (let i = 0; i < n; i++) out[i] = found?.[i] ? Math.max(fine[i], zoom[i]) : Math.min(fine[i], zoom[i]);
@@ -603,26 +738,50 @@ async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer
     const f = biggest(found);
     if (!f.main) return null;
     let car: Uint8Array = same(f.label, f.main.id);
+    const through = gaps(car, out, raw, W, H);
     car = fillHoles(car, W, H, f.main.area * 0.1);
+    for (let i = 0; i < n; i++) if (through[i]) car[i] = 0;
+    // a cab above it that both other models have, as high as the AI's box says: the finder has only the lower part
+    const cab = top === null ? null : above(out, raw, car, f.main, top, W, H);
+    if (cab) for (let i = 0; i < n; i++) if (cab[i]) car[i] = 1;
     if (overlap(full(car), out) < 0.7) return null;
     const r = Math.max(4, Math.round((f.main.x1 - f.main.x0 + 1) * 0.008));
     const inside = distInside(car, W, H);
     const outside = distInside(not(car), W, H);
     const wrong = new Uint8Array(n);
-    const mark = (test: (i: number) => boolean, least: number) => {
+    const mark = (test: (i: number) => boolean, least: number, real?: (p: Piece, label: Int32Array) => boolean) => {
       const m = new Uint8Array(n);
       for (let i = 0; i < n; i++) m[i] = test(i) ? 1 : 0;
       const p = pieces(m, W, H);
       const large = new Uint8Array(p.list.length);
-      for (const x of p.list) if (x.area > f.main.area * least) large[x.id] = 1;
+      for (const x of p.list) if (x.area > f.main.area * least && (!real || real(x, p.label))) large[x.id] = 1;
       for (let i = 0; i < n; i++) if (p.label[i] >= 0 && large[p.label[i]]) wrong[i] = 1;
     };
     // not near the floor: there the finder takes shadow for tyre
     const floor = (f.main.y0 + (f.main.y1 - f.main.y0) * 0.65) * W;
-    mark((i) => out[i] < 110 && inside[i] > r && i < floor, 0.002);
-    mark((i) => out[i] > 110 && outside[i] > r, 0.02);
+    mark(
+      (i) => out[i] < 110 && inside[i] > r && i < floor,
+      0.002,
+      // a large one that the fine cut-out surely has not is background (a shop window above the bed), no piece of the roof
+      (p, label) => {
+        let sum = 0;
+        for (let i = 0; i < n; i++) if (label[i] === p.id) sum += out[i];
+        return p.area < f.main.area * 0.02 || sum > p.area * 6;
+      },
+    );
+    mark(
+      (i) => out[i] > 110 && outside[i] > r,
+      0.02,
+      // a ladder rack is thin poles with air between them; a car beside the vehicle is not
+      (p, label) => {
+        const deep = distInside(same(label, p.id), W, H);
+        let most = 0;
+        for (let i = 0; i < n; i++) most = Math.max(most, deep[i]);
+        return most > (f.main.x1 - f.main.x0) * 0.03 || p.area > (p.x1 - p.x0 + 1) * (p.y1 - p.y0 + 1) * 0.4 || p.y1 > f.main.y0 + (f.main.y1 - f.main.y0) * 0.5;
+      },
+    );
     const windows = Math.round(f.main.y0 + (f.main.y1 - f.main.y0) * 0.35) * W;
-    const more = leftovers(rgb, out, car, inside, outside, f.main.area, r, windows, W, H);
+    const more = leftovers(rgb, out, car, inside, outside, f.main, r, windows, W, H);
     for (let i = 0; i < n; i++) if (more[i]) wrong[i] = 1;
     if (wrong.includes(1)) {
       const there = dilate(wrong, W, H, r * 2.5);
@@ -635,7 +794,9 @@ async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer
   if (!b.main || b.main.area < n * 0.03) return null;
   const r = Math.max(3, Math.round((b.main.x1 - b.main.x0 + 1) * 0.004));
   let car: Uint8Array = same(b.label, b.main.id);
+  const through = found && gaps(car, out, Buffer.from(found.map((v, i) => Math.max(v * 255, raw[i]))), W, H);
   car = fillHoles(car, W, H, b.main.area * 0.1);
+  for (let i = 0; i < n; i++) if (through?.[i]) car[i] = 0;
   for (let i = 0; i < n; i++) if (car[i] && b.label[i] !== b.main.id) out[i] = 255;
   const mirror = mirrors(raw, car, distInside(not(car), W, H), b.main, r, W, H);
   if (mirror.includes(1)) {
@@ -780,8 +941,8 @@ async function edgeColour(sharp: Sharp, rgb: Buffer, alpha: Buffer, W: number, H
 
 /* ---------------- floor ---------------- */
 
-/** level = seen straight from the front or the back (headOn) */
-type Floor = { low: Int32Array; ground: Float32Array; first: number; last: number; level?: boolean };
+/** level = seen straight from the front or the back (headOn); corner = from the corner, and it is clear on which side the bumper hangs (bumperSide) */
+type Floor = { low: Int32Array; ground: Float32Array; first: number; last: number; level?: boolean; corner?: boolean };
 
 /**
  * The floor below every column: the line through the tyres' contact points. At both ends the outline rises to a bumper
@@ -954,9 +1115,11 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
       const around = Math.round(sw * 0.012);
       if (best.y && (black(best.x) || black(best.x - around) || black(best.x + around))) at.push(best);
     }
-  const front = headOn(low, at.filter((q) => tyre(q.x)).map((q) => q.x), first, last, sw, sh);
+  const front = headOn(car, low, at.filter((q) => tyre(q.x)).map((q) => q.x), first, last, sw, sh);
   if (front) return front;
-  at = at.sort((p, q) => p.x - q.x).map((q) => (tyre(q.x) ? q : { x: q.x, y: q.y + sh * HANG, hangs: true }));
+  const end = long ? 0 : bumperSide(low, at.map((q) => ({ ...q, tyre: tyre(q.x) })), sw, sh);
+  const near = at.reduce((p, q) => (q.y > p.y ? q : p), { x: 0, y: -1 });
+  at = at.sort((p, q) => p.x - q.x).map((q) => (tyre(q.x) && (!end || (q.x - near.x) * end < sw * 0.03) ? q : { x: q.x, y: q.y + sh * HANG, hangs: true }));
   // seen from the corner: beyond the bumper, away from the tyres, is no tyre but the bumper's other corner. It hangs too
   if (!long)
     for (const end of [at, [...at].reverse()]) {
@@ -988,7 +1151,34 @@ function standing(car: Buffer, sw: number, sh: number): { floor: Floor; line: St
     }
     ground[x] = Math.max(ground[x], low[x] < 0 ? 0 : low[x]);
   }
-  return { floor: { low, ground, first, last }, line: at.map((q) => ({ x: q.x / sw, y: q.y / sh, hangs: q.hangs })) };
+  return { floor: { low, ground, first, last, corner: !!end }, line: at.map((q) => ({ x: q.x / sw, y: q.y / sh, hangs: q.hangs })) };
+}
+
+/**
+ * Seen from the corner, with a tyre as the lowest point: on its one side lies the vehicle's side, with another tyre and an
+ * open gap below the sill, on its other side the bumper, whose edge runs along without such a gap. A black bumper's corner
+ * looks like a tyre, but it hangs. Which side the bumper is on: -1 left, 1 right, 0 not clear
+ */
+function bumperSide(low: Int32Array, at: { x: number; y: number; tyre: boolean }[], sw: number, sh: number): -1 | 0 | 1 {
+  if (!at.length) return 0;
+  const near = at.reduce((p, q) => (q.y > p.y ? q : p));
+  if (!near.tyre) return 0;
+  // how far the outline lies above the line to the outermost tyre on that side
+  const open = (step: number) => {
+    const side = at.filter((q) => (q.x - near.x) * step > sw * 0.15);
+    if (!side.length) return -1;
+    const far = side.reduce((p, q) => ((q.x - p.x) * step > 0 ? q : p));
+    let sum = 0;
+    let n = 0;
+    for (let x = near.x; (far.x - x) * step > 0; x += step) {
+      sum += near.y + ((far.y - near.y) * (x - near.x)) / (far.x - near.x) - low[x];
+      n++;
+    }
+    return Math.max(0, sum / n / sh);
+  };
+  const [l, r] = [open(-1), open(1)];
+  if (l < 0 || r < 0 || Math.max(l, r) < 0.05) return 0;
+  return l < r * 0.65 ? -1 : r < l * 0.65 ? 1 : 0;
 }
 
 /** the floor read from a small copy (w × h), for the vehicle at its full size: the shadow lies where the vehicle was placed */
@@ -1006,12 +1196,14 @@ function enlarged(f: Floor, w: number, h: number, car: Buffer, sw: number, sh: n
     ground[x] = Math.max(low[x], ((f.ground[i] + (f.ground[i + 1] - f.ground[i]) * (at - i)) * sh) / h);
   }
   if (f.level) return { low, ground, first: Math.max(first, Math.round((f.first * sw) / w)), last: Math.min(last, Math.round((f.last * sw) / w)), level: true };
-  return { low, ground, first, last };
+  return { low, ground, first, last, corner: f.corner };
 }
 
 /** a bumper's height above the floor below it, as a part of the vehicle's height in the picture: seen from the corner / straight on */
 const HANG = 0.115;
 const HANG_FRONT = 0.085;
+/** straight on, with a tow hitch below the bumper (a pickup: higher) */
+const HANG_HITCH = 0.13;
 
 /** levelled(): from this slope of the wheels on (degrees), this part of it, at most so far */
 const LEVEL_FROM = 2;
@@ -1044,12 +1236,27 @@ function withoutStraps(low: Int32Array, first: number, last: number, sw: number,
   return out;
 }
 
+/** how much the left and the right half of the vehicle's outline are alike, 0 … 1 */
+function evenSides(car: Buffer, first: number, last: number, sw: number, sh: number): number {
+  let both = 0;
+  let any = 0;
+  for (let y = 0; y < sh; y++)
+    for (let x = first; x <= last; x++) {
+      const p = car[(y * sw + x) * 4 + 3] >= 128;
+      const q = car[(y * sw + first + last - x) * 4 + 3] >= 128;
+      if (p && q) both++;
+      if (p || q) any++;
+    }
+  return both / Math.max(1, any);
+}
+
 /**
  * Seen straight from the front or the back: both corners of the bumper are about as low as its middle, and no tyre stands
  * between them. The tyres are behind the corners, so the floor is level from one side to the other, just below the bumper.
  */
-function headOn(low: Int32Array, tyres: number[], first: number, last: number, sw: number, sh: number): { floor: Floor; line: Stand['line'] } | null {
-  if (sw / sh > 1.5) return null;
+function headOn(car: Buffer, low: Int32Array, tyres: number[], first: number, last: number, sw: number, sh: number): { floor: Floor; line: Stand['line'] } | null {
+  // a wide one (a pickup) must look the same on both sides
+  if (sw / sh > 1.5 && (sw / sh > 2.3 || evenSides(car, first, last, sw, sh) < 0.94)) return null;
   // the body without its mirrors
   let a = first;
   while (a < last && low[a] < sh * 0.6) a++;
@@ -1060,11 +1267,18 @@ function headOn(low: Int32Array, tyres: number[], first: number, last: number, s
   if (a - first > sw * 0.13 || last - b > sw * 0.13 || Math.abs(a - first - (last - b)) > sw * 0.07) return null;
   let deep = 0;
   for (let x = a; x <= b; x++) deep = Math.max(deep, low[x]);
+  // a tow hitch hangs below the bumper: it isn't the bumper's edge, but stays above the floor
+  const hitch = deep;
+  const edge = [...low.subarray(Math.round(a + wide * 0.1), Math.round(b - wide * 0.1))].sort((p, q) => p - q);
+  const bumper = edge[Math.floor(edge.length * 0.7)];
+  const hangs = hitch - bumper > sh * 0.03;
+  if (hangs) deep = bumper;
   const corner = (u: number) => deep - low[Math.round(a + wide * u)];
   if (corner(0.08) > sh * 0.17 || corner(0.92) > sh * 0.17) return null;
-  if (tyres.some((x) => x > a + wide * 0.25 && x < b - wide * 0.25)) return null;
+  // (a dark hitch looks like one)
+  if (tyres.some((x) => x > a + wide * 0.25 && x < b - wide * 0.25) && evenSides(car, first, last, sw, sh) < 0.94) return null;
   const ground = new Float32Array(low.length);
-  const y = Math.min(deep + 1 + sh * HANG_FRONT, sh * 1.1);
+  const y = hangs ? Math.max(deep + 1 + sh * HANG_HITCH, hitch + sh * 0.04) : Math.min(deep + 1 + sh * HANG_FRONT, sh * 1.1);
   for (let x = first; x <= last; x++) {
     const u = Math.min(1, Math.abs((2 * (x - a)) / wide - 1));
     ground[x] = Math.max(low[x], y - sh * (0.015 * u ** 2 + 0.05 * u ** 10));
@@ -1110,6 +1324,8 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
   const under = Buffer.alloc(w * h);
   const touch = Buffer.alloc(w * h);
   const lip = Buffer.alloc(w * h); // close below a bumper or sill: its lower edge stays clear
+  const tyres = Buffer.alloc(w * h);
+  const body = Buffer.alloc(w * h);
   const inset = sw * 0.035;
   for (let cx = 0; cx < w; cx++) {
     const x = Math.round(cx * S - left);
@@ -1120,31 +1336,40 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
     const gap = Math.max(1, ground - low);
     for (let y = Math.max(0, Math.floor((top + low - sh * 0.06) / S)); y <= Math.min(h - 1, Math.ceil((top + ground) / S)); y++) {
       const t = Math.max(0, Math.min(1, ((y * S - top - low) / gap - 0.6) / 0.45));
-      under[y * w + cx] = Math.round(255 * end * (1 - UNDER_LIGHT * t * t * (3 - 2 * t) * Math.min(1, gap / (sh * 0.05))));
+      under[y * w + cx] = Math.round(255 * end * (1 - (f.level ? UNDER_LIGHT * 0.5 : UNDER_LIGHT) * t * t * (3 - 2 * t) * Math.min(1, gap / (sh * 0.05))));
     }
-    // straight on, the tyres stand behind the corners of the bumper: dark down to the floor there, round at the bottom
+    // straight on, the tyres stand behind the corners of the bumper: dark down to the floor there, with a clear edge
     if (f.level) {
       const u = Math.abs((2 * (x - f.first)) / (f.last - f.first) - 1);
-      const off = Math.abs(u - 0.76) / 0.13;
+      const off = Math.abs(u - 0.76) / 0.125;
       if (off < 1) {
-        const foot = ground + sh * 0.004 - sh * 0.03 * (1 - Math.sqrt(1 - off * off));
-        for (let y = Math.floor((top + low - sh * 0.02) / S); y <= Math.min(h - 1, Math.ceil((top + foot) / S)); y++) touch[y * w + cx] = 235;
+        const foot = ground + sh * 0.004 - sh * 0.022 * (1 - Math.sqrt(1 - off ** 6));
+        for (let y = Math.floor((top + low - sh * 0.02) / S); y <= Math.min(h - 1, Math.ceil((top + foot) / S)); y++) tyres[y * w + cx] = 255;
       }
+      // between them the vehicle's underside: nearly black behind the bumper, and the floor comes out of it
+      if (u < 0.88) for (let y = Math.floor((top + low - sh * 0.02) / S); y <= Math.min(h - 1, Math.ceil((top + low + gap * 0.5) / S)); y++) body[y * w + cx] = 255;
     }
     lipBelow(lip, w, h, cx, S, top + low, sh, end * Math.min(1, gap / (sh * 0.02)));
     const c = Math.exp(-(ground - f.low[x]) / (sh * 0.012));
     if (c > 0.05) for (let y = Math.max(0, Math.floor((top + ground - sh * 0.03) / S)); y <= Math.min(h - 1, Math.ceil((top + ground + sh * 0.006) / S)); y++) touch[y * w + cx] = Math.round(255 * c);
   }
   const soft = (b: Buffer, s: number) => sharp(b, { raw: { width: w, height: h, channels: 1 } }).blur(Math.max(0.5, s / S)).toColourspace('b-w').raw().toBuffer();
-  const [a, b, wide, l] = [await soft(under, sh * 0.014), await soft(touch, sh * 0.007), await soft(under, sh * 0.06), await soft(lip, sh * 0.009)];
+  const [a, b, wide, l, o, d] = [await soft(under, sh * 0.014), await soft(touch, sh * 0.007), await soft(under, sh * 0.06), await soft(lip, sh * 0.009), await soft(tyres, sh * 0.005), await soft(body, sh * 0.022)];
   const small = Buffer.alloc(w * h);
-  for (let i = 0; i < w * h; i++) small[i] = Math.round(255 * look.strength * (1 - (1 - 0.86 * (a[i] / 255)) * (1 - 0.9 * (b[i] / 255)) * (1 - 0.4 * (wide[i] / 255)) * (1 - 0.7 * (l[i] / 255))));
-  const all = await sharp(small, { raw: { width: w, height: h, channels: 1 } }).resize(OW, OH, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer();
+  const black = Buffer.alloc(w * h);
+  for (let i = 0; i < w * h; i++) {
+    small[i] = Math.round(255 * look.strength * (1 - (1 - 0.86 * (a[i] / 255)) * (1 - 0.9 * (b[i] / 255)) * (1 - 0.4 * (wide[i] / 255)) * (1 - 0.7 * (l[i] / 255))));
+    black[i] = Math.round(255 * (1 - (1 - 0.93 * (o[i] / 255)) * (1 - 0.8 * (d[i] / 255))));
+  }
+  const large = (m: Buffer) => sharp(m, { raw: { width: w, height: h, channels: 1 } }).resize(OW, OH, { fit: 'fill', kernel: 'cubic' }).toColourspace('b-w').raw().toBuffer() as Promise<Buffer>;
+  const all = await large(small);
+  const dark = f.level ? await large(black) : null;
   for (let x = 0; x < OW; x++) {
     const e = edge(x);
     for (let y = 0; y < Math.min(OH, e); y++) {
       const v = all[y * OW + x];
       if (v) mix(rgb, (y * OW + x) * 3, look.colour[0], look.colour[1], look.colour[2], (v / 255) * Math.min(1, (e - y) / fade) * (1 - (lines?.[y * OW + x] || 0)));
+      if (dark?.[y * OW + x]) mix(rgb, (y * OW + x) * 3, 15, 16, 19, (dark[y * OW + x] / 255) * Math.min(1, (e - y) / fade));
     }
   }
 }
@@ -1152,6 +1377,8 @@ async function stageShadow(sharp: Sharp, rgb: Buffer, f: Floor, sw: number, sh: 
 /** the vehicle mirrored at the floor line, fading out downwards and at both ends */
 async function stageReflection(sharp: Sharp, rgb: Buffer, car: Buffer, f: Floor, sw: number, sh: number, left: number, top: number, OW: number, OH: number, edge: (x: number) => number, stage: Stage, lines: Float32Array | null): Promise<void> {
   const strength = stage.reflection;
+  // straight on, a tow hitch or a strap below the bumper gives no reflection of its own
+  const lowest = f.level ? [...f.low.subarray(f.first, f.last + 1)].sort((p, q) => p - q)[Math.floor((f.last - f.first) * 0.7)] : sh;
   const rh = Math.round(sh * 0.42);
   const H2 = sh + rh;
   const col = Buffer.alloc(sw * H2 * 4);
@@ -1159,14 +1386,16 @@ async function stageReflection(sharp: Sharp, rgb: Buffer, car: Buffer, f: Floor,
   for (let x = f.first; x <= f.last; x++) {
     const end = Math.max(0, Math.min(1, (x - f.first) / inset, (f.last - x) / inset));
     const g = Math.round(f.ground[x]);
+    // a bumper high above the floor is reflected weakly, in its own shadow
+    const weak = f.corner && f.low[x] >= 0 ? 1 - 0.75 * Math.min(1, Math.max(0, (g - f.low[x]) / sh - 0.03) / 0.05) : 1;
     for (let d = 0; d < rh; d++) {
       const sy = g - d;
       const ty = g + d + 1;
       if (sy < 0 || ty >= H2) break;
       const si = (sy * sw + x) * 4;
-      if (sy >= sh || !car[si + 3]) continue;
+      if (sy >= sh || sy > lowest || !car[si + 3]) continue;
       car.copy(col, (ty * sw + x) * 4, si, si + 3);
-      col[(ty * sw + x) * 4 + 3] = Math.round(car[si + 3] * strength * end * (1 - d / rh) ** 1.5);
+      col[(ty * sw + x) * 4 + 3] = Math.round(car[si + 3] * strength * weak * end * (1 - d / rh) ** 1.5);
     }
   }
   const m = await sharp(col, { raw: { width: sw, height: H2, channels: 4 } }).blur(Math.max(0.6, sh * 0.004)).raw().toBuffer();

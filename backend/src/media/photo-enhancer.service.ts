@@ -617,7 +617,7 @@ export function dilate(m: Mask, W: number, H: number, r: number): Mask {
   return out;
 }
 
-type Piece = { id: number; area: number; x0: number; y0: number; x1: number; y1: number; sx: number; sy: number; border: boolean };
+export type Piece = { id: number; area: number; x0: number; y0: number; x1: number; y1: number; sx: number; sy: number; border: boolean };
 
 /** 4-connected pieces of m: label per pixel (-1 = none) and their stats */
 export function pieces(m: Mask, W: number, H: number): { label: Int32Array; list: Piece[] } {
