@@ -18,6 +18,7 @@ POST /  (header X-Cutout-Key), multipart form:
 
 Deploy:  modal deploy modal_cutout.py      (birefnet-lite-graph.onnx must be next to this file)
 Secret:  modal secret create gpu-cutout GPU_CUTOUT_KEY=...
+Options, read while deploying:  CUTOUT_KEEP_WARM_S=600 CUTOUT_GPUS=L4,A10 modal deploy modal_cutout.py
 """
 
 import base64
@@ -33,6 +34,12 @@ import modal
 MODELS = os.environ.get("CUTOUT_MODELS", "/models")
 GRAPH = "birefnet-lite-graph.onnx"
 SIDE = 1024
+
+# Tried in this order: when Modal has no L4 free, the next one is used instead of waiting in line. All run the same models.
+GPUS = [g.strip() for g in os.environ.get("CUTOUT_GPUS", "L4,A10,T4").split(",") if g.strip()]
+# The GPU stays ready this long after the last photo. This time is billed too: 300 s cost about $0.08 on an L4.
+KEEP_WARM_S = min(1200, max(60, int(os.environ.get("CUTOUT_KEEP_WARM_S", "300"))))
+
 MAX_BYTES = 40 * 1024 * 1024
 MAX_PIXELS = 50_000_000
 
@@ -402,13 +409,14 @@ def web_app(models: Models, key: str):
 
 
 @app.cls(
-    gpu="L4",
+    gpu=GPUS,
+    # no region on purpose: Modal may then use every region. Naming some makes the choice smaller and costs more
     cpu=2.0,
     memory=8192,
     secrets=[modal.Secret.from_name("gpu-cutout", required_keys=["GPU_CUTOUT_KEY"])],
     min_containers=0,  # nothing runs, nothing is billed, when no photos are made
     max_containers=1,  # never two GPUs at once: more photos wait in line (the API sends one at a time anyway)
-    scaledown_window=90,  # stays ready this long after a photo; this time is billed too
+    scaledown_window=KEEP_WARM_S,
     timeout=60,
     startup_timeout=240,
 )

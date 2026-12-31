@@ -86,7 +86,7 @@ export class OwnStudioService {
       if (openDoor) {
         let door = this.doors.get(key);
         if (!door) {
-          const r = await this.enhancer.exclusive(() => this.withModels((m) => this.cutDoor(m, photo)), TIMEOUT_MS);
+          const r = await this.withModels((m) => this.cutDoor(m, photo));
           if (!r.ok) return r;
           door = r.door;
           this.doors.set(key, door);
@@ -97,7 +97,7 @@ export class OwnStudioService {
       }
       let cut = this.cache.get(key);
       if (!cut) {
-        const r = await this.enhancer.exclusive(() => this.withModels((m) => this.cutOut(m, photo, box || null)), TIMEOUT_MS);
+        const r = await this.withModels((m) => this.cutOut(m, photo, box || null));
         if (!r.ok) return r;
         cut = r.cut;
         this.cache.set(key, cut);
@@ -110,26 +110,20 @@ export class OwnStudioService {
     }
   }
 
-  /** the job with the GPU's models; when they fail, from the start with this server's own */
-  private async withModels<T>(job: (m: StudioModels) => Promise<T>): Promise<T> {
-    const gpu = this.gpu.start();
-    if (gpu) {
-      const t0 = Date.now();
-      try {
-        const r = await job(gpu);
-        this.gpu.worked(Date.now() - t0);
-        return r;
-      } catch (e) {
-        if (!(e instanceof GpuCutoutError)) throw e;
-        this.gpu.failed(e);
-      }
-    }
-    return job({
+  /**
+   * The job with the GPU's models; when they fail, from the start with this server's own. Only those go through the queue
+   * (one photo at a time): a photo that waits for the GPU does not hold up the other dealerships.
+   */
+  private async withModels<T>(job: (m: StudioModels) => Promise<T>): Promise<T | { ok: false; reason: string }> {
+    const gpu = await this.gpu.run(job);
+    if (gpu) return gpu.done;
+    const own: StudioModels = {
       mask: (rgb, w, h) => this.enhancer.predictMask(rgb, w, h),
       find: (rgb, w, h, box) => this.finder.find(rgb, w, h, box),
       ground: (rgb, w, h, car) => this.finder.ground(rgb, w, h, car),
       open: () => this.fine.open(),
-    });
+    };
+    return this.enhancer.exclusive(() => job(own), TIMEOUT_MS);
   }
 
   private async cutOut(models: StudioModels, photo: Buffer, hint: VehicleBox | null): Promise<{ ok: true; cut: Cut } | { ok: false; reason: string }> {

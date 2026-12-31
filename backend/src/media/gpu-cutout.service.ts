@@ -8,11 +8,16 @@ import type { PixelBox } from './vehicle-finder.service.js';
  * server's CPU. Only the masks come from there; everything else stays in own-studio.service.ts.
  *
  * backend/.env:  GPU_CUTOUT_URL=https://…modal.run   GPU_CUTOUT_KEY=…   Without the URL nothing changes: this server does it.
+ *                GPU_CUTOUT_TIMEOUT_MS=90000
  * When the GPU does not answer in time or fails, own-studio.service.ts makes the photo again with this server's own models.
  */
 const SIDE = 1024;
-/** for one photo in all. A sleeping GPU has to start first; the own models still fit in Our Studio's time limit after it */
-const PHOTO_MS = 28_000;
+/** GPU_CUTOUT_TIMEOUT_MS: for one photo in all. A sleeping GPU has to be found and started first */
+const PHOTO_MS = 90_000;
+/** not more: the portals wait 180 s for a photo (lib/backend-proxy.ts), and this server's own models must still fit in */
+const PHOTO_MAX_MS = 120_000;
+/** photos on their way to the GPU at the same time (all dealerships); the pixels of each need some 100 MB here */
+const AT_ONCE = 2;
 /** after this many failures in a row the GPU is left alone for a while, so photos don't wait for it each time */
 const FAILS = 3;
 const PAUSE_MS = 5 * 60_000;
@@ -45,22 +50,63 @@ export class GpuCutoutService {
   private fails = 0;
   private pausedUntil = 0;
   private warned = false;
+  private active = 0;
+  private readonly waiting: (() => void)[] = [];
 
   constructor(private readonly enhancer: VehiclePhotoEnhancerService) {}
 
-  /** the GPU's models for one photo; null = not set up, or left alone for now */
-  start(): StudioModels | null {
-    const url = this.url();
-    if (!url || Date.now() < this.pausedUntil) return null;
-    return new GpuModels(url, process.env.GPU_CUTOUT_KEY?.trim() || '', this.enhancer);
+  /** The job with the GPU's models. null = not set up, left alone for now, or failed: this server has to do it. */
+  async run<T>(job: (m: StudioModels) => Promise<T>): Promise<{ done: T } | null> {
+    if (!this.ready()) return null;
+    const t0 = Date.now();
+    const until = t0 + photoMs();
+    if (!(await this.turn(until))) {
+      this.log.warn("other photos kept the GPU busy: this server's own models make the photo");
+      return null;
+    }
+    try {
+      if (!this.ready()) return null; // it failed for the photos before this one
+      const done = await job(new GpuModels(this.url(), process.env.GPU_CUTOUT_KEY?.trim() || '', this.enhancer, until, photoMs()));
+      this.fails = 0;
+      this.log.log(`cut out on the GPU in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+      return { done };
+    } catch (e) {
+      if (!(e instanceof GpuCutoutError)) throw e;
+      this.failed(e);
+      return null;
+    } finally {
+      this.active--;
+      this.waiting.shift()?.();
+    }
   }
 
-  worked(ms: number) {
-    this.fails = 0;
-    this.log.log(`cut out on the GPU in ${(ms / 1000).toFixed(1)} s`);
+  private ready(): boolean {
+    return !!this.url() && Date.now() >= this.pausedUntil;
   }
 
-  failed(e: GpuCutoutError) {
+  /** waits for one of the AT_ONCE places; false = none in time */
+  private async turn(until: number): Promise<boolean> {
+    while (this.active >= AT_ONCE) {
+      const left = until - Date.now();
+      if (left <= 0) return false;
+      await new Promise<void>((resolve) => {
+        const go = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          const i = this.waiting.indexOf(go);
+          if (i >= 0) this.waiting.splice(i, 1);
+          resolve();
+        }, left);
+        this.waiting.push(go);
+      });
+    }
+    this.active++;
+    return true;
+  }
+
+  private failed(e: GpuCutoutError) {
     this.fails++;
     const pause = e.pause || this.fails >= FAILS;
     if (pause) {
@@ -86,7 +132,6 @@ export class GpuCutoutService {
 }
 
 class GpuModels implements StudioModels {
-  private readonly until = Date.now() + PHOTO_MS;
   /** what came back before it was asked for */
   private readonly fine = new Map<Buffer, Buffer>();
   private readonly found = new Map<Buffer, Uint8Array | null>();
@@ -95,6 +140,8 @@ class GpuModels implements StudioModels {
     private readonly url: string,
     private readonly key: string,
     private readonly enhancer: VehiclePhotoEnhancerService,
+    private readonly until: number,
+    private readonly limitMs: number,
   ) {}
 
   async mask(rgb: Buffer, w: number, h: number, next: { fine?: boolean; box?: PixelBox } = {}): Promise<Buffer | null> {
@@ -173,7 +220,8 @@ class GpuModels implements StudioModels {
   /** one PNG mask per task, null = nothing found. Throws GpuCutoutError */
   private async send(tasks: Task[]): Promise<(Buffer | null)[]> {
     const left = this.until - Date.now();
-    if (left <= 0) throw new GpuCutoutError(`no answer in ${PHOTO_MS / 1000} s`);
+    const late = `no answer in ${Math.round(this.limitMs / 1000)} s`;
+    if (left <= 0) throw new GpuCutoutError(late);
     const form = new FormData();
     const attach = (name: string, png: Buffer) => form.append(name, new Blob([new Uint8Array(png)], { type: 'image/png' }), `${name}.png`);
     const jobs = tasks.map(({ job, png }, i) => {
@@ -195,12 +243,17 @@ class GpuModels implements StudioModels {
     } catch (e) {
       if (e instanceof GpuCutoutError) throw e;
       const err = e as Error & { cause?: Error };
-      throw new GpuCutoutError(err.name === 'TimeoutError' ? `no answer in ${PHOTO_MS / 1000} s` : err.cause?.message || err.message);
+      throw new GpuCutoutError(err.name === 'TimeoutError' ? late : err.cause?.message || err.message);
     }
     const r = body?.results;
     if (!Array.isArray(r) || r.length !== tasks.length || r.some((x) => !x || (x.mask !== null && typeof x.mask !== 'string'))) throw new GpuCutoutError('an unexpected answer came back');
     return r.map((x) => (x.mask ? Buffer.from(x.mask, 'base64') : null));
   }
+}
+
+function photoMs(): number {
+  const v = Number(process.env.GPU_CUTOUT_TIMEOUT_MS?.trim() || PHOTO_MS);
+  return Number.isFinite(v) && v > 0 ? Math.min(PHOTO_MAX_MS, Math.max(5000, v)) : PHOTO_MS;
 }
 
 /** the size EfficientSAM works at */
