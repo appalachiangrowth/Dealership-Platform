@@ -77,6 +77,7 @@ type SharpImg = {
   blur(s?: number): SharpImg;
   raw(): SharpImg;
   png(o?: Record<string, unknown>): SharpImg;
+  webp(o?: Record<string, unknown>): SharpImg;
   jpeg(o?: Record<string, unknown>): SharpImg;
   toBuffer(o: { resolveWithObject: true }): Promise<{ data: Buffer; info: { width: number; height: number; channels: number } }>;
   toBuffer(): Promise<Buffer>;
@@ -539,41 +540,80 @@ export function distInside(m: Mask, W: number, H: number): Float32Array {
   const d = new Float32Array(n);
   const INF = 1e9;
   const D2 = Math.SQRT2;
-  for (let i = 0; i < n; i++) d[i] = m[i] ? INF : 0;
-  for (let y = 0; y < H; y++)
-    for (let x = 0, i = y * W; x < W; x++, i++) {
-      if (!d[i]) continue;
-      let v = d[i];
-      if (x > 0 && d[i - 1] + 1 < v) v = d[i - 1] + 1;
+  const f = Math.fround;
+  // only the rows and columns with something in them (the rest is 0 and stays 0)
+  const b = box(m, W, H);
+  if (!b) return d;
+  for (let y = b.y0; y <= b.y1; y++) {
+    let left = b.x0 > 0 ? 0 : INF; // INF: the image edge is no bound
+    for (let x = b.x0, i = y * W + x; x <= b.x1; x++, i++) {
+      if (!m[i]) {
+        left = 0;
+        continue;
+      }
+      let v = left + 1 < INF ? left + 1 : INF;
       if (y > 0) {
-        if (d[i - W] + 1 < v) v = d[i - W] + 1;
+        const up = d[i - W] + 1;
+        if (up < v) v = up;
         if (x > 0 && d[i - W - 1] + D2 < v) v = d[i - W - 1] + D2;
         if (x < W - 1 && d[i - W + 1] + D2 < v) v = d[i - W + 1] + D2;
       }
-      d[i] = v;
+      d[i] = left = f(v);
     }
-  for (let y = H - 1; y >= 0; y--)
-    for (let x = W - 1, i = y * W + W - 1; x >= 0; x--, i--) {
-      if (!d[i]) continue;
+  }
+  for (let y = b.y1; y >= b.y0; y--) {
+    let right = b.x1 < W - 1 ? 0 : INF;
+    for (let x = b.x1, i = y * W + x; x >= b.x0; x--, i--) {
       let v = d[i];
-      if (x < W - 1 && d[i + 1] + 1 < v) v = d[i + 1] + 1;
-      if (y < H - 1) {
-        if (d[i + W] + 1 < v) v = d[i + W] + 1;
-        if (x < W - 1 && d[i + W + 1] + D2 < v) v = d[i + W + 1] + D2;
-        if (x > 0 && d[i + W - 1] + D2 < v) v = d[i + W - 1] + D2;
+      // 1 = next to the edge: it can't get nearer
+      if (v > 1) {
+        if (right + 1 < v) v = right + 1;
+        if (y < H - 1) {
+          const down = d[i + W] + 1;
+          if (down < v) v = down;
+          if (x < W - 1 && d[i + W + 1] + D2 < v) v = d[i + W + 1] + D2;
+          if (x > 0 && d[i + W - 1] + D2 < v) v = d[i + W - 1] + D2;
+        }
+        d[i] = v = f(v);
       }
-      d[i] = v;
+      right = v;
     }
+  }
   return d;
+}
+
+/** the part of the picture m has something in */
+function box(m: Mask, W: number, H: number): { x0: number; y0: number; x1: number; y1: number } | null {
+  let [x0, y0, x1, y1] = [W, -1, -1, -1];
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    let a = 0;
+    while (a < W && !m[row + a]) a++;
+    if (a === W) continue;
+    if (y0 < 0) y0 = y;
+    y1 = y;
+    if (a < x0) x0 = a;
+    let z = W - 1;
+    while (z > x1 && !m[row + z]) z--;
+    if (z > x1) x1 = z;
+  }
+  return y0 < 0 ? null : { x0, y0, x1, y1 };
 }
 
 /** pixels within r px of m (dilation) */
 export function dilate(m: Mask, W: number, H: number, r: number): Mask {
-  const inv = new Uint8Array(W * H);
-  for (let i = 0; i < inv.length; i++) inv[i] = m[i] ? 0 : 1;
-  const d = distInside(inv, W, H);
   const out = new Uint8Array(W * H);
-  for (let i = 0; i < out.length; i++) out[i] = m[i] || d[i] <= r ? 1 : 0;
+  const b = box(m, W, H);
+  if (!b) return out;
+  // farther away than r nothing is reached: only that part is looked at
+  const q = Math.ceil(r) + 1;
+  const [x0, y0] = [Math.max(0, b.x0 - q), Math.max(0, b.y0 - q)];
+  const w = Math.min(W - 1, b.x1 + q) - x0 + 1;
+  const h = Math.min(H - 1, b.y1 + q) - y0 + 1;
+  const inv = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0, i = y * w, k = (y0 + y) * W + x0; x < w; x++, i++, k++) inv[i] = m[k] ? 0 : 1;
+  const d = distInside(inv, w, h);
+  for (let y = 0; y < h; y++) for (let x = 0, i = y * w, k = (y0 + y) * W + x0; x < w; x++, i++, k++) out[k] = d[i] <= r ? 1 : 0;
   return out;
 }
 
@@ -581,35 +621,75 @@ type Piece = { id: number; area: number; x0: number; y0: number; x1: number; y1:
 
 /** 4-connected pieces of m: label per pixel (-1 = none) and their stats */
 export function pieces(m: Mask, W: number, H: number): { label: Int32Array; list: Piece[] } {
-  const n = W * H;
-  const label = new Int32Array(n).fill(-1);
-  const stack = new Int32Array(n);
+  const label = new Int32Array(W * H).fill(-1);
+  // runs of every row, joined with the ones they touch in the row above. The first run of a piece is its number for now
+  let size = 4096;
+  let from = new Int32Array(size);
+  let to = new Int32Array(size);
+  let parent = new Int32Array(size);
+  let count = 0;
+  const first = new Int32Array(H + 1);
+  const root = (a: number) => {
+    while (parent[a] !== a) a = parent[a] = parent[parent[a]];
+    return a;
+  };
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    first[y] = count;
+    let above = y ? first[y - 1] : 0;
+    const aboveEnd = y ? first[y] : 0;
+    for (let x = 0; x < W; ) {
+      if (!m[row + x]) {
+        x++;
+        continue;
+      }
+      const x0 = x;
+      while (x < W && m[row + x]) x++;
+      if (count === size) {
+        size *= 2;
+        const larger = (a: Int32Array<ArrayBuffer>) => {
+          const b = new Int32Array(size);
+          b.set(a);
+          return b;
+        };
+        [from, to, parent] = [larger(from), larger(to), larger(parent)];
+      }
+      from[count] = x0;
+      to[count] = x; // one after the last
+      parent[count] = count;
+      while (above < aboveEnd && to[above] <= x0) above++;
+      for (let k = above; k < aboveEnd && from[k] < x; k++) {
+        const a = root(k);
+        const b = root(count);
+        if (a < b) parent[b] = a;
+        else parent[a] = b;
+      }
+      count++;
+    }
+  }
+  first[H] = count;
   const list: Piece[] = [];
-  for (let s = 0; s < n; s++) {
-    if (!m[s] || label[s] >= 0) continue;
-    const pc: Piece = { id: list.length, area: 0, x0: W, y0: H, x1: 0, y1: 0, sx: 0, sy: 0, border: false };
-    let sp = 0;
-    stack[sp++] = s;
-    label[s] = pc.id;
-    while (sp) {
-      const p = stack[--sp];
-      const x = p % W;
-      const y = (p - x) / W;
-      pc.area++;
-      pc.sx += x;
-      pc.sy += y;
-      if (x < pc.x0) pc.x0 = x;
-      if (x > pc.x1) pc.x1 = x;
+  const id = new Int32Array(count);
+  for (let y = 0; y < H; y++)
+    for (let k = first[y]; k < first[y + 1]; k++) {
+      const a = root(k);
+      if (a === k) {
+        id[k] = list.length;
+        list.push({ id: list.length, area: 0, x0: W, y0: H, x1: 0, y1: 0, sx: 0, sy: 0, border: false });
+      }
+      const pc = list[id[a]];
+      const [x0, x1] = [from[k], to[k] - 1];
+      const len = x1 - x0 + 1;
+      pc.area += len;
+      pc.sx += ((x0 + x1) * len) / 2;
+      pc.sy += y * len;
+      if (x0 < pc.x0) pc.x0 = x0;
+      if (x1 > pc.x1) pc.x1 = x1;
       if (y < pc.y0) pc.y0 = y;
       if (y > pc.y1) pc.y1 = y;
-      if (x === 0 || y === 0 || x === W - 1 || y === H - 1) pc.border = true;
-      if (x > 0 && m[p - 1] && label[p - 1] < 0) (label[p - 1] = pc.id), (stack[sp++] = p - 1);
-      if (x < W - 1 && m[p + 1] && label[p + 1] < 0) (label[p + 1] = pc.id), (stack[sp++] = p + 1);
-      if (y > 0 && m[p - W] && label[p - W] < 0) (label[p - W] = pc.id), (stack[sp++] = p - W);
-      if (y < H - 1 && m[p + W] && label[p + W] < 0) (label[p + W] = pc.id), (stack[sp++] = p + W);
+      if (x0 === 0 || y === 0 || x1 === W - 1 || y === H - 1) pc.border = true;
+      label.fill(pc.id, y * W + x0, y * W + x1 + 1);
     }
-    list.push(pc);
-  }
   return { label, list };
 }
 

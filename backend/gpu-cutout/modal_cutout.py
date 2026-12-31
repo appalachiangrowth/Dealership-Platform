@@ -10,6 +10,8 @@ with the models on the server, and the server can take over at any time.
 
 POST /  (header X-Cutout-Key), multipart form:
   image=<photo>                      -> image/png, the vehicle with a transparent background (BiRefNet alone; for tests)
+  image=<photo>, /?format=mask       -> image/png, only the gray mask, 1024 x 1024 as the model makes it: stretch it to the
+                                        photo's size (header X-Cutout-Size). The same as a form field: format=mask
   jobs=<json> and its image files    -> {"results": [...], "ms": n}, one result per job (used by gpu-cutout.service.ts):
     {"model": "isnet"|"birefnet", "image": "<field>"}                 1024 x 1024 picture
     {"model": "sam_vehicle", "image": "<field>", "box": [x0,y0,x1,y1]}
@@ -327,21 +329,23 @@ def decode(data: bytes, mode: str):
     return np.array(Image.open(io.BytesIO(data)).convert(mode))
 
 
-def png(picture) -> bytes:
+def png(picture, level: int = 1) -> bytes:
     from PIL import Image
 
     out = io.BytesIO()
-    Image.fromarray(picture).save(out, "PNG", compress_level=1)
+    Image.fromarray(picture).save(out, "PNG", compress_level=level)
     return out.getvalue()
 
 
-def cut_out(models: Models, data: bytes) -> tuple[bytes, int, int]:
-    """a photo as it was uploaded -> PNG with a transparent background"""
+def cut_out(models: Models, data: bytes, only_mask: bool = False) -> tuple[bytes, int, int]:
+    """a photo as it was uploaded -> PNG with a transparent background, or only the mask"""
     import numpy as np
     from PIL import Image, ImageOps
 
     photo = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     mask = models.birefnet(np.array(photo.resize((SIDE, SIDE), Image.Resampling.BICUBIC)))
+    if only_mask:
+        return png(mask, 6), *photo.size
     photo.putalpha(Image.fromarray(mask).resize(photo.size, Image.Resampling.BICUBIC))
     return png(np.array(photo)), *photo.size
 
@@ -361,7 +365,7 @@ def run_jobs(models: Models, jobs: list, files: dict) -> list:
             m = models.sam_ground(px, decode(files[j["car"]], "L"))
         else:
             raise ValueError("unknown model")
-        out.append({"mask": None if m is None else base64.b64encode(png(m)).decode()})
+        out.append({"mask": None if m is None else base64.b64encode(png(m, 6)).decode()})
     return out
 
 
@@ -396,7 +400,10 @@ def web_app(models: Models, key: str):
                 return {"results": results, "ms": round((time.perf_counter() - t0) * 1000)}
             if "image" not in files:
                 raise ValueError("send the photo as the form field: image")
-            data, w, h = await run_in_threadpool(cut_out, models, files["image"])
+            kind = request.query_params.get("format") or form.get("format") or "rgba"
+            if kind not in ("rgba", "mask"):
+                raise ValueError("format must be rgba or mask")
+            data, w, h = await run_in_threadpool(cut_out, models, files["image"], kind == "mask")
             ms = round((time.perf_counter() - t0) * 1000)
             return Response(data, media_type="image/png", headers={"X-Cutout-Ms": str(ms), "X-Cutout-Size": f"{w}x{h}"})
         except (ValueError, KeyError, TypeError, OSError, AttributeError, Image.DecompressionBombError) as e:

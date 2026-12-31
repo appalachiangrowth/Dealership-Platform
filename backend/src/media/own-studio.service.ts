@@ -483,10 +483,33 @@ function keepBox(m: Buffer, W: number, H: number, b: { x0: number; y0: number; x
   }
 }
 
+/* 1 / 0 masks, as plain loops: they run over millions of pixels many times per photo */
+function over(a: Uint8Array, least: number): Uint8Array {
+  const m = new Uint8Array(a.length);
+  for (let i = 0; i < m.length; i++) if (a[i] >= least) m[i] = 1;
+  return m;
+}
+function same(label: Int32Array, id: number): Uint8Array {
+  const m = new Uint8Array(label.length);
+  for (let i = 0; i < m.length; i++) if (label[i] === id) m[i] = 1;
+  return m;
+}
+function not(a: Uint8Array): Uint8Array {
+  const m = new Uint8Array(a.length);
+  for (let i = 0; i < m.length; i++) m[i] = 1 - a[i];
+  return m;
+}
+/** 0 / 255 */
+function full(a: Uint8Array): Buffer {
+  const m = Buffer.alloc(a.length);
+  for (let i = 0; i < m.length; i++) if (a[i]) m[i] = 255;
+  return m;
+}
+
 /** a finished mask as refineMask returns it */
 function outline(raw: Buffer, W: number, H: number): { alpha: Buffer; dist: Float32Array } {
-  const m = Uint8Array.from(raw, (v) => (v >= 128 ? 1 : 0));
-  return { alpha: Buffer.from(m.map((v) => v * 255)), dist: distInside(m, W, H) };
+  const m = over(raw, 128);
+  return { alpha: full(m), dist: distInside(m, W, H) };
 }
 
 /** how sure ISNet must be of a mirror, 0 … 255 */
@@ -575,45 +598,47 @@ async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer
     const p = pieces(m, W, H);
     return { label: p.label, main: p.list.sort((a, b) => b.area - a.area)[0] };
   };
-  const solid = () => Uint8Array.from(out, (v) => (v >= 128 ? 1 : 0));
 
   if (found) {
     const f = biggest(found);
     if (!f.main) return null;
-    let car: Uint8Array = Uint8Array.from(f.label, (v) => (v === f.main.id ? 1 : 0));
+    let car: Uint8Array = same(f.label, f.main.id);
     car = fillHoles(car, W, H, f.main.area * 0.1);
-    if (overlap(Buffer.from(car.map((v) => v * 255)), out) < 0.7) return null;
+    if (overlap(full(car), out) < 0.7) return null;
     const r = Math.max(4, Math.round((f.main.x1 - f.main.x0 + 1) * 0.008));
     const inside = distInside(car, W, H);
-    const outside = distInside(car.map((v) => 1 - v), W, H);
+    const outside = distInside(not(car), W, H);
     const wrong = new Uint8Array(n);
     const mark = (test: (i: number) => boolean, least: number) => {
       const m = new Uint8Array(n);
       for (let i = 0; i < n; i++) m[i] = test(i) ? 1 : 0;
       const p = pieces(m, W, H);
-      for (let i = 0; i < n; i++) if (p.label[i] >= 0 && p.list.find((x) => x.id === p.label[i])!.area > f.main.area * least) wrong[i] = 1;
+      const large = new Uint8Array(p.list.length);
+      for (const x of p.list) if (x.area > f.main.area * least) large[x.id] = 1;
+      for (let i = 0; i < n; i++) if (p.label[i] >= 0 && large[p.label[i]]) wrong[i] = 1;
     };
     // not near the floor: there the finder takes shadow for tyre
     const floor = (f.main.y0 + (f.main.y1 - f.main.y0) * 0.65) * W;
     mark((i) => out[i] < 110 && inside[i] > r && i < floor, 0.002);
     mark((i) => out[i] > 110 && outside[i] > r, 0.02);
     const windows = Math.round(f.main.y0 + (f.main.y1 - f.main.y0) * 0.35) * W;
-    leftovers(rgb, out, car, inside, outside, f.main.area, r, windows, W, H).forEach((v, i) => v && (wrong[i] = 1));
-    if (wrong.some(Boolean)) {
+    const more = leftovers(rgb, out, car, inside, outside, f.main.area, r, windows, W, H);
+    for (let i = 0; i < n; i++) if (more[i]) wrong[i] = 1;
+    if (wrong.includes(1)) {
       const there = dilate(wrong, W, H, r * 2.5);
-      const smooth = await sharp(Buffer.from(car.map((v) => v * 255)), { raw: { width: W, height: H, channels: 1 } }).blur(Math.max(1.2, r * 0.3)).toColourspace('b-w').raw().toBuffer();
+      const smooth = await sharp(full(car), { raw: { width: W, height: H, channels: 1 } }).blur(Math.max(1.2, r * 0.3)).toColourspace('b-w').raw().toBuffer();
       for (let i = 0; i < n; i++) if (there[i]) out[i] = smooth[i];
     }
   }
 
-  const b = biggest(solid());
+  const b = biggest(over(out, 128));
   if (!b.main || b.main.area < n * 0.03) return null;
   const r = Math.max(3, Math.round((b.main.x1 - b.main.x0 + 1) * 0.004));
-  let car: Uint8Array = Uint8Array.from(b.label, (v) => (v === b.main.id ? 1 : 0));
+  let car: Uint8Array = same(b.label, b.main.id);
   car = fillHoles(car, W, H, b.main.area * 0.1);
   for (let i = 0; i < n; i++) if (car[i] && b.label[i] !== b.main.id) out[i] = 255;
-  const mirror = mirrors(raw, car, distInside(car.map((v) => 1 - v), W, H), b.main, r, W, H);
-  if (mirror.some(Boolean)) {
+  const mirror = mirrors(raw, car, distInside(not(car), W, H), b.main, r, W, H);
+  if (mirror.includes(1)) {
     const area = dilate(mirror, W, H, r * 1.6);
     // ISNet may be only half sure of a mirror: measured against its own surest part it becomes solid, not see-through
     const ps = pieces(area, W, H);
@@ -626,9 +651,9 @@ async function fineVehicle(sharp: Sharp, rgb: Buffer, fine: Buffer, zoom: Buffer
     }
   }
   // nothing loose
-  const all = biggest(Uint8Array.from(out, (v) => (v >= 110 ? 1 : 0)));
+  const all = biggest(over(out, 110));
   if (!all.main) return null;
-  const near = dilate(Uint8Array.from(all.label, (v) => (v === all.main.id ? 1 : 0)), W, H, 3);
+  const near = dilate(same(all.label, all.main.id), W, H, 3);
   for (let i = 0; i < n; i++) if (!near[i] || (all.label[i] >= 0 && all.label[i] !== all.main.id)) out[i] = 0;
   return out;
 }
