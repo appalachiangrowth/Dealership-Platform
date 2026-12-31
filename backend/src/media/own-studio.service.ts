@@ -5,6 +5,7 @@ import { join } from 'path';
 import { VehiclePhotoEnhancerService, dilate, distInside, fillHoles, groundLine, isExteriorShot, pieces, refineMask, subjectBox } from './photo-enhancer.service.js';
 import { VehicleFinderService } from './vehicle-finder.service.js';
 import { FineCutoutService } from './fine-cutout.service.js';
+import { GpuCutoutError, GpuCutoutService, type StudioModels } from './gpu-cutout.service.js';
 import { PRESET_MAP } from './studio-backgrounds.js';
 import { STAGES, planStage, stageEdge, stageTop, tiltStage, type Stage, type StageId, type Stand } from './studio-stages.js';
 
@@ -22,6 +23,7 @@ import { STAGES, planStage, stageEdge, stageTop, tiltStage, type Stage, type Sta
  *     floor. A bumper corner hangs above the floor, so the shadow runs below it, not beside it.
  *  4. FRAMING: the vehicle fills the picture and is not made smaller than in the photo. A side that was cut off by the
  *     photo's edge stays at the picture's edge.
+ * The models run on a GPU when GPU_CUTOUT_URL is set (gpu-cutout.service.ts), else, or when that fails, on this server.
  * An OPEN DOOR photographed from outside is different: see cutDoor.
  * Backgrounds: hall and stage = a picture with a stage the vehicle stands on (studio-stages.ts); plain = white studio.
  */
@@ -66,6 +68,7 @@ export class OwnStudioService {
     private readonly enhancer: VehiclePhotoEnhancerService,
     private readonly finder: VehicleFinderService,
     private readonly fine: FineCutoutService,
+    private readonly gpu: GpuCutoutService,
   ) {}
 
   /** one of the dealerships that have Our Studio */
@@ -83,7 +86,7 @@ export class OwnStudioService {
       if (openDoor) {
         let door = this.doors.get(key);
         if (!door) {
-          const r = await this.enhancer.exclusive(() => this.cutDoor(photo), TIMEOUT_MS);
+          const r = await this.enhancer.exclusive(() => this.withModels((m) => this.cutDoor(m, photo)), TIMEOUT_MS);
           if (!r.ok) return r;
           door = r.door;
           this.doors.set(key, door);
@@ -94,7 +97,7 @@ export class OwnStudioService {
       }
       let cut = this.cache.get(key);
       if (!cut) {
-        const r = await this.enhancer.exclusive(() => this.cutOut(photo, box || null), TIMEOUT_MS);
+        const r = await this.enhancer.exclusive(() => this.withModels((m) => this.cutOut(m, photo, box || null)), TIMEOUT_MS);
         if (!r.ok) return r;
         cut = r.cut;
         this.cache.set(key, cut);
@@ -107,7 +110,29 @@ export class OwnStudioService {
     }
   }
 
-  private async cutOut(photo: Buffer, hint: VehicleBox | null): Promise<{ ok: true; cut: Cut } | { ok: false; reason: string }> {
+  /** the job with the GPU's models; when they fail, from the start with this server's own */
+  private async withModels<T>(job: (m: StudioModels) => Promise<T>): Promise<T> {
+    const gpu = this.gpu.start();
+    if (gpu) {
+      const t0 = Date.now();
+      try {
+        const r = await job(gpu);
+        this.gpu.worked(Date.now() - t0);
+        return r;
+      } catch (e) {
+        if (!(e instanceof GpuCutoutError)) throw e;
+        this.gpu.failed(e);
+      }
+    }
+    return job({
+      mask: (rgb, w, h) => this.enhancer.predictMask(rgb, w, h),
+      find: (rgb, w, h, box) => this.finder.find(rgb, w, h, box),
+      ground: (rgb, w, h, car) => this.finder.ground(rgb, w, h, car),
+      open: () => this.fine.open(),
+    });
+  }
+
+  private async cutOut(models: StudioModels, photo: Buffer, hint: VehicleBox | null): Promise<{ ok: true; cut: Cut } | { ok: false; reason: string }> {
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
     const meta = await sharp(photo, { failOn: 'none' }).metadata();
     const long = Math.max(meta.width || 0, meta.height || 0);
@@ -127,7 +152,7 @@ export class OwnStudioService {
     const none = { ok: false as const, reason: 'no whole vehicle was found in the photo' };
 
     // first look: where is the vehicle?
-    const raw1 = await this.enhancer.predictMask(rgb, W, H);
+    const raw1 = await models.mask(rgb, W, H, { fine: true });
     if (!raw1) return none;
     if (hint) {
       // the AI's box only counts when the model sees a vehicle in it too
@@ -154,11 +179,12 @@ export class OwnStudioService {
     };
     {
       const part = await sharp(rgb, { raw: { width: W, height: H, channels: 3 } }).extract({ left: c.x0, top: c.y0, width: cw, height: ch }).raw().toBuffer();
-      const p2 = await this.enhancer.predictMask(part, cw, ch);
+      const near = hint ? grow(hint, W, H, 0.01) : b1;
+      const box = { x0: Math.max(0, near.x0 - c.x0), y0: Math.max(0, near.y0 - c.y0), x1: Math.min(cw, near.x1 - c.x0), y1: Math.min(ch, near.y1 - c.y0) };
+      const p2 = await models.mask(part, cw, ch, { fine: cw < W * ZOOM_BELOW, box });
       if (p2) {
-        const near = hint ? grow(hint, W, H, 0.01) : b1;
-        const found = await this.finder.find(part, cw, ch, { x0: Math.max(0, near.x0 - c.x0), y0: Math.max(0, near.y0 - c.y0), x1: Math.min(cw, near.x1 - c.x0), y1: Math.min(ch, near.y1 - c.y0) });
-        const one = (await this.fineMask(sharp, rgb, W, H, c, part, found, p2)) || (found && (await oneVehicle(sharp, p2, found, cw, ch)));
+        const found = await models.find(part, cw, ch, box);
+        const one = (await this.fineMask(models, sharp, rgb, W, H, c, part, found, p2)) || (found && (await oneVehicle(sharp, p2, found, cw, ch)));
         const raw2 = at(one || p2, Buffer.alloc(W * H)) as Buffer;
         const m2 = one ? outline(raw2, W, H) : await refineMask(sharp, raw2, W, H);
         // the two looks must agree on the vehicle, or the second one is not used
@@ -211,8 +237,8 @@ export class OwnStudioService {
   }
 
   /** the vehicle's part of the photo (c, part) cut out by the fine model, corrected by the other two; null = use those alone */
-  private async fineMask(sharp: Sharp, rgb: Buffer, W: number, H: number, c: { x0: number; y0: number; x1: number; y1: number }, part: Buffer, found: Uint8Array | null, raw: Buffer): Promise<Buffer | null> {
-    const cutter = await this.fine.open();
+  private async fineMask(models: StudioModels, sharp: Sharp, rgb: Buffer, W: number, H: number, c: { x0: number; y0: number; x1: number; y1: number }, part: Buffer, found: Uint8Array | null, raw: Buffer): Promise<Buffer | null> {
+    const cutter = await models.open();
     if (!cutter) return null;
     try {
       const cw = c.x1 - c.x0;
@@ -223,6 +249,7 @@ export class OwnStudioService {
       const zoom = cw < W * ZOOM_BELOW ? await cutter.mask(part, cw, ch) : null;
       return await fineVehicle(sharp, part, fine, zoom, found, raw, cw, ch);
     } catch (e) {
+      if (e instanceof GpuCutoutError) throw e;
       this.log.warn(`fine cut-out not used: ${(e as Error).message}`);
       return null;
     } finally {
@@ -234,13 +261,13 @@ export class OwnStudioService {
    * An open door photographed from outside: there is no whole vehicle to put on a stage. The photo stays as it is, framing
    * too; only the ground is cut out. The edge comes from the fine cut-out, WHAT is ground from the finder.
    */
-  private async cutDoor(photo: Buffer): Promise<{ ok: true; door: Door } | { ok: false; reason: string }> {
+  private async cutDoor(models: StudioModels, photo: Buffer): Promise<{ ok: true; door: Door } | { ok: false; reason: string }> {
     const sharp = (await this.enhancer.loadSharp()) as Sharp;
     const { data: rgb, info } = await sharp(photo, { failOn: 'none' }).rotate().resize(OUT_MAX, OUT_MAX, { fit: 'inside', withoutEnlargement: true }).removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
     const { width: w, height: h, channels } = info;
     if (channels !== 3) return { ok: false, reason: 'unsupported color format' };
     if (Math.min(w, h) < 200) return { ok: false, reason: 'the photo is too small' };
-    const cutter = await this.fine.open();
+    const cutter = await models.open();
     if (!cutter) return { ok: false, reason: 'The server has not enough free memory for a door photo now. Try again later' };
     let car: Buffer;
     try {
@@ -248,7 +275,7 @@ export class OwnStudioService {
     } finally {
       await cutter.close();
     }
-    const ground = await this.finder.ground(rgb, w, h, car);
+    const ground = await models.ground(rgb, w, h, car);
     if (!ground) return { ok: false, reason: 'the ground around the door was not found in the photo' };
     const n = w * h;
     const r = Math.max(4, Math.round(w * 0.012));
