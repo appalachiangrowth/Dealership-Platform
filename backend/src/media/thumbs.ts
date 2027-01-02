@@ -17,7 +17,7 @@ const WIDTHS = new Set([320, 480, 600, 900, 1200]);
 const log = new Logger('Thumbs');
 
 type Req = { method: string; path: string; query?: Record<string, unknown> };
-type Res = { setHeader(k: string, v: string): void; sendFile(p: string, cb?: (e?: Error) => void): void; headersSent?: boolean };
+type Res = { setHeader(k: string, v: string): void; sendFile(p: string, opts: { dotfiles: 'allow' }, cb?: (e?: Error) => void): void; headersSent?: boolean };
 
 export function thumbnailMiddleware(uploadsDir: string) {
   const root = resolve(uploadsDir);
@@ -60,7 +60,8 @@ export function thumbnailMiddleware(uploadsDir: string) {
       res.setHeader('Cache-Control', 'public, max-age=2592000');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'");
-      res.sendFile(out, (e) => {
+      // .thumbs starts with a dot: without dotfiles 'allow' Express refuses the copy and the full photo is sent instead
+      res.sendFile(out, { dotfiles: 'allow' }, (e) => {
         if (e && !res.headersSent) next();
       });
     };
