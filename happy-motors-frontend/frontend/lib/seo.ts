@@ -28,6 +28,8 @@ export interface SeoLinks {
   base: string;
   /** design address ("used-cars.html", "financing") → clean address ("/used-cars-for-sale") */
   pages: Record<string, string>;
+  /** design addresses of removed pages ("used-wagons.html"): never linked, not in sitemap.xml */
+  retired?: string[];
 }
 
 export type SeoResolve =
@@ -65,7 +67,7 @@ export async function resolveSeo(host: string, path: string, id?: string, search
 
 export interface SeoLinkData extends SeoLinks {
   vehicles: Record<string, string>;
-  sitemap: { pages: { key: string; path: string }[]; vehicles: { path: string; updatedAt: string }[] };
+  sitemap: { pages: { key: string; path: string }[]; vehicles: { path: string; updatedAt: string }[]; redirected?: string[] };
 }
 
 export async function seoLinks(host: string): Promise<SeoLinkData | null> {
@@ -281,7 +283,25 @@ export function cleanPages(theme: Theme | null | undefined, links: SeoLinks): Re
     out[t] = defaultCleanPath(t, templates);
   }
   for (const [from, to] of Object.entries(links.pages || {})) out[from.toLowerCase()] = to;
+  for (const t of links.retired || []) delete out[t];
   return out;
+}
+
+/**
+ * Links to removed pages in the design's HTML (before rewriteStaticLinks): menu entries and cards are taken out, a link
+ * in the middle of a sentence opens the inventory instead.
+ */
+export function dropRetiredLinks(html: string, links: SeoLinks): string {
+  const names = (links.retired || []).filter((t) => /^[a-z0-9-]+\.html$/.test(t));
+  if (!names.length || !names.some((t) => html.includes(t))) return html;
+  const href = `href="(?:\\./|/)?(?:${names.map((t) => t.replace('.', '\\.')).join('|')})"`;
+  const link = `<a\\b[^>]*?\\s${href}[^>]*>(?:(?!</a>)[\\s\\S])*</a>`;
+  const inventory = `href="${(links.pages || {})['inventory.html'] || '/inventory'}"`;
+  return html
+    .replace(new RegExp(`<li\\b[^>]*>\\s*${link}\\s*</li>`, 'gi'), '')
+    .replace(new RegExp(link, 'gi'), (m: string, at: number, all: string) =>
+      /[^>\s]\s*$/.test(all.slice(Math.max(0, at - 40), at)) ? m.replace(new RegExp(href, 'i'), inventory) : '',
+    );
 }
 
 /** the design template shown at a clean address ("/blog" → "blog.html"), or null */

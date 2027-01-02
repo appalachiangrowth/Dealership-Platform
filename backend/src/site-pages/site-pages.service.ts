@@ -12,6 +12,7 @@ import type { Prisma, SitePage } from '../generated/prisma/client.js';
 import { sanitizeInlineHtml, sanitizeRichHtml } from '../posts/rich-html.js';
 import { DEFAULT_BY_KEY, DEFAULT_PAGES, LINK_URL, cleanFooter, resolveFooter, starterFooter, type FooterColumn, type FooterEntry } from './site-nav.js';
 import { type DealerScopeList } from '../common/dealer-scope.js';
+import { retiredPagesOf } from '../seo/seo.util.js';
 
 /** Section types the website knows (frontend/lib/custom-pages.ts). */
 export const SECTION_TYPES = ['hero', 'header', 'text', 'split', 'cards', 'inventory', 'cta', 'stats', 'testimonials', 'faq', 'gallery', 'form', 'map', 'html', 'spacer'] as const;
@@ -22,6 +23,10 @@ const RESERVED = new Set([
   'blog-post', 'pages', 'vehicle', 'sitemap', 'robots', 'logo', 'api', 'themes', 'uploads', 'images', 'admin', 'login', 'dealer',
   'platform', 'inventory-json', 'pa-keys', 'feed', 'feeds',
 ]);
+
+/** of those, free for one dealership's own page: the designs have no such page any more (not Peerless, seo.util.ts) */
+const FREED = new Set(['used-sedans', 'used-trucks', 'used-suvs']);
+const isReserved = (slug: string, tenantId: string | null) => RESERVED.has(slug) && !(tenantId && FREED.has(slug) && retiredPagesOf(tenantId).has(slug));
 
 const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/;
 const MAX_JSON = 400_000;
@@ -392,7 +397,7 @@ export class SitePagesService {
 
   private async checkSlug(slug: string, tenantId: string | null, exceptId?: string) {
     if (!SLUG.test(slug)) throw new BadRequestException('The address may use a–z, 0–9 and dashes (e.g. "financing" or "trade-in-value").');
-    if (RESERVED.has(slug)) throw new BadRequestException(`"${slug}" is already used by the website designs. Choose another address.`);
+    if (isReserved(slug, tenantId)) throw new BadRequestException(`"${slug}" is already used by the website designs. Choose another address.`);
     const clash = await this.prisma.sitePage.findFirst({ where: { slug, tenantId, ...(exceptId ? { id: { not: exceptId } } : {}) }, select: { id: true } });
     if (clash) throw new ConflictException(`Another page already uses /${slug}${tenantId ? ' for this dealership' : ''}.`);
   }
@@ -411,7 +416,7 @@ export class SitePagesService {
     let slug = slugify(String(b.slug || title)) || 'page';
     if (!b.slug) {
       // first free address: financing, financing-2 …
-      for (let i = 2; (await this.prisma.sitePage.findFirst({ where: { slug, tenantId } })) || RESERVED.has(slug); i++) slug = `${slugify(title) || 'page'}-${i}`;
+      for (let i = 2; (await this.prisma.sitePage.findFirst({ where: { slug, tenantId } })) || isReserved(slug, tenantId); i++) slug = `${slugify(title) || 'page'}-${i}`;
     }
     await this.checkSlug(slug, tenantId);
     const sections = b.sections !== undefined ? cleanSections(b.sections) : [];

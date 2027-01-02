@@ -25,6 +25,7 @@ import {
   VEHICLE_VARS,
   defaultPathOf,
   designPathOf,
+  retiredPagesOf,
   fillTemplate,
   normalizePath,
   slugMatchesVehicle,
@@ -51,6 +52,8 @@ export interface SeoMeta {
 export interface SeoLinks {
   base: string;
   pages: Record<string, string>;
+  /** design addresses of removed pages ("used-wagons.html"): no link to them, not in sitemap.xml. Absent = none */
+  retired?: string[];
 }
 
 export type ResolveResult =
@@ -80,6 +83,9 @@ interface TenantCfg {
   inventoryPage: boolean;
   /** custom address → page key */
   pathToKey: Map<string, string>;
+  /** removed pages (seo.util.ts retiredPagesOf): their keys, and the addresses of those the design still has */
+  retired: ReadonlySet<string>;
+  retiredPaths: Map<string, string>;
 }
 
 const VEHICLE_SELECT = {
@@ -121,24 +127,43 @@ function themeDirs(): string[] {
   return [...new Set([...env.map((d) => resolve(d)), ...defaults])].filter((d) => existsSync(d));
 }
 
-/** The design's pages from its theme.json (null = design files not found on this server). */
-function themePages(themeId: string, version: string): { key: string; label: string }[] | null {
+/** The folder of a design's version (its newest one when that version is missing), or null when it is not on this server. */
+function themeRoot(themeId: string, version: string): string | null {
   for (const dir of themeDirs()) {
     const root = join(dir, themeId);
     if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(themeId) || !existsSync(root)) continue;
     const versions = readdirSync(root).filter((v) => /^\d+\.\d+\.\d+$/.test(v) && existsSync(join(root, v, 'theme.json')));
     if (!versions.length) continue;
-    const pick = versions.includes(version) ? version : versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop()!;
-    try {
-      const m = JSON.parse(readFileSync(join(root, pick, 'theme.json'), 'utf8')) as { pages?: { id?: string; label?: string }[] };
-      return (m.pages || [])
-        .filter((p) => p && typeof p.id === 'string')
-        .map((p) => ({ key: String(p.id), label: String(p.label || p.id).replace(/\s*\(.*\)\s*$/, '') }));
-    } catch {
-      return null;
-    }
+    return join(root, versions.includes(version) ? version : versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop()!);
   }
   return null;
+}
+
+/** The design's pages from its theme.json (null = design files not found on this server). */
+function themePages(themeId: string, version: string): { key: string; label: string }[] | null {
+  const root = themeRoot(themeId, version);
+  if (!root) return null;
+  try {
+    const m = JSON.parse(readFileSync(join(root, 'theme.json'), 'utf8')) as { pages?: { id?: string; label?: string }[] };
+    return (m.pages || [])
+      .filter((p) => p && typeof p.id === 'string')
+      .map((p) => ({ key: String(p.id), label: String(p.label || p.id).replace(/\s*\(.*\)\s*$/, '') }));
+  } catch {
+    return null;
+  }
+}
+
+/** Used-car views a single-page design shows inside its home page (VroomFox: href="#used-sedans"), as the website finds them. */
+function homeViews(themeId: string, version: string): string[] {
+  const root = themeRoot(themeId, version);
+  if (!root) return [];
+  try {
+    if (!(JSON.parse(readFileSync(join(root, 'theme.json'), 'utf8')) as { hash_routes?: unknown }).hash_routes) return [];
+    const index = readFileSync(join(root, 'templates', 'index.html'), 'utf8');
+    return [...new Set([...index.matchAll(/href="#(used-(?:cars|sedans|trucks|suvs|wagons))"/g)].map((m) => m[1]))];
+  } catch {
+    return [];
+  }
 }
 
 const str = (v: unknown, max: number) => clean(v, max);
@@ -169,25 +194,37 @@ export class SeoService {
   private async cfg(tenantId: string, fresh = false): Promise<TenantCfg> {
     const hit = this.cfgCache.get(tenantId);
     if (!fresh && hit && Date.now() - hit.at < CFG_TTL) return hit;
-    const [settings, rows, ts, t] = await Promise.all([
+    const [settings, allRows, ts, t] = await Promise.all([
       this.prisma.seoSettings.findUnique({ where: { tenantId } }),
       this.prisma.seoPage.findMany({ where: { tenantId } }),
       this.prisma.tenantSettings.findUnique({ where: { tenantId }, select: { name: true, city: true, state: true, street: true, zip: true, country: true, phone: true, logo: true, siteUrl: true } }),
       this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true, themeId: true, channel: true, themePin: true } }),
     ]);
     let inventoryPage = true;
+    let designPages: string[] = [];
+    let views: string[] = [];
     if (t) {
       try {
         const theme = await this.tenants.themeFor(t);
         const pages = themePages(theme.id, theme.version);
         if (pages) inventoryPage = pages.some((x) => x.key === 'inventory');
+        designPages = (pages || []).map((x) => x.key);
+        views = homeViews(theme.id, theme.version);
       } catch {
         /* keep the default */
       }
     }
+    const retired = retiredPagesOf(tenantId, views);
+    const rows = allRows.filter((r) => !retired.has(r.pageKey));
     const map = new Map<string, SeoPage>(rows.map((r) => [r.pageKey, r] as const));
     const pathToKey = new Map<string, string>();
     for (const r of rows) if (r.path) pathToKey.set(r.path, r.pageKey);
+    const retiredPaths = new Map<string, string>();
+    for (const key of designPages) {
+      if (!retired.has(key)) continue;
+      const own = allRows.find((r) => r.pageKey === key)?.path;
+      for (const p of own ? [key, own] : [key]) if (!pathToKey.has(p)) retiredPaths.set(p, key);
+    }
     const cfg: TenantCfg = {
       at: Date.now(),
       tenantId,
@@ -211,6 +248,8 @@ export class SeoService {
       rows: map,
       inventoryPage,
       pathToKey,
+      retired,
+      retiredPaths,
     };
     this.cfgCache.set(tenantId, cfg);
     return cfg;
@@ -239,7 +278,8 @@ export class SeoService {
       if (!r.path || key === 'home') continue;
       pages[designPathOf(key)] = '/' + r.path;
     }
-    return { base: cfg.base, pages };
+    const gone = [...new Set(cfg.retiredPaths.values())].map(designPathOf);
+    return gone.length ? { base: cfg.base, pages, retired: gone } : { base: cfg.base, pages };
   }
 
   private pageMeta(r: SeoPage | undefined): SeoMeta {
@@ -378,12 +418,14 @@ export class SeoService {
     const theme = await this.tenants.themeFor(t);
     const fromTheme = themePages(theme.id, theme.version);
     const list: { key: string; label: string; kind: 'theme' | 'custom'; inTheme: boolean | null; seoGroup?: string; seo?: { title?: string; description?: string } }[] = [];
+    const retired = retiredPagesOf(t.id, homeViews(theme.id, theme.version));
     for (const p of STANDARD_PAGES) {
+      if (retired.has(p.key)) continue;
       const own = fromTheme?.find((x) => x.key === p.key);
       list.push({ key: p.key, label: p.label, kind: 'theme', inTheme: fromTheme ? !!own : null, seoGroup: p.seo });
     }
     for (const p of fromTheme || []) {
-      if (QUERY_PAGES.has(p.key) || list.some((x) => x.key === p.key) || !/^[a-z0-9][a-z0-9-]*$/.test(p.key)) continue;
+      if (QUERY_PAGES.has(p.key) || retired.has(p.key) || list.some((x) => x.key === p.key) || !/^[a-z0-9][a-z0-9-]*$/.test(p.key)) continue;
       list.push({ key: p.key, label: p.label, kind: 'theme', inTheme: true });
     }
     const custom = await this.prisma.sitePage.findMany({
@@ -782,6 +824,7 @@ export class SeoService {
 
   /** current address of a redirect target (null = it no longer exists) */
   private async targetPath(cfg: TenantCfg, target: string): Promise<string | null> {
+    if (target.startsWith('page:') && cfg.retired.has(target.slice(5))) return this.inventoryUrl(cfg);
     if (target.startsWith('page:')) return '/' + this.pathOf(cfg, target.slice(5));
     if (target.startsWith('vehicle:')) {
       const sv = await this.prisma.seoVehicle.findUnique({ where: { vehicleId: target.slice(8) }, select: { slug: true, tenantId: true } });
@@ -850,6 +893,9 @@ export class SeoService {
     const key = cfg.pathToKey.get(p);
     if (key) return { type: 'page', page: { key, path: p, meta: this.pageMeta(cfg.rows.get(key)) }, links };
 
+    // a removed page the design still has (/used-wagons) → the inventory
+    if ((await this.retiredAddresses(cfg)).has(p.replace(/\.html$/, ''))) return { type: 'redirect', to: this.inventoryUrl(cfg), status: 301, links };
+
     // vehicle.html?id=… (links the designs build) → clean vehicle address
     if (p === 'vehicle.html' || p === 'vehicle') {
       const v = id ? await this.vehicleByAnyId(tenantId, id) : null;
@@ -909,6 +955,15 @@ export class SeoService {
     return { type: 'none', links };
   }
 
+  /** addresses of removed pages that answer with a 301, except one a Pages & SEO page uses now */
+  private async retiredAddresses(cfg: TenantCfg): Promise<Set<string>> {
+    const out = new Set(cfg.retiredPaths.keys());
+    if (!out.size) return out;
+    const used = await this.prisma.sitePage.findMany({ where: { status: 'PUBLISHED', slug: { in: [...out] }, OR: [{ tenantId: cfg.tenantId }, { tenantId: null }] }, select: { slug: true } });
+    for (const r of used) out.delete(r.slug);
+    return out;
+  }
+
   /**
    * Addresses that answer with a permanent redirect: URL Redirects rules, and the automatic ones of renamed pages.
    * Same order as resolve(): an address a page uses now is never listed because of an old automatic redirect.
@@ -925,7 +980,7 @@ export class SeoService {
         return !inUse && this.pathOf(cfg, target.slice(5)) !== p;
       })
       .map((r) => r.fromPath);
-    return [...new Set([...manual, ...auto])];
+    return [...new Set([...manual, ...auto, ...(await this.retiredAddresses(cfg))])];
   }
 
   /** Link map + every clean address (client-side link rewriting and sitemap.xml). */

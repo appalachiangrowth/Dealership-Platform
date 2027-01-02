@@ -39,6 +39,17 @@ export const STANDARD_PAGES: { key: string; label: string; seo?: string }[] = [
   { key: 'contact-us', label: 'Contact Us', seo: 'seo.contact' },
   { key: 'blog', label: 'Blog', seo: 'seo.blog' },
 ];
+/**
+ * Body-style pages the platform no longer has: not listed in SEO & URLs, and a design that still has one (Used Wagons)
+ * answers with a 301 to the inventory. Peerless Auto Sales keeps them: its redirects and rankings are built on them.
+ */
+const RETIRED_PAGES = ['used-sedans', 'used-trucks', 'used-suvs', 'used-wagons'];
+const KEEPS_RETIRED_PAGES: ReadonlySet<string> = new Set(['peerless-auto-sales']);
+/** the removed pages of one dealership; `views` = pages its design shows inside the home page (VroomFox): those stay */
+export function retiredPagesOf(tenantId: string, views: readonly string[] = []): ReadonlySet<string> {
+  return new Set(KEEPS_RETIRED_PAGES.has(tenantId) ? [] : RETIRED_PAGES.filter((k) => !views.includes(k)));
+}
+
 /** design pages that are not standalone (opened with ?id=) — they never get an address of their own */
 export const QUERY_PAGES = new Set(['vehicle', 'blog-post']);
 

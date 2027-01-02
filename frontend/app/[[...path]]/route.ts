@@ -13,7 +13,7 @@
 import { backend, hostOf, originOf, securityHeaders, siteErrorPage, statePage, withTenant } from '@/lib/backend';
 import { loadTheme, themesInstalled, type Theme } from '@/lib/engine';
 import { isNoindexRequest, renderPage, type ThemeContext } from '@/lib/page';
-import { absUrl, applyMeta, BLOG_POST_RE, blogPostPath, cleanPages, gonePage, headScripts, injectHead, resolveSeo, rewriteBlogLinks, rewriteStaticLinks, ruleRedirect, seoLinks, seoSkipped, templateForPath, type SeoLinks, type SeoMeta, type SeoResolve } from '@/lib/seo';
+import { absUrl, applyMeta, BLOG_POST_RE, blogPostPath, cleanPages, dropRetiredLinks, gonePage, headScripts, injectHead, resolveSeo, rewriteBlogLinks, rewriteStaticLinks, ruleRedirect, seoLinks, seoSkipped, templateForPath, type SeoLinks, type SeoMeta, type SeoResolve } from '@/lib/seo';
 import { outsideScripts, rewriteHashLinks, runtimeScript, spaConf, spaHashForKey, spaMatch, virtualizeHtml, virtualizeJs } from '@/lib/spa';
 import { allOn, blockedPaths, featureCss, featureOfPage, flagsOf, hideFeatures, hrefBlocked, markRoot, offText, themeFeatures } from '@/lib/features';
 import { injectNav, renderCustomPage, type ChromeOpts, type CustomPage, type FooterCol, type NavItem } from '@/lib/custom-pages';
@@ -322,7 +322,7 @@ async function finishPage(html: string, ctx: ThemeContext, theme: Theme, host: s
   const site = siteTokens(ctx.settings, origin).site_url;
   let out = html;
   if (o.path !== undefined) out = applyMeta(out, o.meta || {}, site + '/' + o.path, site);
-  out = rewriteStaticLinks(rewriteBlogLinks(out), links);
+  out = rewriteStaticLinks(rewriteBlogLinks(dropRetiredLinks(out, links)), links);
   const conf = spaConf(theme, links, customSlugs(ctx), flags);
   out = rewriteHashLinks(out, conf);
   if (featuresOff) out = markRoot(hideFeatures(out, flags, blocked, outsideScripts, heuristics), flags);
@@ -700,7 +700,10 @@ async function page(req: Request, { params }: Ctx) {
     const seo = await seoLinks(host);
     const clean = seo?.pages || {};
     // every design page at its clean address (no .html)
-    const cmap = cleanPages(theme, { base: '', pages: clean });
+    const cmap = cleanPages(theme, { base: '', pages: clean, retired: seo?.retired });
+    // removed pages and addresses that answer with a permanent redirect are left out: Google wants only final ones
+    const retired = new Set(seo?.retired || []);
+    const redirected = new Set(seo?.sitemap.redirected || []);
     const at = (def: string) => (cmap[def.toLowerCase()] || '/' + def).replace(/^\/+/, '');
     const xmlEsc = (u: string) => u.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
     const seen = new Set<string>();
@@ -709,12 +712,13 @@ async function page(req: Request, { params }: Ctx) {
     let xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n';
     const add = (path: string, lastmod?: string) => {
       const u = t.site_url + '/' + path.replace(/^\/+/, '');
-      if (seen.has(u) || offPaths.has(path.replace(/^\/+/, '').toLowerCase())) return;
+      const key = path.replace(/^\/+/, '').toLowerCase();
+      if (seen.has(u) || offPaths.has(key) || redirected.has(key)) return;
       seen.add(u);
       xml += `  <url><loc>${xmlEsc(u)}</loc>${lastmod ? `<lastmod>${xmlEsc(lastmod.slice(0, 10))}</lastmod>` : ''}</url>\n`;
     };
     for (const p of theme.manifest.pages || []) {
-      if (!p.sitemap) continue;
+      if (!p.sitemap || retired.has(p.template)) continue;
       add(p.template === 'index.html' ? '' : at(p.template));
     }
     for (const p of (ctx as ThemeContext).pages || []) {
