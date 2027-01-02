@@ -1,4 +1,5 @@
 import { adminOrigins } from './page';
+import { savedCopy } from './saved-copy';
 export const API = (process.env.API_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000').replace(/\/+$/, '');
 
 const TENANT_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -81,7 +82,9 @@ export function originOf(req: Request): string {
 
 export async function backend(path: string, host: string, init: RequestInit & { query?: Record<string, string> } = {}) {
   const qs = new URLSearchParams({ host, ...(init.query || {}) });
-  return fetch(`${API}${path}?${qs}`, { cache: 'no-store', ...init });
+  // page content: the saved copy (lib/saved-copy.ts) keeps the website up while the API restarts
+  const saved = await savedCopy(`${API}${path}?${qs}`, path, init.query || {}, init);
+  return saved ?? fetch(`${API}${path}?${qs}`, { cache: 'no-store', ...init });
 }
 
 export function securityHeaders(extra: Record<string, string> = {}): Record<string, string> {

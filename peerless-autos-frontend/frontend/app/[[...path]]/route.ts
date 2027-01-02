@@ -11,6 +11,7 @@
  * Photos (/uploads/…) are passed to the backend (next.config.ts), theme assets come from public/themes/.
  */
 import { backend, hostOf, originOf, securityHeaders, siteErrorPage, statePage, withTenant } from '@/lib/backend';
+import { ApiDown, liveOnly } from '@/lib/saved-copy';
 import { loadTheme, themesInstalled, type Theme } from '@/lib/engine';
 import { isNoindexRequest, renderPage, type ThemeContext } from '@/lib/page';
 import { absUrl, applyMeta, BLOG_POST_RE, blogPostPath, cleanPages, gonePage, headScripts, injectHead, resolveSeo, rewriteBlogLinks, rewriteStaticLinks, ruleRedirect, seoLinks, seoSkipped, templateForPath, type SeoLinks, type SeoMeta, type SeoResolve } from '@/lib/seo';
@@ -118,7 +119,7 @@ const LOGO_BADGE =
 
 async function context(host: string, previewTheme?: string) {
   // one request can need the context twice (clean single-page addresses): reuse it for 2 s
-  const key = previewTheme ? '' : host;
+  const key = previewTheme || liveOnly.getStore() ? '' : host;
   const hit = key ? ctxMemo.get(key) : undefined;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   if (hit && Date.now() - hit.at < 2000) return { ctx: hit.ctx as any };
@@ -646,7 +647,16 @@ async function customPage(req: Request, url: URL, host: string, slug: string, se
 
 /** every answer keeps the dealership of a https://sites.…/?tenant=<id> visit (cookie + links), see withTenant */
 export async function GET(req: Request, ctx: Ctx) {
-  return withTenant(req, await page(req, ctx));
+  // portal previews (?pa_live=1, design / page previews) always show live content, never the saved copy
+  const preview = seoSkipped(new URL(req.url));
+  try {
+    return await withTenant(req, await (preview ? liveOnly.run(true, () => page(req, ctx)) : page(req, ctx)));
+  } catch (e) {
+    if (!(e instanceof ApiDown)) throw e;
+    const busy = statePage(503, 'One moment, please', 'This page could not be loaded right now. Please try again in a minute.');
+    busy.headers.set('Retry-After', '60');
+    return busy;
+  }
 }
 
 async function page(req: Request, { params }: Ctx) {
